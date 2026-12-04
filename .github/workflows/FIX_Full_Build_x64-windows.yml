@@ -1,4 +1,4 @@
-name: FIX Full Build for Windows_x64 (MSVC 17.x pinned + CUDA 13.4) with remove unwanted executables!
+name: FIX Full Build for Windows_x64 (MSVC 14.4x + CUDA 13.4) with remove unwanted executables!
 
 on:
   workflow_dispatch:
@@ -15,7 +15,7 @@ env:
 
 jobs:
   build:
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 240
 
     steps:
@@ -85,7 +85,6 @@ jobs:
 
           Write-Host "Looking for zlib library under: $installedDir"
 
-          # vcpkg может ставить libz.lib, zlib.lib или zlibstatic.lib — берём первый найденный в release-каталоге lib
           $candidates = @("libz.lib", "zlib.lib", "zlibstatic.lib", "libzstatic.lib")
           $zlibFile = $null
           foreach ($name in $candidates) {
@@ -136,6 +135,7 @@ jobs:
         run: |
           $exe = "$env:BUILD_DIR\apps\Release\infernix-serve.exe"
           if (Test-Path $exe) {
+            # dumpbin берём из активного тулсета, а не по захардкоженному пути
             $dumpbin = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64\dumpbin.exe"
             if (Test-Path $dumpbin) {
               & $dumpbin /dependents $exe
