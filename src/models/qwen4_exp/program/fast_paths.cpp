@@ -4,6 +4,7 @@
 #include "models/qwen4_exp/program/fast_paths.h"
 
 #include "models/qwen4_exp/config.h"
+#include "infernix/ops/screened_head.h"
 
 #include <algorithm>
 #include <array>
@@ -558,6 +559,116 @@ constexpr std::array kQualified{
     Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
     Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Vq2}},
     Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Q4KeyVq2Value}},
+    // Qwen4-35B-A3B (hidden 2,048; Dense8's Q8 dense and the bit-exact artifact's BF16, 16-bit expert activations):
+    // the request-coupling paths on every KV format by the owner's decision (2026-12-04), ahead of a gate, as
+    // Flash-Next's were; one quality run with them all on follows (against SGLang on the same checkpoint; postponed by
+    // the owner, 2026-12-04). Measured: two
+    // lanes of DFlash2 (sampled, 16 segments of 512 + 256 tokens, Dense8, INT8 KV, RTX 5090, 2026-12-04) 7.82 / 7.74 s
+    // with dflash2-pairs against 9.87 / 9.83 s without (27 % faster).
+    Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Pairs, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Pairs, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Pairs, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Pairs, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Pairs, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Pairs, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Pairs, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Pairs, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Pairs, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Pairs, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Pairs, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Pairs, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Pairs, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Pairs, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::FreeCacheResume, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::FreeCacheResume, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::FreeCacheResume, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::FreeCacheResume, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::FreeCacheResume, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::FreeCacheResume, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::FreeCacheResume, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::FreeCacheResume, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::FreeCacheResume, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::FreeCacheResume, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::FreeCacheResume, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::FreeCacheResume, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::FreeCacheResume, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::FreeCacheResume, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::Preemption, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::Preemption, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::Preemption, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::Preemption, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::Preemption, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::Preemption, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::Preemption, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::Preemption, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::Preemption, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::Preemption, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::Preemption, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::Preemption, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::Preemption, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::Preemption, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // Qwen4-35B-A3B's rounds of two to four rows (dflash2-rows; its resident experts), measured faster on Dense8 with
+    // INT8 KV (RTX 5090, 2026-12-04; infernix_decode_quality_gen, 16 segments of 512 + 256 tokens, wall seconds
+    // without it -> with it, two runs each): two lanes sampled at temperature 1 7.51-7.53 -> 7.13-7.18 s, greedy
+    // 7.01-7.02 -> 6.49; three lanes greedy 7.54-7.55 -> 6.29-6.30; eight lanes sampled 4.60 -> 4.59-4.61 (rounds of
+    // eight rows decode plain). Before the startup capture held the rows rounds' graphs (the rows arm captured them at
+    // their first use): three lanes sampled 7.61-7.65 -> 6.49-6.50, four 6.49-6.51 -> 5.65, four greedy 6.49-6.50 ->
+    // 5.55. Each round then proposing only the drafts it can verify (in exact arithmetic the full block's first),
+    // against the full block: four lanes 5.63 -> 5.41 sampled and 5.52 -> 5.32 greedy, three 6.50 -> 6.18, two
+    // 7.16-7.19 -> 7.08. Rounds wider than 8 columns lost (a route step: 8.9 ms a round at 8 columns, 11.7 at 9), so
+    // the path caps a round at 8. Greedy output equalled plain decode on all 16 measured segments at two to four
+    // lanes. Registered by the owner's rule for request-coupling paths (2026-12-04).
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // Qwen4-35B-A3B's prompt experts on the two-term A4 route (expert-a4-residual: the wide calls' x and h as two NVFP4
+    // terms each on the FP4 tensor cores, an 8-bit-class precision), measured faster on Dense8 with INT8 KV (RTX 5090,
+    // 2026-12-04; infernix_bench, production drafting, 3 repetitions after a warm-up, arms D A A3 A3 A D): pp4096 15,888
+    // -> 21,400-21,419 tok/s (+34.8 %), pp16384 15,737 -> 20,680-20,696 (+31.5 %); the three-term form, slower than two
+    // (20,479-20,482 and 19,800-19,817), is not registered. The bit-exact (BF16 dense) artifact runs the same expert
+    // kernels at the same shapes and workspace and takes Dense8's timing (6.1). Registered by the owner's rule for
+    // fast paths (2026-12-04: registered where measured faster, no significant precision loss).
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual,
+                  {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual,
+                  {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
 };
 
 const char* dense_name(DenseKernels dense) {
@@ -612,9 +723,12 @@ DenseKernels dense_kernels(QType qtype) noexcept {
 }
 
 std::string describe(const FastPathConfiguration& configuration) {
-    return std::string(dense_name(configuration.dense)) + " dense, " +
-           (configuration.a4_experts ? "4-bit" : "16-bit") + " expert activations, " +
-           kv_name(configuration.kv) + " KV";
+    std::string text = std::string(dense_name(configuration.dense)) + " dense, " +
+                       (configuration.a4_experts ? "4-bit" : "16-bit") + " expert activations, " +
+                       kv_name(configuration.kv) + " KV";
+    // The registry's configurations are Flash-Next's geometry; another is named.
+    if (configuration.hidden != kFlashNextHidden) { text += ", hidden " + std::to_string(configuration.hidden); }
+    return text;
 }
 
 FastPathConfiguration fast_path_configuration(const Config& config, const EngineOptions& options) {
@@ -623,7 +737,8 @@ FastPathConfiguration fast_path_configuration(const Config& config, const Engine
     // codec): it is qualified as bf16.
     return {.dense      = dense_kernels(config.text.dense_format),
             .a4_experts = !config.text.moe.a16_experts,
-            .kv         = options.kv_cache == KvCacheStorage::Bf16Packed ? KvCacheStorage::BFloat16 : options.kv_cache};
+            .kv         = options.kv_cache == KvCacheStorage::Bf16Packed ? KvCacheStorage::BFloat16 : options.kv_cache,
+            .hidden     = config.text.hidden_size};
 }
 
 bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration,
@@ -636,6 +751,10 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // The same two-row rounds with the DFlash2 drafter: its own entry, since a configuration's
     // qualification names no drafter and adaptive-speculation's MTP verdicts do not cover it.
     case FastPath::DFlash2Pairs: return options.speculative.backend == SpeculativeBackend::DFlash2;
+    // Rounds of two to four rows with DFlash2 (Qwen4-35B-A3B's resident experts: the Program takes it only there,
+    // ProgramOptions::row_speculation): several lanes.
+    case FastPath::DFlash2Rows:
+        return options.speculative.backend == SpeculativeBackend::DFlash2 && options.max_concurrency > 1;
     case FastPath::FreeCacheResume: return options.context_cache.enabled;
     case FastPath::Preemption: return true;
     // Prefill groups across width-routed expert jobs: several prompts at once.
@@ -675,10 +794,15 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // also take 16-bit activations but have no such kernel.
     // Its narrow form (decode and verification widths, GPU kernels and CPU engine) serves the same banks; registered
     // nowhere: it decoded slower than the default route (FP4-Local -10.8 % in the 2026-10-25 pass, Dense8 -9..-10 %).
+    // Qwen4-35B-A3B's experts run 16-bit activations too (RadixArk's static input scales unused by default), whatever
+    // its dense format; its prompt calls take the wide two-term route at its registered geometry (2048 / 512). The
+    // narrow (decode) form is Flash-Next's geometry only.
     case FastPath::ExpertA4Residual:
     case FastPath::ExpertA4Residual3:
+        if (!configuration.a4_experts && configuration.hidden == kQwen4MoeHidden) { return true; }
+        [[fallthrough]];
     case FastPath::ExpertA4ResidualDecode:
-        return !configuration.a4_experts &&
+        return !configuration.a4_experts && configuration.hidden == kFlashNextHidden &&
                (configuration.dense == DenseKernels::Fp8Row || configuration.dense == DenseKernels::Mxfp8);
     // The GGUF imports' dense projections (ops::ggml_linear's BF16 prefill tiles).
     case FastPath::GgmlBf16Prefill: return configuration.dense == DenseKernels::Ggml;
@@ -696,7 +820,9 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // (--screen-heads) or with a head other than BF16 or row-split q8_g32_fp16 (every non-GGUF recipe
     // stores one of those); qualified, it runs where the loader bound the screen (select_fast_paths).
     case FastPath::ScreenedLmHead:
-        return options.purpose == EnginePurpose::Generation && configuration.dense != DenseKernels::Ggml;
+        // The head widths the screen kernels are built for (ops::screened_head_width: 2,560 and 2,048).
+        return options.purpose == EnginePurpose::Generation && configuration.dense != DenseKernels::Ggml &&
+               ops::screened_head_width(static_cast<std::int32_t>(configuration.hidden));
     // Every Flash-Next artifact's 36 GDN layers.
     case FastPath::Fp16GdnState: return true;
     // Chains whose drafts carry their proposal laws: DFlash2's (--draft-model) and MTP's under
@@ -723,11 +849,12 @@ bool fast_path_qualified(FastPath path, const FastPathConfiguration& configurati
     });
 }
 
-bool screened_lm_head_qualified_with(KvCacheStorage kv) noexcept {
+bool screened_lm_head_qualified_with(KvCacheStorage kv, std::uint32_t hidden) noexcept {
     // Packed BF16 KV is qualified as bf16 (fast_path_configuration).
     const KvCacheStorage qualified = kv == KvCacheStorage::Bf16Packed ? KvCacheStorage::BFloat16 : kv;
     return std::any_of(kQualified.begin(), kQualified.end(), [&](const Qualification& entry) {
-        return entry.path == FastPath::ScreenedLmHead && entry.configuration.kv == qualified;
+        return entry.path == FastPath::ScreenedLmHead && entry.configuration.kv == qualified &&
+               entry.configuration.hidden == hidden;
     });
 }
 
@@ -752,7 +879,7 @@ bool FastPathSelection::request_invariant() const noexcept {
         // gdn-f16-accumulate couples nothing: without free-cache-resume a prompt's calls start on the prefill chunk
         // grid, and the chunked GDN gives the same bits for calls cut there (64-token multiples) as for one call, in
         // either arithmetic (test_gated_delta_net split_bits_case, the Flash-Next and 27B geometries).
-        return path == FastPath::AdaptiveSpeculation || path == FastPath::DFlash2Pairs ||
+        return path == FastPath::AdaptiveSpeculation || path == FastPath::DFlash2Pairs || path == FastPath::DFlash2Rows ||
                path == FastPath::FreeCacheResume || path == FastPath::Preemption || path == FastPath::Q8SlicedK ||
                path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3 ||
                path == FastPath::ExpertA4ResidualDecode ||
@@ -829,7 +956,8 @@ A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType 
     out.ggml_experts = !nvfp4 && expert_format != QType::FP8_E4M3FN_B128;
     // Decode: Ornith-122B's W4A8 expert kernels 630 against 906 ms, FP4-Local's CPU team 80,926 against 29,371
     // columns/s (W4A4 banks keep their 4-bit route).
-    out.nvfp4_experts = nvfp4 && !configuration.a4_experts && !expert_a4_narrow;
+    // Flash-Next's 2,560-wide experts only: the W4A8 expert kernels are not qualified at Qwen4-35B-A3B's 2,048 x 512.
+    out.nvfp4_experts = nvfp4 && !configuration.a4_experts && !expert_a4_narrow && configuration.hidden == kFlashNextHidden;
     // Prefill: a GGUF import's dense projections on the 8-bit tiles; not yet measured end to end.
     out.ggml_dense_prefill = ggml_projections != 0;
     // Prefill: FP4-Local's MXFP8 dense on the block-scaled pair; not yet measured end to end.

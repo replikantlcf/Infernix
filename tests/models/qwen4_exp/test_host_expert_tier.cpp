@@ -344,6 +344,77 @@ bool fetch_all(DeviceSide& device, std::uint32_t layer, const std::vector<std::i
     return all;
 }
 
+// A request still open at a round change with every ticket finished (a landing lost: lose_next_landing_for_test) fails
+// at once with ECANCELED instead of after the device's bound, and fetch_cancel_report keeps the agent's view of it at
+// that change. The tier serves the next request.
+void test_fetch_cancel_report(const ExpertStore& store) {
+    infernix::ops::offloaded_moe::FetchChannel channel;
+    auto o  = options();
+    o.fetch = &channel;
+    HostExpertTier tier(store, o);
+    DeviceSide device{channel.channel(0)};
+    tier.begin_round(32);
+    tier.lose_next_landing_for_test();
+    const std::vector<std::int32_t> experts{0, 1, 2}; // layer 2 = keys 80..82: none in RAM, read through the ring
+    device.publish(2, experts);
+    // The agent takes the request inside this round (its response carries the request's sequence).
+    const auto* response = reinterpret_cast<const volatile infernix::ops::offloaded_moe::FetchResponse*>(device.channel.response);
+    const auto until     = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (response->sequence != device.sequence && std::chrono::steady_clock::now() < until) { std::this_thread::yield(); }
+    check(response->sequence == device.sequence, "fetch cancel report: the agent takes the request");
+    check(tier.fetch_cancel_report().find("cancelled") == std::string::npos, "fetch cancel report: none before a cancel");
+    tier.end_round();
+    tier.begin_round(32); // waits for the three reads, then the round change
+    std::uint32_t status = 0;
+    check(device.wait(2, status) == nullptr && status == ECANCELED,
+          "fetch cancel report: the request open at the round change fails with ECANCELED, not after the device's bound");
+    const std::string report = tier.fetch_cancel_report();
+    std::cout << "fetch cancel report: " << report << "\n";
+    check(report.find("device request 1 (layer 2, 3 records)") != std::string::npos &&
+              report.find("cancelled at the round change") != std::string::npos &&
+              report.find("(layer 2) open") != std::string::npos && report.find(" of 3 landed") != std::string::npos,
+          "fetch cancel report: the channel's words and the cancelled request's view at the change");
+    check(tier.fetch_stall_report().find("cancelled") == std::string::npos,
+          "fetch cancel report: not part of the stall report");
+    check(fetch_all(device, 1, {0, 1, 2}), "fetch cancel report: the next request lands with its bytes");
+    tier.end_round();
+}
+
+// A round change and the new round's first request while the agent thread is descheduled after its round check
+// (park_agent_for_test). The agent polls inside that check's critical section, so it takes the request only after
+// the round change and serves it in the new round. Polled after the unlock (until 2026-12-04), it took the request
+// under the last round's state, and its next pass's round change dropped it: before the round-change backstop the
+// records never landed (kErrorFetchStalled after the device's bound), with it the request failed with ECANCELED.
+void test_fetch_round_change_before_poll(const ExpertStore& store) {
+    infernix::ops::offloaded_moe::FetchChannel channel;
+    auto o  = options();
+    o.fetch = &channel;
+    HostExpertTier tier(store, o);
+    DeviceSide device{channel.channel(0)};
+    tier.begin_round(32);
+    check(fetch_all(device, 1, {0, 1, 2}), "round change before a poll: the first round's request lands");
+    tier.park_agent_for_test();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!tier.agent_parked_for_test() && std::chrono::steady_clock::now() < until) { std::this_thread::yield(); }
+    check(tier.agent_parked_for_test(), "round change before a poll: the agent stops after a round check");
+    tier.end_round();
+    tier.begin_round(32);
+    const std::vector<std::int32_t> experts{0, 1, 2}; // layer 2 = keys 80..82: none in RAM, read through the ring
+    device.publish(2, experts);
+    tier.resume_agent_for_test();
+    bool all = true;
+    std::uint32_t status = 0;
+    for (std::uint32_t i = 0; i < experts.size(); ++i) {
+        all = all && matches(device.wait(i, status), 2 * kExperts + static_cast<std::uint32_t>(experts[i]));
+        device.consume(i + 1);
+    }
+    check(all && status == 0,
+          "round change before a poll: the new round's first request lands with its bytes (not dropped or cancelled)");
+    check(tier.fetch_cancel_report().find("cancelled") == std::string::npos,
+          "round change before a poll: the backstop cancels nothing");
+    tier.end_round();
+}
+
 // Read-ahead (Options::ahead_min, ahead): a wide request also reads the next layer's first records
 // without a host copy, behind its own; the next request adopts them, so each record is read once
 // and lands whole. A request naming none of them releases their slots, and the round still ends.
@@ -2095,6 +2166,8 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string_view(argv[1]) == "--fetch") {
             test_fetch(store);
             test_fetch_stall_report(store);
+            test_fetch_cancel_report(store);
+            test_fetch_round_change_before_poll(store);
             test_read_ahead(store);
             test_fetch_unpinned(store);
             test_fetch_shared_ticket(store);

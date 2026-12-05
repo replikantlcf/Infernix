@@ -186,8 +186,16 @@ bool forked(const MoeExpertSource& source, std::int32_t max_jobs, std::int32_t c
 std::atomic<std::uint64_t> g_forked_calls[moe::kMaxColumns + 1] = {}, g_lost_forks[moe::kMaxColumns + 1] = {};
 
 // Which jobs a pass launch computes: all of them, only those resident in frames (their record is
-// resolved directly, so they need not wait for the stage kernel), or only the others.
-enum class PassPhase : int { All = 0, Resident = 1, Staged = 2 };
+// resolved directly, so they need not wait for the stage kernel), or only the others. InPlace: all of
+// them, each record resolved directly (a frame-resident expert's, else the bank's own record, read in
+// place): a call whose every record is already readable on the device (resident experts: the bank in
+// device memory, no staging, CPU, fetch or prefetch) needs no stage kernel at all.
+// InPlaceFrameless is InPlace for a source without a frame pool (frame_base null: Qwen4Exp's resident experts), whose
+// routed records are all the bank's, so a record's address needs no load of the frame table first: one dependent L2
+// read off the start of a one-column call's chain. Same bits. Qwen4-35B-A3B Dense8, INT8 KV, RTX 5090, 16 x (512 +
+// 256), two runs each (2026-12-04): plain decode 15.30-15.31 -> 15.20-15.24 s, DFlash2 one request 9.44-9.45 ->
+// 9.39-9.40, four requests 4.971 -> 4.979-4.992 (that width's run-to-run round counts move it by as much).
+enum class PassPhase : int { All = 0, Resident = 1, Staged = 2, InPlace = 3, InPlaceFrameless = 4 };
 
 // A job's record when no copy serves it: the layer's shared expert (MoeExpertSource::shared_record) or
 // a frame-resident expert; null otherwise.
@@ -201,7 +209,11 @@ __device__ __forceinline__ const std::uint8_t* pass_record(PassPhase phase, cons
                                                            int expert, const std::uint8_t* const* job_records,
                                                            int job) {
     if (phase == PassPhase::All) { return job_records[job]; }
+    if (phase == PassPhase::InPlaceFrameless) {
+        return expert == source.shared_expert ? source.shared_record : host_record(source, expert);
+    }
     const std::uint8_t* resident = resident_record(source, expert);
+    if (phase == PassPhase::InPlace) { return resident != nullptr ? resident : host_record(source, expert); }
     if ((resident != nullptr) != (phase == PassPhase::Resident)) { return nullptr; }
     return resident != nullptr ? resident : job_records[job];
 }
@@ -3251,7 +3263,7 @@ void require_fetch_channel(const MoeExpertSource& source, std::int32_t max_jobs)
 // counts cleared) or the tensor-core narrow kernels (x limbs, its jobs' gate/up CTA counts cleared), each encoded
 // once per call, or an NVFP4 W4A4 tensor-core narrow call's gate/up CTA counts cleared.
 // Whether prepare_x launches anything for the call (a ring, a ggml bank, an 8-bit NVFP4 call, a W4A16 narrow call
-// at Flash-Next's geometry: a16_rows_call implies a16_nmma_call, or a W4A4 narrow call with per-job counts).
+// at a tensor-core narrow geometry: a16_rows_call implies a16_nmma_call, or a W4A4 narrow call with per-job counts).
 bool prepares_x(const Tensor& x, const MoeExpertSource& source, const moe::wide::ExpertsWorkspace& layout) {
     const int columns   = static_cast<int>(x.ne[1]);
     const bool nvfp4_a8 = nvfp4_a8_call(source, columns);
@@ -3272,9 +3284,9 @@ void prepare_x(const Tensor& x, const MoeExpertSource& source, std::int32_t max_
     } else if (nvfp4_a8 || nvfp4_a8_wide) {
         launch_encode_x_nvfp4_a8(x, source, layout, stream);
     } else if (a16_rows_call(source, columns, layout)) {
-        launch_prepare_a16_rows(x, static_cast<int>(max_jobs), layout, stream);
+        launch_prepare_a16_rows(x, source.shape, static_cast<int>(max_jobs), layout, stream);
     } else if (a16_nmma_call(source, columns, layout)) {
-        launch_prepare_a16_nmma(x, static_cast<int>(max_jobs), layout, stream);
+        launch_prepare_a16_nmma(x, source.shape, static_cast<int>(max_jobs), layout, stream);
     } else if (a4_nmma_call(source, columns, layout) && layout.job_ctas != nullptr) {
         // The tensor-core narrow kernels' gate/up CTA counts (ZK-04).
         launch_prepare_a4_nmma(static_cast<int>(max_jobs), layout, stream);
@@ -3592,13 +3604,26 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     MoeExpertSource unlanded = source; // landing is for forked calls only
     unlanded.landing         = nullptr;
     unlanded.landing_slots   = 0;
+    // An NVFP4 bank's call whose every job is narrow and every record readable where it is (resident experts read in
+    // place: no staging, CPU jobs, fetch channel, host table or prefetch): the passes resolve each record themselves
+    // (PassPhase::InPlace, the pointer the stage kernel would have stored), so the stage kernel and its step in the
+    // chain go. Only the NVFP4 narrow kernels resolve records through pass_record (the GGUF, block-FP8 and wide
+    // kernels read job_records). Qwen4-35B-A3B plain decode spent 4.8-5.1 us a layer in it; without it one request's
+    // plain decode took 15.33-15.36 s against 15.64 (16 x (512 + 256), Dense8, INT8 KV, RTX 5090, 2026-12-04).
+    const bool in_place = !ggml && source.ggml.gate_up_format == QType::NVFP4_MUL && route_columns <= moe::kMaxColumns &&
+                          !use_wide && !cpu && fetch == nullptr && source.staging_slots == 0 &&
+                          source.host_table == nullptr && source.prefetched == nullptr && source.host_records != nullptr;
+    const PassPhase in_place_phase = source.frame_base == nullptr ? PassPhase::InPlaceFrameless : PassPhase::InPlace;
     for (int base = 0; base < max_jobs; base += pass_jobs) {
         const int jobs = std::min(pass_jobs, max_jobs - base);
-        CUDA_CHECK(pdl::launch_consumer({dim3(source.staging_slots > 0 ? kStageCtas : 1), dim3(kThreads), 0, stream},
-                                        stage_kernel, dispatch, unlanded, base, jobs, flags, job_records, fetch,
-                                        StageBytes{}));
+        if (!in_place) {
+            CUDA_CHECK(pdl::launch_consumer({dim3(source.staging_slots > 0 ? kStageCtas : 1), dim3(kThreads), 0, stream},
+                                            stage_kernel, dispatch, unlanded, base, jobs, flags, job_records, fetch,
+                                            StageBytes{}));
+        }
         launch_pass(x.ne[1], static_cast<const bf16*>(x.data), dispatch, source, top_k, job_records, flags, base, jobs,
-                    layout, outputs.ne[1], static_cast<bf16*>(outputs.data), stream);
+                    layout, outputs.ne[1], static_cast<bf16*>(outputs.data), stream,
+                    in_place ? in_place_phase : PassPhase::All);
         if (wide) { moe::wide::run_pass(*wide, base / pass_jobs, stream); }
     }
     if (wait_for_cpu) { moe_experts_cpu_wait(x, dispatch, source, max_jobs, workspace, outputs, stream); }

@@ -21,10 +21,16 @@ enum class DenseKernels : std::uint8_t { Bf16, Q8, Fp8Row, Nvfp4, Ggml, Mxfp8, O
 // What a Qwen3.8-Flash-Next fast path is qualified by (docs/maintainer/model-quality.md section 6):
 // the kernels it runs on (the dense family and whether the routed experts take 4-bit activations)
 // and the KV format. Approval follows the kernels (6.1): every artifact of a configuration shares it.
+// The model geometry, by its hidden width: Qwen3.8-Flash-Next's 2,560 and Qwen4-35B-A3B's 2,048. A geometry runs its
+// own instances of the kernels, so it is a configuration of its own, qualified apart.
+inline constexpr std::uint32_t kFlashNextHidden = 2560;
+inline constexpr std::uint32_t kQwen4MoeHidden  = 2048;
+
 struct FastPathConfiguration {
-    DenseKernels dense = DenseKernels::Bf16;
-    bool a4_experts    = false; // W4A4 experts (NVFP4 with activation scales), else 16-bit activations
-    KvCacheStorage kv  = KvCacheStorage::Int8Group64;
+    DenseKernels dense   = DenseKernels::Bf16;
+    bool a4_experts      = false; // W4A4 experts (NVFP4 with activation scales), else 16-bit activations
+    KvCacheStorage kv    = KvCacheStorage::Int8Group64;
+    std::uint32_t hidden = kFlashNextHidden; // the model geometry, by its hidden width
 
     bool operator==(const FastPathConfiguration&) const = default;
 };
@@ -43,9 +49,10 @@ struct FastPathConfiguration {
 // Whether the path passed the acceptance gate in this configuration (the registry, section 6.7).
 [[nodiscard]] bool fast_path_qualified(FastPath path, const FastPathConfiguration& configuration);
 
-// Whether screened-lm-head is qualified in some configuration with this KV format: elsewhere it is never selected
-// unless asked for, so the loader need not bind the LM head's screen (which keeps the head from being packed).
-[[nodiscard]] bool screened_lm_head_qualified_with(KvCacheStorage kv) noexcept;
+// Whether screened-lm-head is qualified in some configuration with this KV format and model geometry (hidden width):
+// elsewhere it is never selected unless asked for, so the loader need not bind the LM head's screen (which keeps the
+// head from being packed and costs its VRAM: 143 MB on Qwen4-35B-A3B).
+[[nodiscard]] bool screened_lm_head_qualified_with(KvCacheStorage kv, std::uint32_t hidden) noexcept;
 
 struct FastPathSelection {
     FastPathConfiguration configuration;

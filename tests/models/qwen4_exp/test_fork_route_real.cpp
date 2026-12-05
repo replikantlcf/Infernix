@@ -17,7 +17,9 @@
 //   infernix_qwen4_exp_fork_route_real_test mtp dflash2
 
 #include "models/qwen4_exp/program/prefix/test_taps.h"
+#include "dflash2_drafter.h"
 #include "engine_host.h"
+#include "resident_experts.h"
 #include "infernix/engine.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 
@@ -66,7 +68,7 @@ infernix::EngineOptions engine_options(const Setup& setup, std::string_view draf
         options.speculative.backend = infernix::SpeculativeBackend::Mtp;
     } else if (drafter == "dflash2") {
         options.speculative.backend     = infernix::SpeculativeBackend::DFlash2;
-        options.speculative.draft_model = setup.drafter;
+        options.speculative.draft_model = infernix::test::dflash2_draft_model(setup.drafter);
     } else {
         throw std::invalid_argument("the drafter must be mtp or dflash2");
     }
@@ -182,6 +184,10 @@ int main(int argc, char** argv) {
         // No case named: report it instead of passing with nothing checked.
         std::fprintf(stderr, "FAIL: usage: infernix_qwen4_exp_fork_route_real_test mtp|dflash2...\n");
         return 2;
+    }
+    if (infernix::test::resident_experts(engine_options(setup, "mtp"))) {
+        std::printf("SKIP: the routed experts are resident (no staging slots or forked expert calls)\n");
+        return 77;
     }
     try {
         int failures = 0;

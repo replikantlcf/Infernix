@@ -5,6 +5,7 @@
 export type UnixMs = number;
 
 export type ModelFamily =
+  | "qwen4-35b-a3b"
   | "qwen3.8-flash-next"
   | "qwen3.5-122b-a10b"
   | "qwen3.6-35b-a3b"
@@ -216,7 +217,7 @@ export interface ModelArtifact {
     context_auto: boolean;
   };
   offloaded_experts: boolean;
-  /** Qwen3.8-Flash-Next: needs an n-gram volume and takes --draft-model. */
+  /** Qwen3.8-Flash-Next and Qwen4-35B-A3B: need an n-gram volume and take --draft-model. */
   needs_ngram_volume: boolean;
   /** Takes a drafter artifact (--draft-model): Flash-Next a DFlash2 companion, the Qwen3.8-27B a DSpine drafter. */
   accepts_draft_model: boolean;
@@ -250,7 +251,7 @@ export interface DrafterArtifact {
   modified: UnixMs;
 }
 
-export type NgramFormat = "fp8" | "iq4_nl" | "bf16" | "nvfp4" | "unknown";
+export type NgramFormat = "fp8" | "iq4_nl" | "bf16" | "nvfp4" | "q8_0" | "bf16_p12" | "unknown";
 
 export interface NgramVolume {
   /** volume_id, 32 hex digits. */
@@ -658,6 +659,10 @@ export interface MetricsRequestRow {
    * pass's and its cut pass's together. Absent from servers built before 2026-12-02. */
   prefilled_tokens?: number;
   output_tokens: number;
+  /** Output tokens decode produced: those past each generation's first, which its prefill produced (a response
+   * that continued after a server-side tool has one generation per round). Absent from servers built before
+   * 2026-12-04. */
+  decode_tokens?: number;
   ttft_ms: number;
   prompt_ms: number;
   decode_ms: number;
@@ -1396,6 +1401,9 @@ export interface UsageRow {
   /** Prompt tokens computed (not from the cache). */
   prefill_tokens: number;
   output_tokens: number;
+  /** Output tokens decode produced (each generation's first came from its prefill); the decode rate is these over
+   * decode_s. Estimated for days saved before 2026-12-04 as the output less one per request. */
+  decode_tokens: number;
   prefill_s: number;
   decode_s: number;
 }

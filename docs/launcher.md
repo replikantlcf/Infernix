@@ -301,7 +301,7 @@ Defaults per family ([recommended settings per model](cli.md#recommended-setting
 
 | Family | Default launch parameters |
 |---|---|
-| all | `--max-concurrency 2 --kv-dtype int8 --preserve-thinking --tolerant-tool-calls --pending-timeout-ms 900000`, and `--spec auto --draft-tokens auto` when a drafter is available |
+| all | `--max-concurrency 2 --kv-dtype int8 --preserve-thinking --tolerant-tool-calls on --pending-timeout-ms 900000`, and `--spec auto --draft-tokens auto` when a drafter is available |
 | Qwen3.8-Flash-Next | `--max-context 262144 --lm-head-draft`, the best DFlash2 drafter found (`--draft-model`) and n-gram volume (`--ngram-volume`, unless `<artifact>.ngram` exists) |
 | Qwen3.8-27B | `--ngram-draft-tokens auto --max-context auto` (the context the GPU's memory holds beside the artifact, below); `--lm-head-draft` except on the NVFP4 conversions, whose DFlash2 drafts from the screened full head |
 | Qwen3.6-27B, Qwen3.6-35B-A3B | `--lm-head-draft` where the artifact has a proposal head; the 27B's context as for Qwen3.8-27B |
@@ -605,7 +605,10 @@ closed mid-reply keeps the chat without that reply.
 **Usage** totals the requests the launcher served, per day, model and client (the API key's name,
 `launcher chat` for the Chat page, else the client's address): requests, failures, prompt tokens and those from the prefix cache,
 computed prefill tokens, output tokens, and prefill and decode time, with a chart and a table over
-the last 7, 30 or 90 days or this month. The figures are the server's own for each request, matched to the
+the last 7, 30 or 90 days or this month. The decode rate counts the output tokens decode produced:
+each generation's first token comes from its prefill (a response that continued after a server-side
+tool has one generation per round). For days saved before 2026-12-04, which kept no such count, it
+is estimated as the output tokens less one per request. The figures are the server's own for each request, matched to the
 launcher's record by its request label, and are kept in `infernix-launcher-usage.json` (written at
 most every 30 seconds and when the launcher stops). Requests a server ended before they reached its
 records (a crash) are not counted.
