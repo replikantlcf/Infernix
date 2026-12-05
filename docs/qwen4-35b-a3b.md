@@ -155,7 +155,9 @@ every decode and verification width computes a column alike.
 
   Greedy output equalled plain decode on all 16 measured segments at two, three and four lanes (a request's output can
   still depend on the requests beside it: see the next point).
-- One kernel path, `expert-a4-residual`: prompt calls give their routed experts' inputs (x and h) as two NVFP4 terms
+- Three kernel paths. `router-mma`: a prompt's router on BF16 tensor cores (another FP32 summation order; prompts
+  2.5-2.7 % faster). `qsa-prepare-fused`: the QSA decode prepare in one kernel (BF16, INT8, FP8, NVFP4 and K8V4 KV;
+  plain decode 1.9 % faster). And `expert-a4-residual`: prompt calls give their routed experts' inputs (x and h) as two NVFP4 terms
   each, the second holding the first's remainder (an 8-bit-class precision), on the FP4 tensor cores, instead of
   16-bit integer limbs. Experts with at most 8 of a call's columns, decode and verification keep 16 bits (so an
   expert's arithmetic follows its column count in the call: a path that couples requests too). Prompts run
@@ -166,13 +168,20 @@ every decode and verification width computes a column alike.
 - The Dense8 artifact's 8-bit vocabulary head runs on BF16 tensor cores at every width (since 2026-12-04, on every
   route: other bits than before within the same FP32 bound, a column's bits independent of the call's width), at the
   DRAM floor where the earlier kernels slowed with the columns: DFlash2 rounds 1-2 % faster.
+- `--a16-activations` runs the experts on 16-bit activations in prompts as well as in decode: `expert-a4-residual` is
+  then off (`--fast-path expert-a4-residual` beside it is refused) and every other fast path stays. Its prompt calls
+  (as the reproducible route's) run every expert on BF16 tensor cores with FP32 sums, one arithmetic at every width, so
+  a prompt token's bits depend on neither the chunk width nor the other tokens routed to its experts; decode and
+  verification keep the exact 16-bit sums. Prompts then read at pp4096 18,841-18,853 and pp16384 18,364-18,367 tok/s
+  against the default's 21,445-21,466 and 20,691-20,701 (Dense8, INT8 KV, 2026-12-05, indicative; the exact integer
+  sums these prompt calls replaced read 15,935-15,949 and 15,749-15,763).
 - `--reproducible` turns these paths off: a request's output then never depends on the other requests (decoding beside
   others included). A conversation then resumes from the prefix cache only at multiples of the 4,096-token prefill
   chunk.
 - `--lossless` computes every operation correctly rounded (text, `--kv-dtype bf16`, no speculation).
 - Quality against the bit-exact artifact's lossless route (the perplexity corpus's quick set, 261,161 scored tokens,
   4,096-token windows; 2026-12-04, before `expert-a4-residual`: the default rows ran 16-bit prompt experts, as
-  `--reproducible` does):
+  `--reproducible` did before its BF16 prompt experts of 2026-12-05):
 
   | Artifact and route | Perplexity | KL divergence | Top-1 agreement |
   |---|---|---|---|
@@ -182,7 +191,19 @@ every decode and verification width computes a column alike.
   | Dense8, default (and `--reproducible`), `int8` KV | 4.7207 | 0.0193 | 94.8 % |
   | Dense8, `--lossless` | 4.7184 | 0.0176 | 95.1 % |
 
-- `--expert-a4-activations` (the experts' 4-bit activations) is refused: those kernels are not built at 2,048 × 512.
+- `--expert-a4-activations` (opt-in) runs the routed experts W4A4: x and h quantized to NVFP4 with RadixArk's
+  calibrated static input scales, as the checkpoint's ModelOpt export specifies, in every call (prompt, decode and
+  verification). It is lossier than the 16-bit default: each activation keeps a 1-bit E2M1 mantissa under its
+  16-value block's E4M3 scale, and the scales are static and shared by all 256 experts of a layer, so an input element
+  above 2,688 times the layer's scale is clipped (about 4.4 to 22 for x across the layers, 12 to 208 for h). The shared
+  expert stays 16-bit (it is a dense projection). It needs the experts resident in VRAM (the default; the offload
+  options refuse it) and is not combined with `--lossless --reference`. Its quality has not been measured on this
+  model yet; the arithmetic is qualified kernel by kernel against an FP64 oracle. Measured per layer (op level, not end
+  to end), its decode is 0-25 % slower than the default's 16 bits and its prompt calls are 3-9 % slower than the
+  default two-term route up to 1,024 columns and 13-18 % faster at 4,096-16,384. With it the five request-coupling paths
+  above are not selected (they are registered for 16-bit experts: no two-row drafting rounds, no preemption, resumes
+  on the prefill-chunk grid only), and an expert's arithmetic follows its column count
+  in a call (exact sums at up to 8 columns, FP32 tensor-core sums above).
 - `--a8-activations` finds no 8-bit route on this model.
 
 ## Images and video
@@ -196,18 +217,26 @@ becomes `<t seconds><|vision_start|>...<|vision_end|>` inside the template's own
 The artifact renders Qwen's compat chat template, which encodes conversations as the release's reference encoder
 (`encoding_qwen4.py`) does: the same text and ids for every thinking control, preserved reasoning, tools and tool
 results. Reasoning effort maps none to thinking off, minimal and low to low, medium and high to high, and xhigh and max
-to xhigh. Tool calls are Qwen3-Coder XML. By default (`--tolerant-tool-calls on`, this model's default for now) they are
-read by Infernix's normalizing and recovering parser. `--tolerant-tool-calls off` reads them exactly as the release's
-reference parser (`qwen4_detector.py`) does: a value that is not of its property's type stays text, and text after the
-first `<tool_call>` that is not a complete call is dropped ([serving](serving.md#openai-chat-completions)).
+to xhigh. Tool calls are Qwen3-Coder XML, read by Infernix's parser as for the other Qwen models: by default
+(`--tolerant-tool-calls on`, this model's default for now) with its normalization and recovery, and with
+`--tolerant-tool-calls off` in its strict all-or-nothing form. Where it reads output differently from the release's
+reference parser (`qwen4_detector.py`) is listed in [serving](serving.md#openai-chat-completions).
+
+## Ablation sidecars
+
+`--ablate FILE` cuts a direction out of the `attn` and `mlp` lanes of any of the 40 layers (`direction_dim` 2,048)
+inside the hyper-connection injects, and `--dynamic-ablation on` applies a sidecar's cut only to the requests its gate
+sends to it, read at the end of each user message ([Ablation sidecars](ablate.md#dynamic-ablation)). `tools/ablate`
+fits both for this model ([Fitting an ablation sidecar](ablate-fitting.md)); no sidecar has been fitted or published for
+it yet.
 
 ## Not supported yet
 
-- 4-bit (`--expert-a4-activations`) and 8-bit (`--a8-activations`) expert activations.
+- 8-bit (`--a8-activations`) expert activations.
 - The `screened-lm-head` fast path (the LM head scored from its 2-bit screen in greedy rounds) is not qualified at
   this model's width; `--fast-path screened-lm-head` runs it for measurement only. The proposal head's screen
   (`--screen-heads`) serves MTP with `--lm-head-draft`.
-- LoRA adapters, `--dynamic-ablation`, tree verification and GGUF imports.
+- LoRA adapters, tree verification and GGUF imports.
 
 ## Performance
 

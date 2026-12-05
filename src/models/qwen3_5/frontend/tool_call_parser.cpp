@@ -1,6 +1,5 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "models/qwen3_5/frontend/call_framing.h"
-#include "models/qwen3_5/frontend/qwen4_reference_calls.h"
 #include "models/output_text.h"
 #include "text/json_input.h"
 
@@ -1463,7 +1462,7 @@ CallMarkers::Open CallMarkers::step(char byte, bool token, std::string* text) {
     if (token) {
         // The model's `<tool_call>` token: a bare-marker prefix held before it was text.
         if (marker_ != 0) { release_held(text); }
-        if (!quoted()) { return Open::Token; }
+        if (!quoted(true)) { return Open::Token; }
         // Quoted: its bytes continue as ordinary text below.
     }
     if (marker_ != 0) {
@@ -1472,7 +1471,7 @@ CallMarkers::Open CallMarkers::step(char byte, bool token, std::string* text) {
         const std::string_view tag = std::string_view(held_).substr(held_.size() - marker_);
         if (matches_bare_marker(tag)) {
             // Quoted, or inside a `<tool_call>` that is text: text.
-            if (quoted() || after_text_wrapper()) {
+            if (quoted(false) || after_text_wrapper()) {
                 release_held(text);
                 return Open::None;
             }
@@ -1532,11 +1531,11 @@ void CallMarkers::release_held(std::string* text) {
     marker_ = 0;
 }
 
-bool CallMarkers::quoted() const {
+bool CallMarkers::quoted(bool token) const {
     if (!quotes_) { return false; }
     MarkdownCodeTracker before_marker = code_;
     before_marker.feed(std::string_view(held_).substr(0, held_.size() - marker_));
-    return before_marker.in_code();
+    return token ? before_marker.quotes_token() : before_marker.in_code();
 }
 
 bool CallMarkers::after_text_wrapper() const noexcept {
@@ -1550,6 +1549,7 @@ std::string_view CallMarkers::bare_close() const noexcept {
 }
 
 void CallMarkers::enter_call() noexcept {
+    if (quotes_ && held_.empty()) { code_.enter_call(); }
     held_.clear();
     marker_    = 0;
     tail_size_ = 0;
@@ -1583,11 +1583,22 @@ public:
         flush_string();
     }
 
-    // The end of the output: closing lines still open close their call.
-    void end() { framing_.end(*this); }
+    // The end of the output: closing lines still open close their call, unless they end a call quoted in its value and
+    // the output was `interrupted` (cut by its limit, the context or a cancellation).
+    void end(bool interrupted) { framing_.end(*this, interrupted); }
 
-    // Whether a call's closing lines were read and the next byte would decide what they are.
-    [[nodiscard]] bool closing() const noexcept { return framing_.closing(); }
+    // Whether the call may be over with no more of its value (CallFraming::may_complete). A quoted call's closing lines
+    // end a strict call only once it gave its last required parameter, as the companion lets it close (before that they
+    // go on with the value, and a cut there leaves the call open). Other closing lines close their call when the output
+    // is cut there, so they may always complete it.
+    [[nodiscard]] bool may_complete() const noexcept {
+        if (!framing_.may_complete()) { return false; }
+        if (!framing_.quote_closing() || tool_ == nullptr || !tool_->strict) { return true; }
+        for (std::size_t at = tool_->parameters.size(); at-- > 0;) {
+            if (tool_->parameters[at].required) { return static_cast<std::ptrdiff_t>(at) <= previous_; }
+        }
+        return true;
+    }
 
     [[nodiscard]] Status status() const noexcept {
         if (framing_.invalid()) { return Status::Invalid; }
@@ -1613,6 +1624,9 @@ private:
     [[nodiscard]] static bool may_open() noexcept { return true; }
     [[nodiscard]] static bool may_close() noexcept { return true; }
     [[nodiscard]] static bool continues() noexcept { return true; }
+    // Whether the raw value may quote calls: free text (Contract::Parameter::plain, an undeclared parameter's too), as
+    // the companion reads it, since the reading changes what the value holds.
+    [[nodiscard]] bool quotes() const noexcept { return parameter_ == nullptr || parameter_->plain; }
     [[nodiscard]] static bool utf8() noexcept { return false; }
     [[nodiscard]] static bool opener_bytes() noexcept { return true; }
     [[nodiscard]] static bool spelled_opener() noexcept { return true; }
@@ -1863,8 +1877,7 @@ ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
 ToolCallOutputDecoder::ToolCallOutputDecoder(std::shared_ptr<const ToolCallOutputContract> contract,
                                              std::size_t max_tool_name_length, bool tolerant)
     : contract_(std::move(contract)), markers_(contract_ && !contract_->constrained),
-      max_tool_name_length_(max_tool_name_length), tolerant_(tolerant),
-      reference_(contract_ && contract_->reference_qwen4 && !tolerant) {}
+      max_tool_name_length_(max_tool_name_length), tolerant_(tolerant) {}
 
 ToolCallOutputDecoder::~ToolCallOutputDecoder()                                          = default;
 ToolCallOutputDecoder::ToolCallOutputDecoder(ToolCallOutputDecoder&&) noexcept            = default;
@@ -1888,31 +1901,6 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
     if (text.empty()) { return {}; }
     if (!contract_) { return std::string(text); }
     fed_content_ = true;
-    if (reference_) {
-        // The reference reads `<tool_call>` as text, however it was generated: the content is what precedes the
-        // first one, and everything from it on is the region (never content).
-        if (saw_tool_marker_) {
-            tool_region_.append(text);
-            return {};
-        }
-        std::string pending = std::move(reference_held_);
-        reference_held_.clear();
-        pending.append(text);
-        std::string visible;
-        if (const std::size_t open = pending.find(kQwen4ReferenceOpen); open != std::string::npos) {
-            saw_tool_marker_ = true;
-            tool_region_     = pending.substr(open);
-            visible          = pending.substr(0, open);
-        } else {
-            const std::size_t held = qwen4_reference_partial_open(pending);
-            reference_held_        = pending.substr(pending.size() - held);
-            visible                = pending.substr(0, pending.size() - held);
-        }
-        const auto suppressed = std::min(continuation_withheld_bytes_, visible.size());
-        visible.erase(0, suppressed);
-        continuation_withheld_bytes_ -= suppressed;
-        return visible;
-    }
     if (saw_tool_marker_) {
         append_region(content, 0);
         if (stream_) { stream_->feed(text, content.tool_call_tokens); }
@@ -1970,15 +1958,12 @@ void ToolCallOutputDecoder::initialize_continuation(std::string_view prefix) {
     if (stream_) {
         // The call the prefix began streams with the generation's first output, prefix included,
         // so its deltas still concatenate to its arguments.
-        // Closing lines at the prefix's end complete its call unless value text follows them.
-        if (!stream_->calls().empty() || stream_->closing() ||
+        // Closing lines at the prefix's end complete its call unless value text follows them (a quoted call's closing
+        // lines and their `\n` leave it open).
+        if (!stream_->calls().empty() || stream_->may_complete() ||
             stream_->status() == ConstrainedToolStream::Status::Invalid)
             throw RequestError(RequestErrorKind::InvalidToolConstraint,
                                "tool continuation must contain no completed or malformed calls");
-    } else if (reference_ && saw_tool_marker_) {
-        if (!parse_qwen4_reference_calls(tool_region_, *contract_).empty())
-            throw RequestError(RequestErrorKind::InvalidToolConstraint,
-                               "tool continuation must contain no completed calls");
     } else if (saw_tool_marker_) {
         std::vector<RawToolCall> calls;
         (void)QwenToolRegionParser(tool_region_, region_tool_calls_, 0, max_tool_name_length_,
@@ -1988,7 +1973,7 @@ void ToolCallOutputDecoder::initialize_continuation(std::string_view prefix) {
             throw RequestError(RequestErrorKind::InvalidToolConstraint,
                                "tool continuation must contain no completed calls");
     }
-    continuation_withheld_bytes_ = (reference_ ? reference_held_.size() : markers_.held().size()) + tool_region_.size();
+    continuation_withheld_bytes_ = markers_.held().size() + tool_region_.size();
 }
 
 ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reason,
@@ -1996,25 +1981,6 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reaso
     if (finished_) { throw std::logic_error("tool-call output decoder is already finished"); }
     finished_ = true;
     if (!contract_) { return {}; }
-
-    if (reference_) {
-        // The reference's turn: the content streamed already (a partial opener the output ended on is content), and
-        // the region's complete calls; the region's other text is dropped, as the reference drops it.
-        Terminal result;
-        if (!saw_tool_marker_) {
-            result.content = std::move(reference_held_);
-            result.content.erase(0, std::min(continuation_withheld_bytes_, result.content.size()));
-            continuation_withheld_bytes_ = 0;
-            return result;
-        }
-        result.tool_calls                             = parse_qwen4_reference_calls(tool_region_, *contract_);
-        result.diagnostics.marker_seen                = true;
-        result.diagnostics.structured_call_count      = static_cast<std::uint32_t>(result.tool_calls.size());
-        result.diagnostics.required_arguments_missing = calls_missing_required(*contract_, result.tool_calls);
-        if (result.tool_calls.empty()) { result.diagnostics.fallback_reason = FallbackReason::MalformedStructure; }
-        tool_region_.clear();
-        return result;
-    }
 
     // Only a turn the model ended itself recovers calls from its open thinking; an output,
     // context or cancellation cut leaves a call it was still deliberating over unexecuted.
@@ -2030,11 +1996,11 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reaso
     }
 
     if (stream_) {
-        stream_->end(); // a call whose closing lines ended the output completes now
-        const auto status      = stream_->status();
         const bool interrupted = reason == FinishReason::OutputLimit ||
                                  reason == FinishReason::ContextCapacity ||
                                  reason == FinishReason::Cancelled;
+        stream_->end(interrupted); // a call whose closing lines ended the output completes now
+        const auto status = stream_->status();
         if (status == ConstrainedToolStream::Status::Invalid ||
             (!interrupted && status != ConstrainedToolStream::Status::Complete))
             throw std::logic_error("committed tool grammar and parameter decoder disagree");

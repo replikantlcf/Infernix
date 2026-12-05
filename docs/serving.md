@@ -606,7 +606,15 @@ container's content (after at most three columns of indentation) is never inside
 earlier line: a response cannot know that such a backtick run is never closed (CommonMark then makes
 it text), and a stray backtick in a sentence before the call must not turn the call into text. Only
 the text before the marker decides, so streamed and complete responses agree. A marker after a closed
-fence, or after a sentence on the same line, still opens a call.
+fence, or after a sentence on the same line, still opens a call. So does the model's `<tool_call>` token
+straight after a fence's run (three or more backticks or tildes starting the line, nothing between), whether
+that run would open a fence or close the open one: the model closes its code on the call's line (a
+Qwen4-35B-A3B output closed a file it had shown that way, and its call was published as text), while a
+quoted example usually puts the token on the next line or in a code span. The cost: a quoted example that
+puts the token on the fence's own line (```` ```<tool_call> ```` with the call on the lines after), or quotes
+it in a three-backtick span at a line's start (```` ```<tool_call>``` ````), opens a call. An info string or a
+blank between the run and the token, a run shorter than the open fence's, and a bare opener after a run stay
+code.
 
 By default the unconstrained parser keeps that all-or-nothing behaviour (Qwen4-35B-A3B's default is the
 reverse, below). With `--tolerant-tool-calls on` the server recovers a call instead when the model adds a suffix after a
@@ -686,25 +694,19 @@ ordinary tokens, which stays text. An assistant prefill is the client's text, so
 spells is the opener of the call it continues.
 
 **Qwen4-35B-A3B** (`Qwen4MoeForCausalLM`) runs `--tolerant-tool-calls on` unless the option is given (for now): the
-parser described above, with every normalization and recovery it makes. With `--tolerant-tool-calls off` it reads its
-tool calls exactly as its release's reference parser, `qwen4_detector.py` (SGLang's `--tool-call-parser qwen4`), does,
-rather than with the strict form of Infernix's parser that the other models use. Then the answer text is what precedes the first
-`<tool_call>`, however it was generated (a token or ordinary text, quoted in Markdown or not), and everything from it on
-is read only for calls: text there that is not a complete call is dropped, as the reference drops it. A call is
-`<tool_call>`, a line break, `<function=NAME>`, a line break, its parameters, `</function>`, a line break and
-`</tool_call>` (each line break `\n` or `\r\n`); the name is stripped of whitespace, a call with an empty name is skipped,
-and any name is kept, declared or not. A parameter is `<parameter=KEY>`, a line break, the value, a line break and
-`</parameter>`, starting the call's body or a line, with the key as written; the value ends at the first line that
-starts with `</parameter>`, and a repeated key keeps its first position and its last value. A value is decoded by its
-property's type in the tool's schema: `type` (a list's first type that is not `null`), else the first non-null type of
-`anyOf` or `oneOf`, else `object` where it has `properties`, `array` where it has `items`, else the type every `enum`
-value has. A string property keeps the text. Otherwise the text is read as one JSON value and kept when it is of the
-property's type (an integer property also takes an integral number such as `5.0`, as `5`); any other text, such as
-`True` for a boolean or `None` for a nullable integer, is kept as a string, and a property without a type keeps any JSON
-value. The one difference from the reference: Python's JSON reader also takes `NaN` and `Infinity`, which the arguments
-cannot carry, so those stay text. Calls are published when the turn ends, constrained calls too (with tool constraints the
-grammar still shapes each call; its argument deltas are not streamed). The `tool_call_parse` diagnostics count the calls,
-and a turn whose calls region holds none reports `malformed_structure`.
+parser described above, with every normalization and recovery it makes; `off` is its strict form, as for the other
+models. Its release's reference parser, `qwen4_detector.py` (SGLang's `--tool-call-parser qwen4`), reads a well-formed
+call alike, except where the conversion above differs from its schema rules: an integer property keeps an integral
+number as written (`5.0`, where the reference gives `5`); a value that is JSON, or a boolean in any case, keeps that JSON
+type for a property of another type (the reference keeps such text as a string); `null` is the null value wherever the
+property admits it; an empty value of a non-string property is left out (the reference keeps `""`); and an enum that
+mixes types is a string property. Whitespace held before the first call is not part of the answer text, and a
+`<tool_call>` inside Markdown code is answer text (the reference starts the calls there). On malformed output the
+reference reads every call it can find and drops the region's other text; here the strict form keeps such a region as
+text and the tolerant form recovers as described above (after a complete call it drops the rest of the region as a
+suffix, a later call too, reported as `truncated_tail`), and on the unconstrained route a parameter key is stripped of
+surrounding whitespace, closing lines followed by more value text are the value's, and a value keeps its `\r\n`.
+`infernix_qwen4_exp_tool_calls_test` reads the release's golden turns on both routes.
 
 ### Tool constraints
 
@@ -785,9 +787,19 @@ A raw value holds the delimiter `\n</parameter>` only inside the whole call's cl
 (`\n</parameter>\n</function>\n</tool_call>`) that more value text follows, as in a file that documents
 the call format: the call ends where the output then ends or a newline and the next call's token
 begin (the token is not admitted straight after the closing lines), so a streamed call's last
-fragment arrives with that next token or with the end of the turn. A value
-cannot hold `\n</parameter>` followed by a parameter opener; a string with a length bound or a pattern
-cannot hold the closing lines either. Unsatisfiable required values are rejected.
+fragment arrives with that next token or with the end of the turn. Such a free-text value (any value
+of a non-strict tool, or a strict string without a pattern, length bound or members) may also quote
+whole calls, as an edit or a file that documents the call format does: the model's `<tool_call>` token
+followed by `\n<function=` opens a quoted call, which is the value's text up to its closing lines, so
+none of its parameter lines or `\n</parameter>` closers ends the value. After a quoted call's closing
+lines, a newline and the `<tool_call>` token open another quoted call (not the next call), other text
+continues the value, and the end of the output closes the call, unless the output was cut (token limit,
+context or cancellation), which leaves the call cut. After a quoted parameter's closer, a line opening
+a parameter that the outer call declares and has not given yet ends the value and opens that
+parameter, as a snippet that stops inside a quoted parameter needs; any other parameter line there is
+the quoted call's text. Otherwise a value cannot hold `\n</parameter>` followed by a parameter opener;
+a string with a length bound or a pattern cannot hold the closing lines either. Unsatisfiable required
+values are rejected.
 Integer arguments use signed 64-bit values; number arguments use finite binary64-compatible
 representations. Unsupported schemas fail with HTTP 400 before generation.
 
@@ -810,8 +822,9 @@ are then incomplete JSON) and closes with the terminal status; it stays out of t
 and of stored history. Each protocol renders the steps in its own events (below). Free tool output
 (`tool_constraints:"auto"` without a constraint that applies) still publishes its calls whole in the
 terminal event sequence, since a malformed region there reverts to text.
-Assistant continuation may finish a partial call; a prefix containing a completed call is rejected.
-The call such a prefix began streams from its start, prefix included.
+Assistant continuation may finish a partial call; a prefix containing a completed call, or ending with
+closing lines on which the output could end the call, is rejected (a quoted call's closing lines and
+their newline leave it open). The call such a prefix began streams from its start, prefix included.
 
 Messages enter the selected template in their input order. The maintained Qwen templates keep
 system/developer messages at their original positions. Where the selected template cannot render an
@@ -2157,6 +2170,7 @@ log-likelihood requests of evaluation harnesses such as lm-evaluation-harness.
 | `continuation` | **Required**, non-empty. Encoded as raw text after the prompt; each of its tokens is one scored position. Position 0 is the prompt's own next-token distribution, whatever the continuation's first token is. Raw text (here and a raw `prompt`) encodes a special token's text as that token on every model, as Hugging Face's tokenizers do by default: on Inkling 2, whose chat prompt ends after a closed message, a continuation that starts with `<\|message_model\|><\|content_text\|>` scores the reply header at positions 0 and 1 and the answer's first token at position 2. |
 | `top_k` | `0` to `256`: the most probable tokens returned per position, in descending order. Above `256` is refused (`top_k_out_of_range`), never narrowed. |
 | `hidden_states` | Optional, `true` or `false` (default). `true` also returns every layer's hidden state at the prompt's last token, the position whose distribution is position 0 (below). Not on `--lossless` (`invalid_score_request`). |
+| `hidden_states_position` | Optional, `"prompt_end"` (default) or `"last_user_end"`: with `hidden_states` true and `apply_chat_template` true, the hidden states at the end of the prompt's last user message (its closing `<\|im_end\|>`, where [`--dynamic-ablation`](ablate.md#dynamic-ablation)'s gate reads) instead of its last token. Qwen4-35B-A3B only (another model answers `invalid_score_request`); anything else is `invalid_hidden_states_position`. |
 | `model` | Optional. Resolved as on `/v1/chat/completions`: another name than the server's answers `404` `model_not_found` (unless `--any-model-name`). The response's `model` is the server's public model ID. |
 
 An unknown field is refused with `400` and `code: "unknown_field"`. Prompt plus continuation must fit
@@ -2274,8 +2288,8 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--lossless` | run the lossless route: every operation of the model's Hugging Face forward pass computed exactly and rounded once to the dtype it has there (weights decoded exactly, sums exact, logits correctly rounded to `--logits-dtype`, FP32 by default), so a request's output depends on the request and the artifact alone: not on the build, the prefill chunk, prefill or decode, other requests, the prefix cache or preemption. Text requests with `--kv-dtype bf16` (whose pages then hold V as BF16) and no speculation; no fast path runs, so it is slower than the reproducible route. Sampled tokens are drawn by Gumbel-max keyed by the seed, position and token ([definition](maintainer/lossless-route.md)). Qwen3.8-Flash-Next GGUF imports whose routed experts hold IQ2_XXS, IQ2_XS or Q5_0 records (GSQ-RCO IQ3_XXS, Unsloth's dynamic quants) are refused at load: the lossless expert pass has no arms for them yet | off |
 | `--fast-path NAME` | also run this fast path (a name from the [registry](maintainer/model-quality.md#67-fast-path-registry)), qualified for the configuration or not; repeatable. For qualification and timing runs (with `--reproducible`, it times one path against the reproducible route): a path that cannot apply to the loaded model fails startup (Inkling 2 takes `prompt-int8-scores` and `prompt-pv16`, [guide](inkling2-mini.md)) | none |
 | `--no-fast-path NAME` | leave this fast path out of the default route's selection; repeatable. For leave-one-out timing runs (the default route against itself without one path): a path the configuration does not select, one also given to `--fast-path`, `--reproducible` and `--lossless` fail startup | none |
-| `--expert-a4-activations` | [nvidia/Qwen3.8-Flash-Next-FP4-Local](qwen3_8-flash-next.md#nvidia-fp4-local-checkpoint) only: run the routed experts with 4-bit NVFP4 activations (W4A4) at the activation scales NVIDIA calibrated for this checkpoint, instead of the 16-bit activations NVIDIA serves it with. Changes the output (a saved prefix-cache file from the other setting is not loaded). Every other artifact refuses it: their experts' arithmetic is fixed by the conversion | off: 16-bit expert activations |
-| `--a16-activations` | 16-bit activations where the checkpoint specifies fewer bits. Qwen3.8-Flash-Next artifacts whose routed experts are NVIDIA's W4A4 NVFP4 (Dense8, recipe A and the NVFP4-QAD artifacts, whose shared experts follow): run them with 16-bit activations, the weight-only banks' exact arithmetic, instead of the 4-bit activations the checkpoint specifies at NVIDIA's calibrated scales. NVIDIA's NVFP4 Qwen3.8-27B artifacts (and NVFP4-QAD's bit-exact conversion): every text projection 16-bit, its NVFP4 layers instead of 4-bit and its FP8 layers instead of 8-bit prompt activations (with its own fast paths, those measured faster under the flag: [model-quality](maintainer/model-quality.md#67-fast-path-registry)). Inkling 2: its routed experts take 16-bit activations instead of the checkpoint's four-over-six NVFP4 ones (Qwen3.8-Flash-Next's exact W4A16 arithmetic, the experts' amax / denominator as the multiplier) and MXFP8 ones (W8A16: E4M3 weights widened exactly to BF16 on tensor cores); deterministic and request-invariant, so `--reproducible` accepts it. Measured (inkling2-mini, RTX 5090, infernix_bench C = 1, 2026-11-22): decode 184.9 → 188.1 tok/s, prefill 16,387 → 3,383 tok/s at 2,048 (prompt calls run the narrow kernels: no A16 grouped GEMM yet). Changes the output, and the engine warns at launch: the default follows NVIDIA's specification and reads long prompts faster (Dense8, RTX 5090, 2026-10-31: 128K prompts 16.7 s against 12.2 s; decode rounds 2-6 % faster; [guide](qwen3_8-flash-next.md#a16-activations)). Artifacts whose experts already run 16-bit accept it unchanged; `--expert-a4-activations`, `--a8-activations` and `--lossless` refuse it | off |
+| `--expert-a4-activations` | [nvidia/Qwen3.8-Flash-Next-FP4-Local](qwen3_8-flash-next.md#nvidia-fp4-local-checkpoint) and [Qwen4-35B-A3B](qwen4-35b-a3b.md#routes-and-precision) (resident experts) only: run the routed experts with 4-bit NVFP4 activations (W4A4) at the checkpoint's calibrated static activation scales, instead of the default 16-bit activations. Lossier; changes the output (a saved prefix-cache file from the other setting is not loaded). Every other artifact refuses it: their experts' arithmetic is fixed by the conversion | off: 16-bit expert activations |
+| `--a16-activations` | 16-bit activations where the checkpoint specifies fewer bits. Qwen3.8-Flash-Next artifacts whose routed experts are NVIDIA's W4A4 NVFP4 (Dense8, recipe A and the NVFP4-QAD artifacts, whose shared experts follow): run them with 16-bit activations, the weight-only banks' exact arithmetic, instead of the 4-bit activations the checkpoint specifies at NVIDIA's calibrated scales. NVIDIA's NVFP4 Qwen3.8-27B artifacts (and NVFP4-QAD's bit-exact conversion): every text projection 16-bit, its NVFP4 layers instead of 4-bit and its FP8 layers instead of 8-bit prompt activations (with its own fast paths, those measured faster under the flag: [model-quality](maintainer/model-quality.md#67-fast-path-registry)). Inkling 2: its routed experts take 16-bit activations instead of the checkpoint's four-over-six NVFP4 ones (Qwen3.8-Flash-Next's exact W4A16 arithmetic, the experts' amax / denominator as the multiplier) and MXFP8 ones (W8A16: E4M3 weights widened exactly to BF16 on tensor cores); deterministic and request-invariant, so `--reproducible` accepts it. Measured (inkling2-mini, RTX 5090, infernix_bench C = 1, 2026-11-22): decode 184.9 → 188.1 tok/s, prefill 16,387 → 3,383 tok/s at 2,048 (prompt calls run the narrow kernels: no A16 grouped GEMM yet). Changes the output, and the engine warns at launch: the default follows NVIDIA's specification and reads long prompts faster (Dense8, RTX 5090, 2026-10-31: 128K prompts 16.7 s against 12.2 s; decode rounds 2-6 % faster; [guide](qwen3_8-flash-next.md#a16-activations)). Qwen4-35B-A3B: its prompt experts take 16-bit activations as its decode does (on BF16 tensor cores with FP32 sums, as `--reproducible`'s prompts), instead of the default's two 4-bit terms (`expert-a4-residual`; a `--fast-path` request for it beside the option is refused; [guide](qwen4-35b-a3b.md#routes-and-precision)). Artifacts whose experts already run 16-bit accept it unchanged; `--expert-a4-activations`, `--a8-activations` and `--lossless` refuse it | off |
 | `--a8-activations` | Approximate: 8-bit activations instead of a projection's own arithmetic where that measured faster (a route stays only where it does), and on the NVFP4 Qwen3.8-27B artifacts at every NVFP4 and FP8 projection (below). Decode and verification calls: int8 codes with an FP32 scale per 32 values (as llama.cpp's Q8_1) in a GGUF import's dense projections (calls of up to 31 columns) and in routed experts (GGUF blocks, NVFP4 W4A16 banks; calls of up to 128 columns) with their CPU-served misses. Prefill calls: on the same codec, a GGUF import's dense projections (32 or more columns) and those routed experts (more than 128 columns, in place of `expert-a4-residual`'s A4 terms where that runs); a groupwise Q4 MLP gate/up with int8 activations per token (the groupwise 27B artifacts with Q4 gate/up; 256 or more columns); MXFP8 dense projections with two E4M3 terms per 32 values (NVIDIA FP4-Local). Every call, decode included: a dense artifact whose NVFP4 projections permit 4-bit activations and whose other 4- and 8-bit text projections are NVFP4 or row-scaled FP8 (the NVFP4 Qwen3.8-27B artifacts: NVIDIA's exports and NInfer's official NVFP4, Quasar and Uncensored, all in their form) takes 8-bit activations at every width of every such projection, for precision comparisons rather than speed (NVFP4: the codec above; FP8: one E4M3 term, the static scale where the artifact stores one); the head and the drafters keep their routes. Every other call keeps its route: the Q8, FP8, NVFP4 and BF16 dense projections of other artifacts, resident experts, and block-FP8 experts; NVIDIA's W4A4 experts (Dense8, recipe A, and the NVFP4-QAD artifacts' routed and shared experts) take the 8-bit route in place of their 4-bit one, with a launch warning (on Dense8 it decodes 5-9 % faster but reads long prompts 28 % slower). On a GGUF import it also rewrites the BF16 hyper-connection matrices as 8-bit weights at load, lossy too ([guide](qwen3_8-flash-next.md#a8-activations)). Inkling 2: 8-bit activations in every call at every width, as Basalt runs the model (not only where faster): the attention input and output projections and the head on the `--q8-weights` matrices (the flag implies it) with the codec above on int8 tensor cores, and the NVFP4 layers' routed experts W4A8 instead of the checkpoint's 4-bit four-over-six activations (decode, verification and prompt calls give an entry the same bits); the MXFP8 experts keep their W8A8, the message gates and the router 16-bit activations. Measured (inkling2-mini, RTX 5090, 2026-11-23, perplexity quick set, bf16 KV): PPL 4.0261 against the default's 4.0314, KL from the default 0.0084 (`--q8-weights` alone 0.0106); [design](maintainer/inkling2_mini-design.md). Changes the output (a saved prefix-cache file from the other setting is not loaded); `--reproducible`, `--lossless` and artifacts with none of these routes refuse it (the Qwen3.6-35B-A3B and the official FP8 import among them) | off |
 | `--q8-weights` | Approximate: 8-bit weights where they measured faster. Inkling 2's attention input and output projections and head become int8 with an FP16 scale per 32 values at load (the head in place of its lossless bf16_p12 packing), and their BF16 copies are freed; the activations stay 16-bit and every route stays request-invariant ([options](cli.md)). Changes the output; `--reproducible`, `--lossless` and other artifacts refuse it | off |
 | `--embedding-host` | Qwen3.5-family and Inkling 2 artifacts: keep the token embedding in pinned host memory and read its rows zero-copy, as artifacts with offloaded experts always do, so its VRAM (1.18 GiB on the 27B) goes to the KV and prefix caches. Same output; a prompt chunk reads its rows over PCIe. With `--vision-offload on` the encode window then borrows only the output head and whichever proposal head and MTP drafter the artifact has, so an image whose window needs more is refused (on the 27B the largest image `--vision-max-merged 12288` admits still fits) | off: in VRAM |

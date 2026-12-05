@@ -228,6 +228,12 @@ int main() {
                               "expert-a4-residual-3 is not registered on Qwen4-35B-A3B");
             failures += check(!q::fast_path_applies(FastPath::ExpertA4ResidualDecode, moe35b, options),
                               "expert-a4-residual-decode does not apply at Qwen4-35B-A3B's geometry");
+            // gdn_input_proj_conv_snapshot's routes form has no [12288, 2048] parent: forcing gdn-conv-fused there failed
+            // at the startup capture; now it does not apply.
+            failures += check(!q::fast_path_applies(FastPath::GdnConvFused, moe35b, options),
+                              "gdn-conv-fused does not apply at Qwen4-35B-A3B's geometry");
+            failures += check(q::fast_path_qualified(FastPath::RouterMma, moe35b),
+                              "router-mma is qualified on Qwen4-35B-A3B with every KV format");
         }
     }
     // expert-a4-residual-decode, the narrow form (GPU narrow kernels and the CPU engine), serves the same
@@ -631,11 +637,41 @@ int main() {
                                       with_dflash2.selected(FastPath::ExpertA4Residual) &&
                                       with_mtp.selected(FastPath::ExpertA4Residual) &&
                                       !with_dflash2.selected(FastPath::ExpertA4Residual3) &&
-                                      with_mtp.paths.size() == 4 && with_dflash2.paths.size() == 5,
-                                  "Qwen4-35B-A3B selects the request-coupling paths (dflash2-rows with DFlash2) and one "
-                                  "kernel path, expert-a4-residual");
+                                      with_dflash2.selected(FastPath::RouterMma) &&
+                                      with_dflash2.selected(FastPath::QsaPrepareFused) &&
+                                      !with_dflash2.selected(FastPath::Q8SlicedK) &&
+                                      !with_dflash2.selected(FastPath::GdnF16Accumulate) &&
+                                      with_mtp.paths.size() == 6 && with_dflash2.paths.size() == 7,
+                                  "Qwen4-35B-A3B selects the request-coupling paths (dflash2-rows with DFlash2) and the "
+                                  "kernel paths expert-a4-residual, router-mma and qsa-prepare-fused");
                 failures += check(with_dflash2.forward().expert_a4_terms == 2 && !with_dflash2.forward().expert_a4_narrow,
                                   "Qwen4-35B-A3B's prompt experts take two terms; decode stays 16-bit");
+                // --a16-activations: 16-bit expert activations in both classes (design §9.4, row 8a). The two-term
+                // prompt route neither applies nor is selected; every other path stays; asking for it is refused,
+                // naming the option; --reproducible selects nothing (exact A16 everywhere).
+                infernix::EngineOptions a16 = dflash2;
+                a16.expert_a16_activations  = true;
+                const q::FastPathSelection with_a16 = q::select_fast_paths(*config, true, a16);
+                failures += check(!q::fast_path_applies(FastPath::ExpertA4Residual, with_a16.configuration, a16) &&
+                                      !q::fast_path_applies(FastPath::ExpertA4Residual3, with_a16.configuration, a16) &&
+                                      !with_a16.selected(FastPath::ExpertA4Residual) &&
+                                      with_a16.forward().expert_a4_terms == 0 && !with_a16.forward().expert_a4_narrow &&
+                                      with_a16.paths.size() + 1 == with_dflash2.paths.size() &&
+                                      with_a16.selected(FastPath::DFlash2Rows) &&
+                                      with_a16.selected(FastPath::FreeCacheResume),
+                                  "--a16-activations keeps Qwen4-35B-A3B's prompt experts on 16-bit activations and "
+                                  "every other path");
+                for (const FastPath two_term : {FastPath::ExpertA4Residual, FastPath::ExpertA4Residual3}) {
+                    infernix::EngineOptions asked = a16;
+                    asked.fast_path_candidates    = {two_term};
+                    failures += check(refusal(*config, asked).find("--a16-activations") != std::string::npos,
+                                      "an A4-residual candidate beside --a16-activations is refused, naming the option");
+                }
+                infernix::EngineOptions a16_reproducible = a16;
+                a16_reproducible.fast_paths              = false;
+                const q::FastPathSelection reproducible = q::select_fast_paths(*config, true, a16_reproducible);
+                failures += check(reproducible.paths.empty() && reproducible.forward().expert_a4_terms == 0,
+                                  "--reproducible with --a16-activations selects no path (exact A16 everywhere)");
             }
             // dflash2-rows is Qwen4-35B-A3B's (resident experts): Flash-Next's configurations keep two-row rounds.
             infernix::EngineOptions flash_dflash2 = served;

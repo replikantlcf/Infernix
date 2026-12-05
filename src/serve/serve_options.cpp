@@ -370,16 +370,18 @@ std::string serve_usage_text(const char* argv0) {
            "                             (qualification and timing runs; repeatable)\n"
            "  --no-fast-path NAME        leave this selected fast path out of the default\n"
            "                             route (leave-one-out timing runs; repeatable)\n"
-           "  --expert-a4-activations    nvidia/Qwen3.8-Flash-Next-FP4-Local only: run its\n"
-           "                             routed experts with 4-bit (NVFP4) activations, using\n"
-           "                             the activation scales NVIDIA calibrated for them.\n"
-           "                             Changes the output. No other artifact supports it\n"
-           "                             (default: 16-bit activations, as NVIDIA serves it)\n"
+           "  --expert-a4-activations    nvidia/Qwen3.8-Flash-Next-FP4-Local and Qwen4-35B-A3B\n"
+           "                             (resident experts) only: run the routed experts with\n"
+           "                             4-bit (NVFP4) activations, using the checkpoint's\n"
+           "                             calibrated static activation scales. Lossier; changes\n"
+           "                             the output. No other artifact supports it (default:\n"
+           "                             16-bit activations)\n"
            "  --a16-activations          16-bit activations where the checkpoint specifies\n"
            "                             fewer bits: Qwen3.8-Flash-Next routed experts that are\n"
            "                             NVIDIA's W4A4 NVFP4 (Dense8, recipe A, NVFP4-QAD and its\n"
-           "                             shared experts), and the NVFP4 (4-bit) and FP8 (8-bit)\n"
-           "                             layers of NVIDIA's NVFP4 Qwen3.8-27B. Changes the\n"
+           "                             shared experts), the NVFP4 (4-bit) and FP8 (8-bit)\n"
+           "                             layers of NVIDIA's NVFP4 Qwen3.8-27B, and Qwen4-35B-A3B's\n"
+           "                             prompt experts (two 4-bit terms by default). Changes the\n"
            "                             output; the default follows NVIDIA and is recommended\n"
            "                             (default: off; other artifacts already run 16-bit)\n"
            "  --a8-activations           8-bit activations where they measured faster: decode\n"
@@ -512,7 +514,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             its attention and/or MLP residual writes. Absent:\n"
            "                             byte-identical to the standard engine. Not combinable\n"
            "                             with --lossless; startup-fixed (graphs bake the hooks)\n"
-           "  --dynamic-ablation on|off  on (Inkling 2, with --ablate and a sidecar gate): each\n"
+           "  --dynamic-ablation on|off  on (Inkling 2, Qwen4-35B-A3B; --ablate, gated): each\n"
            "                             request runs on the stock model unless the gate, read\n"
            "                             at the end of one of its user messages, sends it to\n"
            "                             the cut (it then prefills again with the cut, and the\n"
@@ -778,8 +780,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             malformed wrapper or suffix output, keeps a final call\n"
            "                             cut by the output budget and an undeclared name, and\n"
            "                             returns complete calls stranded in unclosed thinking;\n"
-           "                             off is strict all-or-nothing (Qwen4-35B-A3B: reads as\n"
-           "                             its release's qwen4_detector.py). Default off; on for\n"
+           "                             off is strict all-or-nothing. Default off; on for\n"
            "                             Qwen4-35B-A3B\n"
            "  --tool-parameter-names M   open (default) | declared: on the constrained tool\n"
            "                             route a non-strict tool that declares parameters\n"
@@ -862,8 +863,7 @@ std::string serve_usage_text(const char* argv0) {
 }
 
 void resolve_model_defaults(ServeOptions& options, std::string_view architecture) {
-    // Qwen4-35B-A3B reads its tool calls tolerantly for now (owner, 2026-12-04); --tolerant-tool-calls off reads them as
-    // its release's qwen4_detector.py does. Every other model is strict unless asked.
+    // Qwen4-35B-A3B reads its tool calls tolerantly for now (owner, 2026-12-04). Every other model is strict unless asked.
     if (!options.tolerant_tool_calls) { options.tolerant_tool_calls = architecture == "Qwen4MoeForCausalLM"; }
 }
 

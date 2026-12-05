@@ -880,11 +880,11 @@ struct EngineOptions {
     // applies to (default all) and its strength in (0, 1] (default full), both with a nonzero seed only.
     std::uint32_t lossless_noise_units = 0x1FFU; // every group (ops::kAllLosslessNoiseUnits)
     float lossless_noise_scale         = 1.0F;
-    // Qwen3.8-Flash-Next artifacts whose routed experts offer 4-bit activations as an option (only
-    // nvidia/Qwen3.8-Flash-Next-FP4-Local, whose experts NVIDIA calibrated for them): run the routed
-    // experts W4A4 with their stored activation scales (--expert-a4-activations) instead of the
-    // default 16-bit activations. Other artifacts refuse it, as does the lossless route without the
-    // design reference.
+    // Qwen4Exp-family artifacts whose routed experts offer 4-bit activations as an option
+    // (nvidia/Qwen3.8-Flash-Next-FP4-Local, and Qwen4-35B-A3B on resident experts, both with calibrated static input
+    // scales): run the routed experts W4A4 with their stored activation scales (--expert-a4-activations) instead of
+    // the default 16-bit activations. Other artifacts refuse it, as does the lossless route without the
+    // design reference (and, with it, Qwen4-35B-A3B).
     bool expert_a4_activations         = false;
     // 16-bit activations where the checkpoint specifies fewer bits (--a16-activations): Qwen3.8-Flash-Next routed
     // experts that are W4A4 by their checkpoint (NVIDIA's NVFP4 recipes A and B, Dense8, NVFP4-QAD) run the
@@ -2210,6 +2210,10 @@ struct ScoreOptions {
     // distribution is scored position 0): ScoreResult::hidden_states (tools/ablate's capture). Not on the lossless
     // route.
     bool prompt_hidden_states = false;
+    // With prompt_hidden_states on a templated prompt: the hidden states at the end of the prompt's last user message
+    // (its closing <|im_end|>, where --dynamic-ablation's gate reads) instead of its last token. Qwen4-35B-A3B only
+    // (tools/ablate's gate recordings); a prompt without a user message is refused.
+    bool hidden_states_at_last_user_end = false;
     // Only the most probable token of every scored position (equal logits: the lowest id), found on the device, in
     // ScoreResult::top_ids (one a position, logprobs and top_logprobs empty): a token-frequency measurement over
     // millions of positions (tools/freq_corpus). Excludes top_k, candidates and logits_positions.

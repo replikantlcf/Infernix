@@ -108,9 +108,8 @@ void check_selection_formats(const models::qwen4_exp::execution::Parameters& par
     }
 }
 
-// The frontend a start makes (Qwen4ExpInstance), whose chat template Engine::plan compiles too. Qwen4-35B-A3B
-// (Qwen4MoeForCausalLM) reads the tool calls of output that is not tolerant as its release's qwen4_detector.py does.
-models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options, const models::qwen4_exp::Config& config) {
+// The frontend a start makes (Qwen4ExpInstance), whose chat template Engine::plan compiles too.
+models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options) {
     return {.chat_template_path       = options.chat_template_path,
             .architecture             = models::Architecture::Qwen4Exp,
             .vision_enabled           = options.enable_vision,
@@ -119,8 +118,7 @@ models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options, 
             .media_live_bytes         = options.media_live_bytes,
             .media_preprocess_threads = options.media_preprocess_threads,
             .vision_max_merged_tokens = options.vision_max_merged_tokens,
-            .thinking_budget_message  = options.thinking_budget_message,
-            .qwen4_reference_tool_calls = config.text.architecture_name == "Qwen4MoeForCausalLM"};
+            .thinking_budget_message  = options.thinking_budget_message};
 }
 
 // Engine::plan: the device plan and the VRAM check a start makes before it reads the weights
@@ -274,7 +272,7 @@ Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> sou
     // hc_q8; the loader left them unpacked for it).
     : model(std::move(source)),
       parameters(*model, models::load_options(options, models::Architecture::Qwen4Exp).hc_q8_repack),
-      frontend(models::qwen3_5::make_frontend(model->resources(), frontend_options(options, model->config()))),
+      frontend(models::qwen3_5::make_frontend(model->resources(), frontend_options(options))),
       capacity(options.max_context) {}
 
 Qwen4ExpInstance::~Qwen4ExpInstance() = default;
@@ -348,6 +346,13 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     // nothing to act on there, so asking for one keeps the offloaded mode.
     const bool resident_experts = resident_expert_banks(options, plan, device);
     if (resident_experts) { plan = models::qwen4_exp::plan_load(reader, qwen4_load(false, true)); }
+    // W4A4 experts at Qwen4-35B-A3B's 2,048 x 512 (--expert-a4-activations) have the GPU's routes only: the CPU engine
+    // that serves an offloaded bank's misses computes W4A4 at Flash-Next's 2,560 x 640 alone.
+    if (!resident_experts && !plan.config().text.moe.a16_experts && plan.config().text.hidden_size != 2560) {
+        throw std::invalid_argument("--expert-a4-activations runs Qwen4-35B-A3B's experts W4A4 on resident banks only: "
+                                    "drop the offload option (--expert-csf, --expert-stripe, --expert-ram-mib, "
+                                    "--expert-tail-skip) or free the VRAM their 18 GB need");
+    }
     // The default prefill chunk (EngineOptions::prefill_chunk 0, by residency). Offloaded experts stream each call's
     // experts over the link, so wide calls pay (16,384; normalize_engine_options records the measurement). Resident
     // experts read theirs in place: on Qwen4-35B-A3B (Dense8, INT8 KV, RTX 5090, 2026-12-04, infernix_bench, two runs
@@ -423,6 +428,25 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     models::qwen4_exp::ProgramOptions program_options;
     program_options.max_context     = options.max_context;
     program_options.max_concurrency = options.max_concurrency;
+    // --dynamic-ablation on (docs/ablate.md#dynamic-ablation): Qwen4-35B-A3B's generation Program gates its requests
+    // with the sidecar's gate (the load plan's here, for the device plan; the Model's once it is loaded); a causal
+    // scoring Program scores every window on the stock model (its lane bytes stay 0).
+    if (options.dynamic_ablation) {
+        if (plan.config().text.architecture_name != "Qwen4MoeForCausalLM") {
+            throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2 and Qwen4-35B-A3B only, not " +
+                                        plan.config().text.architecture_name + " (docs/ablate.md)");
+        }
+        if (options.lossless) { throw std::invalid_argument("--dynamic-ablation does not combine with --lossless (docs/ablate.md)"); }
+        const models::AblateSidecarBinding* ablate = plan.ablate();
+        if (ablate == nullptr) {
+            throw std::invalid_argument("--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
+        }
+        if (!ablate->sidecar.gate) {
+            throw std::invalid_argument("--dynamic-ablation on needs a sidecar with a gate (" + ablate->path.string() +
+                                        " has none; tools/ablate's gate command adds one, docs/ablate.md)");
+        }
+        program_options.ablation_gate = &*ablate->sidecar.gate;
+    }
     if (resident_experts) {
         // The resident expert mode: the experts are read in place, so no offload service runs.
         program_options.resident_experts  = true;
@@ -843,7 +867,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
             plan_refuse(*planned, std::move(shortfall));
         }
         // Then its frontend compiles the chat template (Qwen4ExpInstance), which may refuse --chat-template.
-        (void)models::qwen3_5::make_frontend(plan.resources(), frontend_options(options, plan.config()));
+        (void)models::qwen3_5::make_frontend(plan.resources(), frontend_options(options));
         return {};
     }
     if (resident_experts) {
@@ -899,9 +923,46 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     frontend.complete();
     check_selection_formats(instance->parameters, instance->model->config());
     report_ablate(options, *instance->model);
+    // Qwen4-35B-A3B: the chat template's tokens that open and end a user message (--dynamic-ablation's gate reads the
+    // ends; causal scoring offers the hidden states there, ScoreOptions::hidden_states_at_last_user_end).
+    if (instance->model->config().text.architecture_name == "Qwen4MoeForCausalLM") {
+        const auto one = [&](std::string_view text) {
+            const std::vector<TokenId> ids = instance->frontend.tokenize_text(text);
+            if (ids.size() != 1) {
+                throw std::invalid_argument("Qwen4-35B-A3B: the tokenizer does not hold '" + std::string(text) +
+                                            "' as one token");
+            }
+            return ids.front();
+        };
+        program_options.gate_open_token = one("<|im_start|>");
+        program_options.gate_user_token = one("user");
+        program_options.gate_end_token  = one("<|im_end|>");
+    }
+    // --dynamic-ablation: the Model's gate.
+    if (program_options.ablation_gate != nullptr) {
+        const auto& gate               = *instance->model->ablate()->sidecar.gate;
+        program_options.ablation_gate  = &gate;
+        if (options.purpose != EnginePurpose::Generation) {
+            report(options, DiagnosticLevel::Info, "--dynamic-ablation on: causal scoring scores every window on the stock model");
+        }
+    }
+    if (program_options.ablation_gate != nullptr && options.purpose == EnginePurpose::Generation) {
+        const auto& gate = *program_options.ablation_gate;
+        char line[320];
+        std::snprintf(line, sizeof(line),
+                      "--dynamic-ablation on: each request runs on the stock model unless its gate score (%zu layer(s), "
+                      "at the end of one of its user messages) reaches %.6g with thinking off or %.6g on, and then with "
+                      "the sidecar's cut (its conversation's later requests too)",
+                      gate.layers.size(), gate.threshold_off, gate.threshold_on);
+        report(options, DiagnosticLevel::Info, line);
+        report(options, DiagnosticLevel::Info, "--dynamic-ablation gate calibration: " + gate.calibration);
+    }
 
     // The fast paths selected before the load.
     program_options.fast_paths        = fast.forward();
+    // The 16-bit experts' prompt class on BF16 tensor cores where every expert stays resident (the route computes every
+    // job on the GPU; ForwardFastPaths::expert_b16_prompt), on every route but the lossless one (its own Forward).
+    program_options.fast_paths.expert_b16_prompt = resident_experts && !options.lossless;
     program_options.free_cache_resume = fast.selected(FastPath::FreeCacheResume);
     program_options.preemption        = fast.selected(FastPath::Preemption);
     program_options.prefill_groups    = fast.selected(FastPath::PrefillGroups);
@@ -1051,6 +1112,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         if (table.fp8_scale) { signature += ";scale=" + std::to_string(*table.fp8_scale); }
         if (table.nvfp4_scale) { signature += ";multiplier=" + std::to_string(*table.nvfp4_scale); }
         signature += instance->model->config().text.moe.a16_experts ? ";experts=a16" : ";experts=a4";
+        // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B: the two-term A4 fast path by default, the BF16 prompt
+        // route under --a16-activations and --reproducible; --a8-activations' 8-bit tiles): prompt-computed state
+        // differs between them.
+        const auto& routes = program_options.fast_paths;
+        signature += routes.a8_experts_wide        ? ";prompt_experts=a8"
+                     : routes.expert_a4_terms != 0 ? ";prompt_experts=a4r" + std::to_string(routes.expert_a4_terms)
+                     : routes.expert_b16_prompt    ? ";prompt_experts=b16"
+                                                   : ";prompt_experts=a16";
         // The grid this Program's resumes sit on: 1 with free cache resume, else the prefill chunk it fitted to its
         // expert cache at this launch (EngineOptions::prefill_chunk is only the request). A file saved under another
         // grid holds taps whose state came from calls of another width, which this launch's cold prefill would not
@@ -1091,6 +1160,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     const auto& text  = instance->model->config().text;
     LoadSummary summary;
     summary.architecture         = text.architecture_name;
+    summary.dynamic_ablation     = options.dynamic_ablation;
     summary.model_name           = instance->model->info().name;
     if (const auto* ablate = instance->model->ablate()) {
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();

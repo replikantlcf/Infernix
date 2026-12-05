@@ -477,7 +477,8 @@ which forbids repeats already.
 The same companion keeps a quoted call token in the answer's text. Before the first call of an Auto
 grammar without a JSON answer, it tracks the text's Markdown code (`MarkdownCodeTracker`, the rules
 the output decoder applies): a `<tool_call>` token inside a fence, an indented code block or a code
-span stays text there. The decoder publishes its spelling
+span stays text there, while one straight after a fence run (`MarkdownCodeTracker::quotes_token`) opens a
+call. The decoder publishes its spelling
 as content, streamed or whole. Masking the token inside code instead would change what the model
 writes; until 2026-10-31 the grammar opened a call at any such token (candidates SY-01, TM-03).
 
@@ -542,8 +543,16 @@ pattern, length bound or members; every non-strict value) goes on there: the end
 and the next call's `<tool_call>` token closes the call, other text continues the value. The
 `<tool_call>` token is the next call's opener only after that `\n` (and only when calls are parallel;
 candidates QA-02). The companion and `ConstrainedToolStream` read the framing with the same
-`CallFraming`, so they apply one rule; the stream holds the call's last fragment until then. Strings
-with a length bound or a pattern exclude the delimiter in the values grammar. Masks and parser use the
+`CallFraming`, so they apply one rule; the stream holds the call's last fragment until then. A
+free-text value may also quote whole calls (`CallFraming`'s class comment, candidates H1/H2 on the
+constrained route, 2026-12-05): the model's `<tool_call>` token and `\n<function=` open a quoted call,
+which is the value's text up to its closing lines; its `\n</parameter>` belongs to it only while one of
+its parameters is open, a parameter line after it that the outer call declares and has not given opens
+that parameter, any other line is the quoted call's text, and after its closing lines `\n` and the token
+open another quoted call. An output cut there leaves the call open, and an assistant continuation that
+stops after their `\n` is accepted. The quote's state is part of the framing's table key
+(`CallFraming::Key`). Strings with a length bound or a pattern exclude the delimiter in the values
+grammar. Masks and parser use the
 same delimiter rule and strict output generates only losslessly representable values; a
 required const/enum value that cannot be represented returns an explicit error instead of being
 changed. A string's pattern/length and the delimiter exclusion hold together. The outer framing has no

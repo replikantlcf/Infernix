@@ -28,6 +28,11 @@
 // WideA16::kA8 (--a8-activations at prefill widths, with NarrowA16::kA8) they run wide_expert_a8.cuh's grouped
 // GEMM on int8 tensor cores over x and h as ggml_a8.h's 8-bit slices (calls of more than 128 columns; the
 // narrower ones run every job on the 8-bit narrow kernels).
+//
+// WideA16::kBf16 (a prompt call's 16-bit arithmetic at a b16_shape geometry; wide_expert_b16.cu) is not a width route:
+// every job of the call, whatever its column count, takes a grouped GEMM on BF16 tensor cores (Inkling 2's b16.cu
+// design at the bank's geometry), so neither the narrow kernels nor the CPU engine take part and a column's bits never
+// depend on the other columns of its call.
 
 #include "infernix/ops/offloaded_sparse_moe.h"
 
@@ -140,14 +145,19 @@ inline constexpr int kRingCounterSlots = 3; // one per concurrent pass phase (Al
            columns <= kRingColumns;
 }
 
-// Whether a call of this bank's arithmetic exists at `shape`: every bank at Flash-Next's geometry;
-// another registered geometry for NVFP4 W4A16 banks on the exact, A4 residual, lossless and 8-bit wide routes.
+// Whether a call of this bank's arithmetic exists at `shape`: every bank at Flash-Next's geometry but on the BF16
+// prompt route; another registered geometry for NVFP4 W4A16 banks on the exact, A4 residual, lossless and 8-bit wide
+// routes, and Qwen4-35B-A3B's (a4_shape) for NVFP4 W4A4 banks off the lossless route (the design reference's A4 inputs
+// are qualified at Flash-Next's geometry only); the BF16 prompt route for NVFP4 W4A16 banks at its own geometries
+// (b16_shape).
 [[nodiscard]] inline bool shape_supported(const ExpertShape& shape, ExpertActivation activation, WideA16 wide_a16,
                                           bool ggml) {
+    if (wide_a16 == WideA16::kBf16) { return b16_shape(shape) && activation == ExpertActivation::kA16 && !ggml; }
     if (shape == kFlashNextShape) { return true; }
-    return registered_shape(shape) && activation == ExpertActivation::kA16 && !ggml &&
-           (wide_a16 == WideA16::kExact || wide_a16 == WideA16::kA4Residual || wide_a16 == WideA16::kA4Residual3 ||
-            wide_a16 == WideA16::kLossless || wide_a16 == WideA16::kA8);
+    if (!registered_shape(shape) || ggml) { return false; }
+    if (activation == ExpertActivation::kA4) { return a4_shape(shape) && wide_a16 != WideA16::kLossless; }
+    return wide_a16 == WideA16::kExact || wide_a16 == WideA16::kA4Residual || wide_a16 == WideA16::kA4Residual3 ||
+           wide_a16 == WideA16::kLossless || wide_a16 == WideA16::kA8;
 }
 
 // The x column of a call's dispatch entry: routed entries are t * top_k + slot, a shared job's
@@ -197,6 +207,22 @@ static_assert(A4Planes<FlashNextExperts>::kXRowBytes == kXRowBytes &&
               A4Planes<FlashNextExperts>::kHScaleMapBytes == kHScaleMapBytes);
 static_assert(A4Planes<Qwen3_5_122BExperts>::kXRowBytes == 1728 && A4Planes<Qwen3_5_122BExperts>::kHTermStride == 576);
 
+// The W4A4 route's planes at geometry G (a4_shape: Flash-Next's and Qwen4-35B-A3B's): an entry's A4(x) row in the
+// workspace's x plane (A4Planes<G>'s first term row: codes, then one scale byte per block; the tensor-core narrow
+// kernels' encoded rows take the same bytes in their own order), and its A4(h) row, which reuses the entry's narrow h
+// block row (G::kHBlocks blocks, so narrow and wide entries of one call never overlap). Flash-Next's are the constants
+// above.
+template <class G>
+struct W4A4Planes {
+    static constexpr int kXRowBytes  = A4Planes<G>::kXRowBytes;
+    static constexpr int kHRowStride = G::kHBlocks * static_cast<int>(sizeof(canon::A4Block));
+    static_assert(kHRowStride % 16 == 0 && kHRowStride >= A4Planes<G>::kHCodeBytes + A4Planes<G>::kHScaleMapBytes,
+                  "an entry's A4(h) row fits its h block row in whole TMA boxes");
+};
+static_assert(W4A4Planes<FlashNextExperts>::kXRowBytes == kXRowBytes &&
+              W4A4Planes<FlashNextExperts>::kHRowStride == kHRowStride);
+static_assert(W4A4Planes<Qwen4_35BExperts>::kXRowBytes == 1152 && W4A4Planes<Qwen4_35BExperts>::kHRowStride == 896);
+
 // The term row bytes of a bank's geometry (registered_shape), for the workspace layout.
 [[nodiscard]] inline int x_terms_row_bytes(const ExpertShape& shape, int terms) {
     return with_expert_geometry(shape, [&]<class G>() { return A4Planes<G>::x_terms_row_bytes(terms); });
@@ -230,13 +256,14 @@ struct ExpertsWorkspace {
     std::int32_t* tiles;          // [max_tiles][2]: (job, first column)
     std::int32_t* pass_tiles;     // [max_jobs + 2]
     // W4A4
-    canon::A4Block* h_blocks;     // [entries][kHBlocks]; wide entries hold their A4(h) row here
-    std::uint8_t* x_plane;        // [entries][kXRowBytes]
+    canon::A4Block* h_blocks;     // [entries][shape.h_blocks()]; wide entries hold their A4(h) row here
+    std::uint8_t* x_plane;        // [entries][W4A4Planes<G>::kXRowBytes] at the bank's geometry G
     // W4A16
     std::uint8_t* x_limbs;        // [columns][a16_x_row_bytes(shape)]: every token's x limbs (wide calls), or its
                                   // A8 codes on the 8-bit route (a8_x_rows), or its A16Act blocks for the NVFP4
                                   // row-pair narrow kernels (moe_layer.cu's narrow_rows_a16.cuh)
-    std::uint8_t* h_rows;         // [entries][a16_h_row_bytes(shape)]: BF16 h, rewritten as limbs for wide entries
+    std::uint8_t* h_rows;         // [entries][a16_h_row_bytes(shape)]: BF16 h, rewritten as limbs for wide entries;
+                                  // kBf16: BF16 [entries][shape.intermediate] (its only activation plane)
     std::int32_t* x_emax;         // [columns]: column exponent of each token's x
     std::int32_t* h_emax;         // [entries]: column exponent of each wide entry's h (and each narrow entry's on
                                   // a GGUF bank's tensor-core route)
@@ -292,6 +319,16 @@ inline constexpr int kLosslessChunkColumns = 2048;
 inline constexpr std::size_t kCpuCallBytes = 2304; // 2 words + 512 indices, rounded to 256
 
 [[nodiscard]] std::int32_t max_tiles(std::int32_t max_jobs, std::int32_t entries);
+
+// The BF16 prompt route's work tiles (WideA16::kBf16): kB16NarrowTileColumns columns (calls of at most
+// kB16NarrowCallColumns columns) or kTileColumns of one job each, two CTAs an SM or one. A column's bits are the same in
+// either (one FP32 chain per output over K in order), so the choice is free.
+inline constexpr int kB16NarrowTileColumns = 16;
+inline constexpr int kB16NarrowCallColumns = 256;
+[[nodiscard]] constexpr int b16_tile_columns(int columns) {
+    return columns <= kB16NarrowCallColumns ? kB16NarrowTileColumns : kTileColumns;
+}
+[[nodiscard]] std::int32_t b16_max_tiles(std::int32_t max_jobs, std::int32_t entries);
 // The narrow W4A16 jobs (at most kMaxColumns columns each) of calls of at most kA16NmmaCallColumns columns at
 // Flash-Next's geometry take the tensor-core narrow kernels (moe_layer.cu's a16_nmma_call), so the workspace holds
 // the call's x limbs, exponents and per-job gate/up CTA counts under the A4 residual wide routes too (the exact wide
@@ -304,7 +341,7 @@ inline constexpr std::size_t kCpuCallBytes = 2304; // 2 words + 512 indices, rou
 // pp65536 -0.4 %.
 inline constexpr int kA16NmmaCallColumns = 4096;
 INFERNIX_WIDE_HD constexpr bool a16_nmma_columns(int columns) { return columns <= kA16NmmaCallColumns; }
-// W4A4 calls of at most kMaxColumns columns at Flash-Next's geometry hold the per-job gate/up CTA counts (job_ctas)
+// W4A4 calls of at most kMaxColumns columns (a4_shape) hold the per-job gate/up CTA counts (job_ctas)
 // beside the A4 planes for the tensor-core narrow kernels' per-job waits (candidates ZK-04).
 // `columns` is the call's T (entries = top_k * T); the activation and W4A16 wide route select the planes.
 // `shape` is the bank's geometry (MoeExpertSource::shape; shape_supported).
@@ -352,6 +389,11 @@ struct Call {
     const float* x_row_scale        = nullptr; // [T]
     std::uint8_t* h_terms_plane     = nullptr; // [entries][h_terms_row_bytes(shape, terms.h)]
     float* h_row_scale              = nullptr; // [entries]
+    // The BF16 prompt route (WideA16::kBf16; wide_expert_b16.cu): every job's tiles of b16_tile_columns columns, x as
+    // given (BF16 [T][H]) and h_rows then BF16 [entries][I].
+    bool b16                   = false;
+    const std::uint16_t* x_bf16 = nullptr;
+    std::int32_t tile_columns  = kTileColumns;
 };
 
 // Plans the call's wide work tiles in passes of `pass_jobs` jobs (the passes moe_experts stages),
@@ -367,6 +409,10 @@ struct Call {
 // the gate/up GEMM with SwiGLU and the encoding of h (A4, or the W4A16 limbs), then the down GEMM
 // into `outputs`.
 void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream);
+
+// run_pass of the BF16 prompt route (Call::b16): every job of the pass, gate/up with SwiGLU into the BF16 h rows, then
+// down into `outputs` (wide_expert_b16.cu).
+void run_pass_b16(const Call& call, std::int32_t pass, cudaStream_t stream);
 
 } // namespace wide
 } // namespace infernix::ops::offloaded_moe
