@@ -14,10 +14,12 @@
 //     walked by a persistent grid, so the pipeline runs on across tiles and experts.
 //   - Epilogues receive FP32 accumulators and apply the canonical boundaries of §16.2.
 
+#include "ops/offloaded_sparse_moe/cuda/rg16_fragments.cuh"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert.h"
 
 #include "core/device.h"
 #include "core/tma_descriptor_staging.cuh"
+#include "ops/common/four_over_six.cuh"
 #include "ops/common/mbarrier.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
@@ -185,6 +187,18 @@ struct ScheduleWideTall : ScheduleScaleTable {
         kBlockTokens * kCodeRowBytes + kBlockTokens * kScaleWordsPerRow * 4 + kRowGroups * kUnitRunBytes;
 };
 
+// Schedule with the 16-column MMA tiles past a tile's valid columns skipped (bit-neutral: their accumulators stay zero and are
+// never stored): Qwen4-35B-A3B's W4A4 calls below kWarpTile64MinColumns columns an expert (2026-12-05, op bench 4,096
+// columns -1 %, narrower calls level; at 16,384 the WarpTile64 Schedule stays, 1 % faster than this one's WarpTile64).
+// Rejected there against Schedule, each at the same bits (op bench, 4,096 / 16,384 columns): the producer's scale table on
+// 64-column tiles (-2 to +2 %), 128-column tiles over 128 rows with the table (8 warps of 64 x 32, one CTA an SM: +17-18 % at
+// 4,096; two CTAs spilled: +45 %; 16 warps of 32 x 32: +0.5-2 % at 4,096, -2 to +1 % at 16,384), the same without the table
+// (8 warps +4 % / -1 %, 16 warps +0.5 % / +1 %), 128 x 32 warp tiles (two CTAs an SM spilled; one: +40 % / +48 %), and the B
+// scales by one 16-byte broadcast load a unit (level with this one).
+struct ScheduleA4Skip : Schedule {
+    static constexpr bool kSkipIdleColumns = true;
+};
+
 // ScheduleScaleTable with Terms A4 terms an element (ScheduleResidual's stages: every term's activation tile beside one weight tile;
 // Inkling 2's 8-bit route): 64-column tiles, two stages, two CTAs an SM. An output's MMA sequence (K64 step by step, the terms in order
 // within a step) is ScheduleResidual's, so its bits are.
@@ -301,59 +315,6 @@ __device__ __forceinline__ void bulk_load(void* destination, const void* source,
                  :
                  : "r"(smem_addr(destination)), "l"(source), "r"(bytes), "r"(smem_addr(barrier))
                  : "memory");
-}
-
-__device__ __forceinline__ std::uint32_t lds32(const std::uint8_t* p) {
-    return *reinterpret_cast<const std::uint32_t*>(p);
-}
-
-// The B fragments of one row group for one 64-wide K step from its four staged record units
-// (unit u at units + 144 u covers K block u of the step). MMA K slots 0-15, 16-31, 32-47, 48-63
-// take blocks 0, 2, 1, 3 (the plane_block order of the activations), so the four lanes of a
-// group read four distinct 16-byte bank ranges. Within a block, a thread's eight slots pair
-// record nibbles k and k + 4 of one half block, which is exactly a masked OR of two code words:
-// rows 0-7 of the group are the low nibbles, rows 8-15 the high ones.
-__device__ __forceinline__ void rg16_fragments(const std::uint8_t* units, int group, int tig, unsigned (&lo)[2],
-                                               unsigned (&hi)[2], unsigned& scale_lo, unsigned& scale_hi) {
-    const int quad          = 64 * (tig & 1) + 4 * group;
-    const std::uint8_t* b0  = units + 2 * (tig >> 1) * kUnitBytes + quad;
-    const std::uint8_t* b1  = units + (1 + 2 * (tig >> 1)) * kUnitBytes + quad;
-    const std::uint32_t w0 = lds32(b0), w1 = lds32(b0 + 32), v0 = lds32(b1), v1 = lds32(b1 + 32);
-    lo[0] = (w0 & 0x0F0F0F0FU) | ((w1 & 0x0F0F0F0FU) << 4);
-    hi[0] = ((w0 >> 4) & 0x0F0F0F0FU) | (w1 & 0xF0F0F0F0U);
-    lo[1] = (v0 & 0x0F0F0F0FU) | ((v1 & 0x0F0F0F0FU) << 4);
-    hi[1] = ((v0 >> 4) & 0x0F0F0F0FU) | (v1 & 0xF0F0F0F0U);
-    // Row r's scale of unit u is byte 128 + r; this lane supplies column (row) `group` and
-    // `group` + 8, in slot-block order 0, 2, 1, 3.
-    const int word          = 128 + 4 * (group >> 2);
-    const unsigned select   = static_cast<unsigned>(group & 3) | (static_cast<unsigned>(4 + (group & 3)) << 4);
-    const std::uint32_t s0 = lds32(units + word), s1 = lds32(units + kUnitBytes + word);
-    const std::uint32_t s2 = lds32(units + 2 * kUnitBytes + word), s3 = lds32(units + 3 * kUnitBytes + word);
-    const std::uint32_t t0 = lds32(units + word + 8), t1 = lds32(units + kUnitBytes + word + 8);
-    const std::uint32_t t2 = lds32(units + 2 * kUnitBytes + word + 8), t3 = lds32(units + 3 * kUnitBytes + word + 8);
-    scale_lo = __byte_perm(__byte_perm(s0, s2, select), __byte_perm(s1, s3, select), 0x5410);
-    scale_hi = __byte_perm(__byte_perm(t0, t2, select), __byte_perm(t1, t3, select), 0x5410);
-}
-
-// rg16_fragments' code words alone (the scale table's consumers).
-__device__ __forceinline__ void rg16_codes(const std::uint8_t* units, int group, int tig, unsigned (&lo)[2],
-                                           unsigned (&hi)[2]) {
-    const int quad          = 64 * (tig & 1) + 4 * group;
-    const std::uint8_t* b0  = units + 2 * (tig >> 1) * kUnitBytes + quad;
-    const std::uint8_t* b1  = units + (1 + 2 * (tig >> 1)) * kUnitBytes + quad;
-    const std::uint32_t w0 = lds32(b0), w1 = lds32(b0 + 32), v0 = lds32(b1), v1 = lds32(b1 + 32);
-    lo[0] = (w0 & 0x0F0F0F0FU) | ((w1 & 0x0F0F0F0FU) << 4);
-    hi[0] = ((w0 >> 4) & 0x0F0F0F0FU) | (w1 & 0xF0F0F0F0U);
-    lo[1] = (v0 & 0x0F0F0F0FU) | ((v1 & 0x0F0F0F0FU) << 4);
-    hi[1] = ((v0 >> 4) & 0x0F0F0F0FU) | (v1 & 0xF0F0F0F0U);
-}
-
-// The scale table's word of one row (0-15) of a row group for one 64-wide K step: its scale bytes (byte 128 + row of a
-// unit) of the step's units 0, 2, 1, 3 as bytes 0-3, the word rg16_fragments' byte_perms form for that row.
-__device__ __forceinline__ std::uint32_t rg16_scale_word(const std::uint8_t* units, int row) {
-    const std::uint32_t u0 = units[128 + row], u1 = units[kUnitBytes + 128 + row];
-    const std::uint32_t u2 = units[2 * kUnitBytes + 128 + row], u3 = units[3 * kUnitBytes + 128 + row];
-    return u0 | (u2 << 8) | (u1 << 16) | (u3 << 24);
 }
 
 template <Matrix M, class Epilogue, class S = Schedule, class G = FlashNextExperts>
@@ -692,6 +653,11 @@ template <class G = FlashNextExperts>
 struct GateUpEpilogue {
     const ExpertScales* scales;
     std::uint8_t* h_plane;
+    // Qwen4-35B-A3B's instances: the A4(h) encoders on the conversion instructions, and no epilogue for a 16-column MMA tile
+    // past the tile's valid columns (its outputs are never stored). The same bytes; Flash-Next's instances keep their
+    // qualified and timed code.
+    static constexpr bool kConversionEncoders =
+        G::kHidden == Qwen4_35BExperts::kHidden && G::kIntermediate == Qwen4_35BExperts::kIntermediate;
 
     template <int T>
     __device__ __forceinline__ void operator()(float (&acc)[T][Schedule::kMmaRows][4], const TileContext& ctx) const {
@@ -701,6 +667,7 @@ struct GateUpEpilogue {
         const int position    = plane_block(block);
 #pragma unroll
         for (int m = 0; m < T; ++m) {
+            if (kConversionEncoders && ctx.warp_m * 16 * T + m * 16 >= ctx.columns) { continue; } // warp-uniform
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 const int column = ctx.warp_m * 16 * T + m * 16 + ctx.group + 8 * half;
@@ -719,16 +686,44 @@ struct GateUpEpilogue {
                     const float other = __shfl_xor_sync(0xFFFFFFFFU, amax, offset);
                     amax              = other > amax ? other : amax;
                 }
-                const std::uint8_t scale = canon::a4_scale_word(amax, sc.input_down);
-                unsigned code[S::kMmaRows] = {};
-                if (canon::e4m3_scaled(scale) != 0) {
+                std::uint8_t scale;
+                unsigned low, high;
+                if constexpr (kConversionEncoders) {
+                    // canon::a4_scale_word and a4_code with their E4M3 and E2M1 encoders on the conversion instructions
+                    // (canon::e4m3_hw, e2m1_pair: the same codes for every non-NaN binary32, tests/ops/test_w4a4_sparse_moe.cu),
+                    // a NaN taking the canonical encoders' codes (E4M3 0x7F; E2M1 7 with its sign).
+                    const float q = canon::div_rn(amax, canon::mul_rn(6.0F, sc.input_down));
+                    scale         = q != q ? std::uint8_t{0x7F} : canon::e4m3_hw(q < 448.0F ? q : 448.0F);
+                    low = high = 0;
+                    if (canon::e4m3_scaled(scale) != 0) {
+                        const float d = canon::mul_rn(canon::e4m3_value(scale), sc.input_down);
+                        unsigned c[S::kMmaRows];
 #pragma unroll
-                    for (int r = 0; r < S::kMmaRows; ++r) {
-                        code[r] = canon::a4_code(canon::bf16_to_f32(h[r]), scale, sc.input_down);
+                        for (int r = 0; r < S::kMmaRows; ++r) { c[r] = 0; }
+#pragma unroll
+                        for (int r = 0; r < S::kMmaRows; r += 2) {
+                            const float v0 = canon::div_rn(canon::bf16_to_f32(h[r]), d);
+                            const float v1 = canon::div_rn(canon::bf16_to_f32(h[r + 1]), d);
+                            unsigned pair  = canon::e2m1_pair(v0, v1);
+                            if (v0 != v0) { pair = (pair & 0xF0U) | 7U | ((canon::f32_bits(v0) >> 28) & 8U); }
+                            if (v1 != v1) { pair = (pair & 0x0FU) | ((7U | ((canon::f32_bits(v1) >> 28) & 8U)) << 4); }
+                            c[r] = pair;
+                        }
+                        low  = c[0] << (8 * ctx.tig);
+                        high = c[2] << (8 * ctx.tig);
                     }
+                } else {
+                    scale = canon::a4_scale_word(amax, sc.input_down);
+                    unsigned code[S::kMmaRows] = {};
+                    if (canon::e4m3_scaled(scale) != 0) {
+#pragma unroll
+                        for (int r = 0; r < S::kMmaRows; ++r) {
+                            code[r] = canon::a4_code(canon::bf16_to_f32(h[r]), scale, sc.input_down);
+                        }
+                    }
+                    low  = (code[0] | (code[1] << 4)) << (8 * ctx.tig);
+                    high = (code[2] | (code[3] << 4)) << (8 * ctx.tig);
                 }
-                unsigned low  = (code[0] | (code[1] << 4)) << (8 * ctx.tig);
-                unsigned high = (code[2] | (code[3] << 4)) << (8 * ctx.tig);
 #pragma unroll
                 for (int offset = 1; offset <= 2; offset <<= 1) {
                     low |= __shfl_xor_sync(0xFFFFFFFFU, low, offset);

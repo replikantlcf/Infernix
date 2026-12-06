@@ -881,7 +881,7 @@ const ROUTES: FormSection = {
       kind: "switch",
       flag: "--expert-a4-activations",
       label: "4-bit expert activations (approximate)",
-      help: "NVIDIA FP4-Local and Qwen4-35B-A3B: W4A4 experts at the checkpoint's calibrated activation scales; lossier than the 16-bit default, changes the output.",
+      help: "NVIDIA FP4-Local (every call) and Qwen4-35B-A3B (prompts only; decode stays 16-bit): W4A4 experts at the checkpoint's calibrated activation scales; lossier than the 16-bit default, changes the output.",
     },
     {
       kind: "switch",
@@ -1032,7 +1032,7 @@ const ABLATE: FormSection = {
       kind: "select",
       flag: "--dynamic-ablation",
       label: "Dynamic ablation",
-      help: "On: each request runs on the original model unless the sidecar's refusal gate, read at the end of its prompt, sends it to the cut (that request then prefills again with the cut). Off (default): the sidecar cuts every request. Needs a sidecar with a gate; Inkling 2 only. docs/ablate.md",
+      help: "On: each request runs on the original model unless the sidecar's refusal gate, read at the end of each of its prompt's user messages, sends it to the cut (that request then prefills again with the cut). Off (default): the sidecar cuts every request. Needs a sidecar with a gate; Inkling 2 and Qwen4-35B-A3B only. docs/ablate.md",
       options: [
         { value: "on", label: "on" },
         { value: "off", label: "off" },

@@ -102,8 +102,14 @@ bool fp4_local(const ScannedModel& model) {
     return contains_text(text, "fp4-local") || contains_text(text, "fp4_local") || contains_text(text, "fp4local");
 }
 
-// --a16-activations has something to change: Inkling's routed experts, the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B,
-// Flash-Next's W4A4 experts and Qwen4-35B-A3B's prompt experts (other artifacts already run 16-bit: the option's help).
+// Qwen4-35B-A3B's NVFP4 artifacts (RadixArk's experts), not the FP8 artifact's block-FP8 experts: the routed experts
+// hold most of the model's parameters, so the quantization label names their format.
+bool qwen4_35b_nvfp4(const ScannedModel& model) {
+    return model.family == "qwen4-35b-a3b" && contains_text(lower(model.quantization.value_or("")), "nvfp4");
+}
+
+// --a16-activations has something to change: Inkling's routed experts, the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B
+// and Flash-Next's W4A4 experts (other artifacts, Qwen4-35B-A3B's included, already run 16-bit: the option's help).
 bool takes_a16(const ScannedModel& model) {
     const std::string formats = recipe_of(model) + " " + lower(model.quantization.value_or(""));
     switch (model_kind(model)) {
@@ -112,9 +118,9 @@ bool takes_a16(const ScannedModel& model) {
     case ModelKind::Qwen35Dense:
         return contains_text(formats, "nvfp4");
     case ModelKind::FlashNext: {
-        // Qwen4-35B-A3B's default route runs its prompt experts on two 4-bit terms (the expert-a4-residual fast path);
-        // --a16-activations keeps them 16-bit in prompts too, as its decode runs them.
-        if (model.family == "qwen4-35b-a3b") { return true; }
+        // Qwen4-35B-A3B's experts run 16-bit activations by default in prompts and decode (every artifact; the NVFP4 ones' two-term
+        // A4 prompt route is --a8-activations'), so the option changes nothing there.
+        if (model.family == "qwen4-35b-a3b") { return false; }
         const std::string named = recipe_of(model) + " " + lower(model.name);
         return contains_text(formats, "nvfp4") && !fp4_local(model) && !contains_text(named, "orcarouter") &&
                !contains_text(named, "uncensored");
@@ -139,15 +145,13 @@ ModelKind model_kind(const ScannedModel& model) {
 bool supports_option(const ScannedModel& model, std::string_view flag) {
     const ModelKind kind = model_kind(model);
     if (kind == ModelKind::Unknown) { return true; }
-    // The artifacts whose routed experts offer 4-bit activations as an option: NVIDIA FP4-Local and Qwen4-35B-A3B
-    // (RadixArk's NVFP4 experts and their static input scales; opt-in, lossier than the 16-bit default).
+    // The artifacts whose routed experts offer 4-bit activations as an option: NVIDIA FP4-Local and Qwen4-35B-A3B's
+    // NVFP4 artifacts (RadixArk's NVFP4 experts and their static input scales; opt-in, lossier than the 16-bit default;
+    // not the FP8 artifact's block-FP8 experts).
     if (flag == "--expert-a4-activations") {
-        return kind == ModelKind::FlashNext && (fp4_local(model) || model.family == "qwen4-35b-a3b");
+        return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
     if (flag == "--a16-activations") { return takes_a16(model); }
-    // Qwen4-35B-A3B has no 8-bit activation route yet (its experts' W4A8 kernels are qualified at Flash-Next's width
-    // only), so the Engine refuses the option there.
-    if (flag == "--a8-activations" && model.family == "qwen4-35b-a3b") { return false; }
     if (flag == "--lm-head-draft") {
         // On Inkling its proposal/token_rank parameter, and a drafter it shortlists for (DSpark or a DFlash2 companion:
         // the Engine refuses the flag without one).
@@ -173,7 +177,7 @@ std::vector<std::string> spec_values(const ScannedModel& model) {
 }
 
 bool supports_context_auto(const ScannedModel& model) {
-    // Resident experts (Qwen4-35B-A3B's) leave the KV pool all the VRAM it may take.
+    // Resident experts (Qwen4-35B-A3B's NVFP4 artifacts) leave the KV pool all the VRAM it may take.
     return model_kind(model) == ModelKind::Unknown || !model.offloaded_experts;
 }
 

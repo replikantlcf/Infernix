@@ -346,10 +346,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     // nothing to act on there, so asking for one keeps the offloaded mode.
     const bool resident_experts = resident_expert_banks(options, plan, device);
     if (resident_experts) { plan = models::qwen4_exp::plan_load(reader, qwen4_load(false, true)); }
-    // W4A4 experts at Qwen4-35B-A3B's 2,048 x 512 (--expert-a4-activations) have the GPU's routes only: the CPU engine
-    // that serves an offloaded bank's misses computes W4A4 at Flash-Next's 2,560 x 640 alone.
-    if (!resident_experts && !plan.config().text.moe.a16_experts && plan.config().text.hidden_size != 2560) {
-        throw std::invalid_argument("--expert-a4-activations runs Qwen4-35B-A3B's experts W4A4 on resident banks only: "
+    // W4A4 prompt calls at Qwen4-35B-A3B's 2,048 x 512 (--expert-a4-activations) have the GPU's routes only: the CPU
+    // engine that serves an offloaded bank's misses computes W4A4 at Flash-Next's 2,560 x 640 alone.
+    if (const auto& moe = plan.config().text.moe;
+        !resident_experts && (moe.a4_prompts || (!moe.a16_experts && plan.config().text.hidden_size != 2560))) {
+        throw std::invalid_argument("--expert-a4-activations runs Qwen4-35B-A3B's prompt experts W4A4 on resident banks only: "
                                     "drop the offload option (--expert-csf, --expert-stripe, --expert-ram-mib, "
                                     "--expert-tail-skip) or free the VRAM their 18 GB need");
     }
@@ -377,7 +378,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     if (options.a8_activations && !a8.any()) {
         throw std::invalid_argument(
             "--a8-activations: no 8-bit activation route applies to this artifact (it covers a GGUF import's dense "
-            "projections and GGUF or NVFP4 W4A16 experts in decode and prefill, and MXFP8 dense projections in "
+            "projections and GGUF or NVFP4 W4A16 experts in decode and prefill, and MXFP8 dense projections and "
+            "Qwen4-35B-A3B's Q8 dense projections, 16-bit-activation experts and block-FP8 experts' wide jobs in "
             "prefill)");
     }
     // The RAM ledger (design §19.3.7): the experts take what the reserve and every other planned
@@ -1011,6 +1013,19 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
                         : std::string()) +
                    "; every other call keeps its route");
     }
+    // --expert-a4-activations on Qwen4-35B-A3B (W4A4 prompt calls): its prompts' dense projections take --a8-activations'
+    // 8-bit route too, so the 4-bit option is never more precise or slower than the 8-bit one in prompts (owner,
+    // 2026-12-05). The default route only, as --a8-activations is: --reproducible keeps the dense projections exact.
+    if (!options.a8_activations && options.fast_paths) {
+        if (const auto dense = models::qwen4_exp::a4_prompt_dense_routes(instance->model->config(), fast.configuration);
+            dense.any()) {
+            dense.apply(program_options.fast_paths);
+            report(options, DiagnosticLevel::Info,
+                   "--expert-a4-activations (approximate): prompt calls run the routed experts W4A4 and the wide Q8 "
+                   "dense projections and hyper-connection mixers on 8-bit activations (int8 codes per 32 values, as "
+                   "--a8-activations); decode and verification stay 16-bit");
+        }
+    }
     // Every default route forks the shared expert at the layer's input (after the routed experts' early encoding,
     // where the call has one), and the routes with NVFP4 W4A16 experts (FP4-Local, Huihui, recipe C) also put the side
     // streams at the least priority. Same bits; BF16 KV, the same rounds and tokens in every arm, every rep or pair
@@ -1112,14 +1127,24 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         if (table.fp8_scale) { signature += ";scale=" + std::to_string(*table.fp8_scale); }
         if (table.nvfp4_scale) { signature += ";multiplier=" + std::to_string(*table.nvfp4_scale); }
         signature += instance->model->config().text.moe.a16_experts ? ";experts=a16" : ";experts=a4";
-        // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B: the two-term A4 fast path by default, the BF16 prompt
-        // route under --a16-activations and --reproducible; --a8-activations' 8-bit tiles): prompt-computed state
-        // differs between them.
+        // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B: the BF16 prompt route by default and under
+        // --reproducible, the two-term A4 route under --a8-activations or its --fast-path; its FP8 import's block-FP8
+        // experts on expert-fp8-pair's two MXFP8 terms by default, one under --a8-activations, the exact limbs under
+        // --reproducible; elsewhere --a8-activations' 8-bit tiles; W4A4 under --expert-a4-activations,
+        // MoeConfig::a4_prompts): prompt-computed state differs between them.
         const auto& routes = program_options.fast_paths;
-        signature += routes.a8_experts_wide        ? ";prompt_experts=a8"
+        const bool a4_prompts = instance->model->config().text.moe.a4_prompts;
+        signature += a4_prompts                    ? ";prompt_experts=w4a4"
+                     : routes.a8_experts_wide || routes.fp8_a8_experts_wide ? ";prompt_experts=a8"
+                     : routes.expert_fp8_pair      ? ";prompt_experts=fp8pair"
                      : routes.expert_a4_terms != 0 ? ";prompt_experts=a4r" + std::to_string(routes.expert_a4_terms)
                      : routes.expert_b16_prompt    ? ";prompt_experts=b16"
                                                    : ";prompt_experts=a16";
+        // The Q8 dense projections' prompt arithmetic (Qwen4-35B-A3B Dense8): q8-dual-int8's two int8 limbs or
+        // --a8-activations' one change prompt-computed state against the exact route.
+        signature += ops::has_route(routes.prefill_routes, ops::LinearRoutes::Q8Int8)       ? ";prompt_dense=q8i8"
+                     : ops::has_route(routes.prefill_routes, ops::LinearRoutes::Q8DualInt8) ? ";prompt_dense=q8dual"
+                                                                                             : ";prompt_dense=exact";
         // The grid this Program's resumes sit on: 1 with free cache resume, else the prefill chunk it fitted to its
         // expert cache at this launch (EngineOptions::prefill_chunk is only the request). A file saved under another
         // grid holds taps whose state came from calls of another width, which this launch's cold prefill would not

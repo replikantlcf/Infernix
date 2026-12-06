@@ -28,11 +28,22 @@ inline constexpr std::uint32_t kQwen4MoeHidden  = 2048;
 
 struct FastPathConfiguration {
     DenseKernels dense   = DenseKernels::Bf16;
-    bool a4_experts      = false; // W4A4 experts (NVFP4 with activation scales), else 16-bit activations
+    // W4A4 banks (NVFP4 with activation scales), else 16-bit banks: the decode class's experts. Qwen4-35B-A3B's W4A4
+    // prompt calls (MoeConfig::a4_prompts) keep 16-bit banks, so their configuration is the 16-bit one.
+    bool a4_experts      = false;
     KvCacheStorage kv    = KvCacheStorage::Int8Group64;
     std::uint32_t hidden = kFlashNextHidden; // the model geometry, by its hidden width
+    // Block-FP8 routed experts (the official FP8 imports), for applicability only: the registry's entries name no
+    // expert format and match on the four fields above (same_kernels). A path that changes an expert format's
+    // kernels gates on the format in fast_path_applies (expert-fp8-pair: block-FP8 banks; the expert-a4-residual
+    // routes act on NVFP4 banks only where they run).
+    bool fp8_experts     = false;
 
     bool operator==(const FastPathConfiguration&) const = default;
+    // The registry's key: every field but fp8_experts.
+    [[nodiscard]] bool same_kernels(const FastPathConfiguration& other) const noexcept {
+        return dense == other.dense && a4_experts == other.a4_experts && kv == other.kv && hidden == other.hidden;
+    }
 };
 
 // For example "Q8 dense, 4-bit expert activations, int8 KV".
@@ -104,9 +115,25 @@ struct A8Routes {
     bool ggml_dense_prefill = false;
     bool mxfp8_dense        = false;
     bool experts_prefill    = false;
+    // Prefill calls: Qwen4-35B-A3B's wide Q8 dense projections with one int8 code per value
+    // (ops::LinearRoutes::Q8Int8, ahead of q8-dual-int8's two).
+    bool q8_dense_prefill   = false;
+    // Prefill calls: Qwen4-35B-A3B's NVFP4 W4A16 experts on expert-a4-residual's two A4 terms per activation (the
+    // 8-bit class; ops::offloaded_moe::WideA16::kA4Residual), where no expert-a4-residual path already gives them
+    // terms: both artifacts' defaults run them on 16-bit activations (BF16 tensor cores).
+    bool a4r_experts_prefill = false;
+    // Prompt calls: Qwen4-35B-A3B FP8's block-FP8 experts, their jobs of more than eight columns on MXFP8 tensor-core
+    // tiles, one E4M3 code per activation under a power of two per 32 (ops::offloaded_moe::WideA16::kA8; their narrow
+    // jobs and CPU-served misses stay exact), in place of expert-fp8-pair's two terms or the exact limb tiles.
+    bool fp8_experts_wide = false;
+    // Prefill calls: Qwen4-35B-A3B's Q8 hyper-connection mixers (Dense8), the down GEMM's operand one int8 code per 32
+    // normalized values on int8 tensor cores (ops::hyper_connection_mix under ops::LinearRoutes::Q8Int8), ahead of the
+    // default route's BF16 operand.
+    bool hc_prefill = false;
 
     [[nodiscard]] bool any() const noexcept {
-        return ggml_dense || ggml_experts || nvfp4_experts || ggml_dense_prefill || mxfp8_dense || experts_prefill;
+        return ggml_dense || ggml_experts || nvfp4_experts || ggml_dense_prefill || mxfp8_dense || experts_prefill ||
+               q8_dense_prefill || a4r_experts_prefill || fp8_experts_wide || hc_prefill;
     }
     // Adds the routes to the Forward's flags.
     void apply(execution::ForwardFastPaths& fast) const noexcept;
@@ -116,10 +143,16 @@ struct A8Routes {
 
 // The routes of a configuration whose routed experts' gate/up plane is `expert_format`, with `ggml_projections`
 // GGUF dense projections; `expert_a4_narrow`: expert-a4-residual-decode is selected (its two A4 terms keep the
-// W4A16 experts' narrow calls).
+// W4A16 experts' narrow calls). (--a16-activations, which keeps Qwen4-35B-A3B's experts on 16-bit activations in both
+// call classes, refuses --a8-activations.)
 [[nodiscard]] A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType expert_format,
                                             std::size_t ggml_projections, bool expert_a4_narrow) noexcept;
 // The same for a model's configuration (its stored formats) beside its selected fast paths.
 [[nodiscard]] A8Routes a8_activation_routes(const Config& config, const FastPathSelection& fast);
+// The 8-bit dense prompt routes --expert-a4-activations takes on its own (without --a8-activations) where its prompt
+// calls run W4A4 (MoeConfig::a4_prompts: Qwen4-35B-A3B): Dense8's wide Q8 dense projections (q8_dense_prefill) and Q8
+// hyper-connection mixers (hc_prefill), so the 4-bit option's prompts are never more precise, nor slower, than the
+// 8-bit option's. None elsewhere.
+[[nodiscard]] A8Routes a4_prompt_dense_routes(const Config& config, const FastPathConfiguration& configuration) noexcept;
 
 } // namespace infernix::models::qwen4_exp

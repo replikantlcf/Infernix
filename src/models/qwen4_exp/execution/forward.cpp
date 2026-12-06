@@ -95,7 +95,7 @@ void project(const Tensor& x, const LinearParameters& p, Tensor& out, A& work, c
         (void)out, (void)s, (void)routes;
         plan_scratch(work, p.is_ggml() ? ops::ggml_linear_workspace_bytes(x.ne[0], x.ne[1])
                                        : ops::linear_workspace_capacity_bytes(p.weight.qtype, p.weight.n, p.weight.k,
-                                                                              p.policy, x.ne[1], x.ne[1]));
+                                                                              p.policy, x.ne[1], x.ne[1], routes));
     }
 }
 
@@ -284,14 +284,23 @@ Forward::CallShape Forward::call_shape(const ForwardBatch& batch) const {
             .trim_last_layer = batch.trim_last_layer};
 }
 
+ops::offloaded_moe::ExpertActivation Forward::expert_call_activation(const MoeParameters& p) const noexcept {
+    // A prompt call (an eager chunk) of a 16-bit bank whose prompts run W4A4 takes the W4A4 routes on the checkpoint's
+    // scales; decode-form and verification calls keep the bank's 16-bit routes (qwen4_35b_a3b-design.md §9.4).
+    return eager_chunk_ && p.prompt_scales != nullptr ? ops::offloaded_moe::ExpertActivation::kA4 : p.bank->activation;
+}
+
 ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) const {
     // --a8-activations' wide route (GGUF and NVFP4 W4A16 banks, beside their 8-bit narrow route) takes a call of
-    // more than 128 columns first. The A4 residual routes exist for NVFP4 W4A16 banks only; their layouts carry no
+    // more than 128 columns first. A block-FP8 bank's prompt calls (eager chunks) run their wide jobs on MXFP8 tiles,
+    // their narrow ones exact: one term under --a8-activations, else two under expert-fp8-pair; decode and
+    // verification calls keep the exact 16-bit route (the owner's rule, 2026-12-05: --a8-activations changes prompts
+    // only). The A4 residual routes exist for NVFP4 W4A16 banks only; their layouts carry no
     // x limbs, which the GGUF and block-FP8 wide routes read, so another bank keeps the exact layout whatever the
     // flag. ggml-bf16-prefill takes a GGUF bank's wide jobs in prefill calls onto the BF16 stage-decode tiles.
     const QType format   = p.bank->planes.gate_up_format;
     const bool ggml_bank = format != QType::NVFP4_MUL && format != QType::FP8_E4M3FN_B128;
-    const bool nvfp4_a16 = p.bank->activation == ops::offloaded_moe::ExpertActivation::kA16 && format == QType::NVFP4_MUL;
+    const bool nvfp4_a16 = expert_call_activation(p) == ops::offloaded_moe::ExpertActivation::kA16 && format == QType::NVFP4_MUL;
     // The prompt class's 16-bit arithmetic (qwen4_35b_a3b-design.md §9.4): a prefill call (an eager chunk; a one-token
     // call is a decode-form call and takes the decode class) of an NVFP4 W4A16 bank at a geometry the BF16 prompt route
     // is built for runs every job on it, whatever the job's column count, unless a fast path above takes the call.
@@ -300,7 +309,10 @@ ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) con
     // banks takes it (ForwardFastPaths::expert_b16_prompt), whose calls have no CPU or fetch channel.
     const bool b16_prompt = eager_chunk_ && fast_.expert_b16_prompt && nvfp4_a16 &&
                             ops::offloaded_moe::b16_shape(p.bank->shape());
-    return fast_.a8_experts_wide && (ggml_bank || nvfp4_a16) ? ops::offloaded_moe::WideA16::kA8
+    const bool fp8_prompt = format == QType::FP8_E4M3FN_B128 && eager_chunk_;
+    return (fast_.a8_experts_wide && (ggml_bank || nvfp4_a16)) || (fast_.fp8_a8_experts_wide && fp8_prompt)
+               ? ops::offloaded_moe::WideA16::kA8
+           : fast_.expert_fp8_pair && fp8_prompt ? ops::offloaded_moe::WideA16::kFp8Pair
            : fast_.expert_a4_terms != 0 && format == QType::NVFP4_MUL
                ? (fast_.expert_a4_terms == 3 ? ops::offloaded_moe::WideA16::kA4Residual3
                                              : ops::offloaded_moe::WideA16::kA4Residual)
@@ -313,7 +325,7 @@ ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) con
 ops::offloaded_moe::NarrowA16 Forward::expert_narrow_a16(const MoeParameters& p) const {
     // expert-a4-residual-decode, else --a8-activations' 8-bit route (calls of at most 128 columns): an NVFP4 W4A16
     // bank's narrow jobs (the CPU service was created with the same choice, which moe_experts checks).
-    const bool nvfp4_a16 = p.bank->activation == ops::offloaded_moe::ExpertActivation::kA16 &&
+    const bool nvfp4_a16 = expert_call_activation(p) == ops::offloaded_moe::ExpertActivation::kA16 &&
                            p.bank->planes.gate_up_format == QType::NVFP4_MUL;
     return nvfp4_a16 && fast_.expert_a4_narrow ? ops::offloaded_moe::NarrowA16::kA4Residual
            : nvfp4_a16 && fast_.a8_experts     ? ops::offloaded_moe::NarrowA16::kA8
@@ -324,7 +336,7 @@ bool Forward::trimmed_routes(const MoeParameters& p, std::int32_t columns) const
     // The op decides from the bank's arithmetic in this call (expert_source's bank kind, expert_wide_a16,
     // expert_narrow_a16, the GGUF 8-bit flag).
     ops::MoeExpertSource arithmetic{};
-    arithmetic.activation = p.bank->activation;
+    arithmetic.activation = expert_call_activation(p);
     const QType format    = p.bank->planes.gate_up_format;
     if (format != QType::NVFP4_MUL) {
         arithmetic.ggml.gate_up_format = format;
@@ -413,6 +425,10 @@ ops::LinearRoutes Forward::dense_routes() const noexcept {
     return eager_chunk_ ? fast_.dense_routes | fast_.prefill_routes : fast_.dense_routes;
 }
 
+ops::LinearRoutes Forward::hc_routes() const noexcept {
+    return eager_chunk_ && fast_.a8_hc_prefill ? ops::LinearRoutes::Q8Int8 : ops::LinearRoutes::Exact;
+}
+
 std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, std::int32_t max_context,
                                      KvCacheStorage storage, ops::offloaded_moe::WideA16 wide_a16) {
     const std::size_t t = static_cast<std::size_t>(columns);
@@ -442,9 +458,15 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     // A gated call's copy-ahead guess (its routing and dispatch; gated calls are at most the CPU channel's width).
     const std::size_t g = std::min<std::size_t>(t, ops::offloaded_moe::kMaxCpuWideCallColumns);
     bytes += k * g * 8 + g * 4 + ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * g));
+    // The bank's arithmetic, and with W4A4 prompt calls (MoeConfig::a4_prompts) the larger of it and theirs.
+    const auto experts_ws = [&](ops::offloaded_moe::ExpertActivation activation) {
+        return ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)},
+                                                dim(c.moe.experts + sj), dim((k + sj) * t), std::max(columns, 1), activation,
+                                                wide_a16);
+    };
     bytes += h * (k + sj) * t * bf +
-             ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)}, dim(c.moe.experts + sj),
-                                              dim((k + sj) * t), std::max(columns, 1), expert_activation(c), wide_a16);
+             (c.moe.a4_prompts ? std::max(experts_ws(expert_activation(c)), experts_ws(ops::offloaded_moe::ExpertActivation::kA4))
+                               : experts_ws(expert_activation(c)));
     bytes += 2 * std::size_t(c.moe.shared_intermediate) * t * bf * 3;
     // Linear and GDN scratch (chunked recurrence), plus alignment slack per allocation.
     bytes += ops::gated_delta_net_workspace_capacity_bytes(dim(c.gdn.key_heads), dim(c.gdn.value_heads), 1,
@@ -785,10 +807,10 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
             }
         }
         Tensor y      = mixer_impl(a, layer, batch, shape, xa, xa_a8.data != nullptr ? &xa_a8 : nullptr);
-        // The attention half's inject, then the MLP half's mix. One fused Op folding the inject into the
-        // mixer's reads (candidates §7.3 D6) measured flat (removed 2026-10-28).
-        if constexpr (kRuns<A>) { inject_lane(y, layer, AblateParameters::Lane::Attn, inject, residual, s, batch); }
-        Tensor xm = mix_impl(a, block.mlp_hc, residual, &inject);
+        // The attention half's inject, then the MLP half's mix (on its prefill route one Op injects and forms the
+        // mix's norm). One fused Op folding the inject into the mixer's reads (candidates §7.3 D6) measured flat
+        // (removed 2026-10-28).
+        Tensor xm = inject_mix_impl(a, y, layer, block.mlp_hc, inject, residual, batch, nullptr);
         if constexpr (kRuns<A>) {
             if (layer + 1 == config_.num_hidden_layers) { capture_hidden(*batch, layer, xm); }
         }
@@ -1019,10 +1041,7 @@ void Forward::layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* ba
             (void)capture;
         }
         Tensor y  = mixer_impl(a, layer, batch, shape, xa, nullptr);
-        if constexpr (kRuns<A>) {
-            inject_lane(y, layer, AblateParameters::Lane::Attn, inject, residual, device_.stream, batch);
-        }
-        (void)mix_impl(a, block.mlp_hc, residual, &inject, &xm);
+        (void)inject_mix_impl(a, y, layer, block.mlp_hc, inject, residual, batch, &xm);
         if constexpr (kRuns<A>) {
             if (layer + 1 == config_.num_hidden_layers) { capture_hidden(*batch, layer, xm); }
         }
@@ -1240,20 +1259,59 @@ Tensor Forward::mix_impl(A& a, const HyperConnectionParameters& p, const Tensor&
             // Injection rows of their own (HyperConnectionParameters::inject): down holds the rank rows only.
             ops::hyper_connection_mix_split(residual, p.norm, p.down.weight, p.inject->weight, p.up.weight,
                                             p.down.policy, p.inject->policy, S, rank, config_.rms_norm_eps, x, *injects,
-                                            a, device_.stream);
+                                            a, device_.stream, hc_routes());
         } else {
             ops::hyper_connection_mix(residual, p.norm, p.down.weight, p.up.weight, p.down.policy, S, rank,
-                                      config_.rms_norm_eps, x, p.inject ? nullptr : injects, a, device_.stream);
+                                      config_.rms_norm_eps, x, p.inject ? nullptr : injects, a, device_.stream,
+                                      hc_routes());
         }
     } else if (p.inject) {
         (void)inject;
-        plan_scratch(a, ops::hyper_connection_mix_split_workspace_capacity_bytes(p.down.weight, p.inject->weight,
-                                                                                 p.up.weight, p.down.policy,
-                                                                                 p.inject->policy, S, rank, T));
+        plan_scratch(a, ops::hyper_connection_mix_split_workspace_capacity_bytes(
+                            p.down.weight, p.inject->weight, p.up.weight, p.down.policy, p.inject->policy, S, rank, T,
+                            hc_routes()));
     } else {
         (void)inject;
         plan_scratch(a, ops::hyper_connection_mix_workspace_capacity_bytes(p.down.weight, p.up.weight, p.down.policy, S,
-                                                                           rank, T));
+                                                                           rank, T, hc_routes()));
+    }
+    return x;
+}
+
+bool Forward::mix_takes_inject(const HyperConnectionParameters& p, std::int32_t T) const {
+    // A mix asked for its injects runs the split route where its injection rows are their own (mix_impl).
+    if (p.inject && p.inject->policy != p.down.policy) { return false; }
+    return ops::hyper_connection_mix_takes_inject(p.down.weight, p.inject && p.combine ? &p.inject->weight : nullptr,
+                                                  p.up.weight, p.down.policy, dim(config_.hc.streams),
+                                                  dim(config_.hc.rank), T);
+}
+
+template <class A>
+Tensor Forward::inject_mix_impl(A& a, const Tensor& y, std::uint32_t layer, const HyperConnectionParameters& p,
+                                Tensor& inject, Tensor& residual, const ForwardBatch* batch, Tensor* into) {
+    const std::int32_t T = residual.ne[1], H = dim(config_.hidden_size);
+    bool fused           = mix_takes_inject(p, T);
+    if constexpr (kRuns<A>) { fused = fused && !ablate_cut(layer, AblateParameters::Lane::Attn, batch).active(); }
+    if (!fused) {
+        if constexpr (kRuns<A>) {
+            inject_lane(y, layer, AblateParameters::Lane::Attn, inject, residual, device_.stream, batch);
+        } else {
+            (void)y, (void)layer, (void)batch;
+        }
+        return mix_impl(a, p, residual, &inject, into);
+    }
+    Tensor x = into != nullptr ? *into : a.alloc(DType::BF16, {H, T});
+    if constexpr (kRuns<A>) {
+        // mix_impl's choice of injection rows and outputs, the pending inject applied first.
+        Tensor* injects     = p.combine ? &inject : nullptr;
+        const Weight* rows  = p.inject && injects != nullptr ? &p.inject->weight : nullptr;
+        Tensor* out_injects = p.inject && injects == nullptr ? nullptr : injects;
+        ops::hyper_connection_inject_mix(y, inject, residual, p.norm, p.down.weight, rows, p.up.weight, p.down.policy,
+                                         dim(config_.hc.streams), dim(config_.hc.rank), config_.rms_norm_eps, x,
+                                         out_injects, a, device_.stream, hc_routes());
+    } else {
+        (void)y, (void)layer, (void)batch;
+        (void)mix_impl(a, p, residual, &inject, &x);
     }
     return x;
 }
@@ -1453,8 +1511,12 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
             // under A16Only, while Qwen4-35B-A3B's [12288,2048] parent (Qwen3.6-35B's routes) runs another reduction at
             // one column (DecodeR8Direct) than at 2-96 (split-K MMA), so a row decoded beside others changed its bits;
             // its column-invariant schedule is that split-K reduction at every width (its one-column instance at T=1).
+            // A prefill call under q8-dual-int8 / a8-activations keeps A16Only at every width: the route then serves
+            // all of a prompt's calls, so a token's bits do not depend on where its call starts.
+            const bool dual = eager_chunk_ && (ops::has_route(dense_routes(), ops::LinearRoutes::Q8DualInt8) ||
+                                               ops::has_route(dense_routes(), ops::LinearRoutes::Q8Int8));
             const ops::LinearPolicy policy =
-                T <= kInvariantCallColumns &&
+                !dual && T <= kInvariantCallColumns &&
                         ops::gdn_input_proj_column_invariant_route(p.projection.weight.qtype, p.projection.weight.n,
                                                                    p.projection.weight.k) &&
                         p.projection.weight.k != 2560
@@ -1465,7 +1527,7 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
             } else {
                 plan_scratch(a, ops::gdn_input_proj_workspace_capacity_bytes(p.projection.weight.qtype,
                                                                              p.projection.weight.n, p.projection.weight.k,
-                                                                             policy, T, T));
+                                                                             policy, T, T, dense_routes()));
             }
         } else {
             Tensor projected = a.alloc(DType::BF16, {C + VW, T});
@@ -2026,7 +2088,7 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     source.narrow_a16 = expert_narrow_a16(p);
     // expert_source keeps MoeExpertSource's shape; a plan's source is the default too.
     const DeviceSpan expert_ws = a.alloc_bytes(ops::moe_experts_workspace_bytes(source.shape, max_jobs, (K + SJ) * T, T,
-                                                                                p.bank->activation, source.wide_a16));
+                                                                                expert_call_activation(p), source.wide_a16));
     const std::int32_t I = dim(m.shared_intermediate);
     // The dense shared expert's input and calls: x, as one call or a pair call's two chunks, else a trimmed last
     // layer's whole call (TrimmedCall::shared), whose trailing T columns are x.
@@ -2340,12 +2402,14 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
 
 
 ops::MoeExpertSource Forward::expert_source(const MoeParameters& p, std::uint32_t layer) const {
+    // A 16-bit bank's W4A4 prompt call reads the checkpoint's W4A4 scalars (MoeParameters::prompt_scales).
+    const ops::offloaded_moe::ExpertActivation activation = expert_call_activation(p);
     ops::MoeExpertSource source{.frame_base   = experts_.frame_bases.empty() ? nullptr : experts_.frame_bases.at(layer),
                                 .frames       = experts_.frames.at(layer),
                                 .host_records = reinterpret_cast<const std::uint8_t*>(p.bank->planes.device_records),
                                 .record_stride = p.bank->planes.record_stride,
-                                .scales        = p.device_scales,
-                                .activation    = p.bank->activation,
+                                .scales        = activation != p.bank->activation ? p.prompt_scales : p.device_scales,
+                                .activation    = activation,
                                 .staging_base  = experts_.staging_base,
                                 .staging_slots = experts_.staging_slots,
                                 .cpu           = experts_.cpu.empty() ? ops::MoeCpuChannel{} : experts_.cpu.at(layer)};
@@ -2362,6 +2426,7 @@ ops::MoeExpertSource Forward::expert_source(const MoeParameters& p, std::uint32_
     source.wait_ns = experts_.wait_ns;
     source.plan_cost_params = experts_.mult_cost_params;
     source.a4_shared_input = p.a4_shared_input;
+    source.a4_layer_input  = p.a4_layer_input;
     // The layer's frame pool: its pitch is the layer's own record stride.
     const std::uint64_t pitch = experts_.frame_pitches.empty() ? 0 : experts_.frame_pitches.at(layer);
     const auto& planes = p.bank->planes;

@@ -148,17 +148,36 @@ inline constexpr int kRingCounterSlots = 3; // one per concurrent pass phase (Al
 // Whether a call of this bank's arithmetic exists at `shape`: every bank at Flash-Next's geometry but on the BF16
 // prompt route; another registered geometry for NVFP4 W4A16 banks on the exact, A4 residual, lossless and 8-bit wide
 // routes, and Qwen4-35B-A3B's (a4_shape) for NVFP4 W4A4 banks off the lossless route (the design reference's A4 inputs
-// are qualified at Flash-Next's geometry only); the BF16 prompt route for NVFP4 W4A16 banks at its own geometries
-// (b16_shape).
+// are qualified at Flash-Next's geometry only); Qwen4-35B-A3B's (fp8_shape) for block-FP8 banks (`fp8`) on the exact,
+// lossless and MXFP8 wide routes (kA8, kFp8Pair); the BF16 prompt route for NVFP4 W4A16 banks at its own geometries (b16_shape). `ggml` is a GGUF
+// bank, at Flash-Next's geometry only.
 [[nodiscard]] inline bool shape_supported(const ExpertShape& shape, ExpertActivation activation, WideA16 wide_a16,
-                                          bool ggml) {
-    if (wide_a16 == WideA16::kBf16) { return b16_shape(shape) && activation == ExpertActivation::kA16 && !ggml; }
+                                          bool ggml, bool fp8) {
+    if (wide_a16 == WideA16::kBf16) { return b16_shape(shape) && activation == ExpertActivation::kA16 && !ggml && !fp8; }
+    if (wide_a16 == WideA16::kFp8Pair && (!fp8 || activation != ExpertActivation::kA16)) { return false; }
     if (shape == kFlashNextShape) { return true; }
+    if (fp8) {
+        return fp8_shape(shape) && activation == ExpertActivation::kA16 &&
+               (wide_a16 == WideA16::kExact || wide_a16 == WideA16::kLossless || wide_a16 == WideA16::kA8 ||
+                wide_a16 == WideA16::kFp8Pair);
+    }
     if (!registered_shape(shape) || ggml) { return false; }
     if (activation == ExpertActivation::kA4) { return a4_shape(shape) && wide_a16 != WideA16::kLossless; }
     return wide_a16 == WideA16::kExact || wide_a16 == WideA16::kA4Residual || wide_a16 == WideA16::kA4Residual3 ||
            wide_a16 == WideA16::kLossless || wide_a16 == WideA16::kA8;
 }
+
+// A block-FP8 bank's MXFP8 wide routes (moe_layer.cu's fp8_expert_a8.cuh): its wide jobs read every token's x and
+// write every wide entry's h as fp8_a8_terms(route) MXFP8 terms per 32 values, each term K E4M3 codes then K / 32
+// UE8M0 words, padded to 16 bytes: one under WideA16::kA8 (--a8-activations: an E4M3 code per value, the 8-bit
+// class), two under WideA16::kFp8Pair (expert-fp8-pair: the second term encodes what the first left). The workspace
+// sizes kFp8A8MaxTerms terms: x in the x term plane (a token's terms fp8_a8_x_row_bytes apart; its exact x limbs,
+// which the narrow jobs read, stay in x_limbs) and h inside the entry's h row.
+inline constexpr int kFp8A8MaxTerms = 2;
+INFERNIX_WIDE_HD constexpr bool fp8_a8_route(WideA16 route) { return route == WideA16::kA8 || route == WideA16::kFp8Pair; }
+INFERNIX_WIDE_HD constexpr int fp8_a8_terms(WideA16 route) { return route == WideA16::kFp8Pair ? 2 : 1; }
+INFERNIX_WIDE_HD constexpr int fp8_a8_term_bytes(int k) { return (k + k / 32 + 15) / 16 * 16; }
+INFERNIX_WIDE_HD constexpr int fp8_a8_x_row_bytes(int hidden) { return kFp8A8MaxTerms * fp8_a8_term_bytes(hidden); }
 
 // The x column of a call's dispatch entry: routed entries are t * top_k + slot, a shared job's
 // (MoeDispatch::shared_first) shared_first + t.
@@ -273,10 +292,12 @@ struct ExpertsWorkspace {
                                   // kMaxColumns columns);
                                   // cleared by the call's x encoder
     // W4A16, A4 residual (h_rows holds the BF16 h; x_emax and h_emax serve a ring call's narrow experts)
-    std::uint8_t* x_terms_plane;  // [entries][x_terms_row_bytes(shape, x terms)]; the 8-bit route's A8 codes (a8_x_rows)
+    std::uint8_t* x_terms_plane;  // [entries][x_terms_row_bytes(shape, x terms)]; the 8-bit route's A8 codes (a8_x_rows);
+                                  // a block-FP8 bank's MXFP8 wide call: [columns][fp8_a8_x_row_bytes(hidden)] MXFP8 x
     float* x_row_scale;           // [columns]
     std::int32_t* x_slot_entries; // [entries]: the entry of each dispatch value (column * top_k + slot, then
-                                  // shared_first + column): the x terms' rows a column writes
+                                  // shared_first + column): the x terms' rows a column writes; a Qwen4-35B-A3B W4A4
+                                  // call's per-column A4(x) rows (MoeExpertSource::a4_layer_input) likewise
     std::uint8_t* h_terms_plane;  // [entries][h_terms_row_bytes(shape, h terms)]
     float* h_row_scale;           // [entries]
     // kLossless: lossless_experts_bytes(shape, max_jobs, entries) (moe_layer.cu's lossless_expert.cuh)
@@ -290,6 +311,8 @@ struct ExpertsWorkspace {
     std::uint32_t* ring_done;
     std::uint32_t* ring_ready;
     std::uint32_t* ring_counters;
+    // Set by moe_experts (not carved): the wide route's prepare encoded every entry's A4(x) row (Call::x_all_entries).
+    bool x_entries_encoded = false;
 };
 
 // The 8-bit activation route of NVFP4 W4A16 banks (NarrowA16::kA8; ops/offloaded_sparse_moe/nvfp4_a8.h): its calls
@@ -373,6 +396,9 @@ struct Call {
     const void* descriptors                   = nullptr;
     std::int32_t passes                       = 0;
     std::int32_t mean_job_columns             = 0; // routed entries / routed jobs (kWarpTile64MinColumns' rule)
+    // W4A4: prepare wrote every dispatched entry's A4(x) row (narrow entries' too: MoeExpertSource::a4_layer_input), so
+    // the FP4 narrow kernels need no encode of their own in this call.
+    bool x_all_entries                        = false;
     bool a16                                  = false;
     // W4A16 (wide_expert_a16.cuh)
     const std::uint8_t* x_limbs = nullptr; // [T][kA16XRowBytes]

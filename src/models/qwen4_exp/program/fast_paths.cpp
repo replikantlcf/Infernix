@@ -532,6 +532,20 @@ constexpr std::array kQualified{
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, true, KvCacheStorage::Vq2}},
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, true, KvCacheStorage::Q4KeyVq2Value}},
+    // Qwen4-35B-A3B Dense8 (row-split q8_g32_fp16 head and its 2-bit screen at 2,048): screened-lm-head measured faster
+    // against the exact head (RTX 5090, 2026-12-05, INT8 KV, DFlash2 auto with the proposal head, decode_quality_gen
+    // 16 x (512 + 256), two rounds in reversed order; decode-phase seconds summed over requests): one lane greedy
+    // 7.058 / 7.071 -> 6.950 / 6.950 (-1.5 %, -1.7 %), eight lanes greedy 25.67 / 25.75 -> 24.92 / 24.86 (-2.9 %,
+    // -3.5 %), the greedy ids identical in all four; sampled rounds take the exact head (one, two, four and eight lanes
+    // level). The bit-exact artifact's BF16 head was not measured. The formats below INT8's precision by the owner's
+    // rule of 2026-11-01 (the head's kernels do not read the KV cache).
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::ScreenedLmHead,
+                  {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, false, KvCacheStorage::Int8Group64}},
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, false, KvCacheStorage::Fp8E4M3Row256}},
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, false, KvCacheStorage::Nvfp4Group16}},
@@ -647,28 +661,46 @@ constexpr std::array kQualified{
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
     // Qwen4-35B-A3B's prompt experts on the two-term A4 route (expert-a4-residual: the wide calls' x and h as two NVFP4
-    // terms each on the FP4 tensor cores, an 8-bit-class precision), measured faster on Dense8 with INT8 KV (RTX 5090,
+    // terms each on the FP4 tensor cores, an 8-bit-class precision) are registered on neither artifact: both default to
+    // the 16-bit prompt class, every prompt expert on BF16 tensor cores with FP32 sums (the owner's decisions,
+    // 2026-12-05: the bit-exact artifact first, then Dense8, whose dense projections take q8-dual-int8's 16-bit limbs).
+    // `--a8-activations` takes the two-term route (A8Routes::a4r_experts_prefill) and `--fast-path expert-a4-residual`
+    // opts in. Measured on Dense8 with INT8 KV against the exact integer limbs it was registered over (RTX 5090,
     // 2026-12-04; infernix_bench, production drafting, 3 repetitions after a warm-up, arms D A A3 A3 A D): pp4096 15,888
     // -> 21,400-21,419 tok/s (+34.8 %), pp16384 15,737 -> 20,680-20,696 (+31.5 %); the three-term form, slower than two
-    // (20,479-20,482 and 19,800-19,817), is not registered. The bit-exact (BF16 dense) artifact runs the same expert
-    // kernels at the same shapes and workspace and takes Dense8's timing (6.1). Registered by the owner's rule for
-    // fast paths (2026-12-04: registered where measured faster, no significant precision loss).
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual,
-                  {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual,
+    // (20,479-20,482 and 19,800-19,817).
+    // Qwen4-35B-A3B Dense8's wide Q8 dense projections of prefill calls on int8 tensor cores, each activation a 16-bit
+    // fixed point per 32 values as two int8 limbs (q8-dual-int8; RMS error against the FP64 sums 0.58-0.92x the exact
+    // route's, infernix_q8_dual_int8_test). infernix_bench, Dense8, INT8 KV, production drafting, 3 repetitions after a
+    // warm-up, arms D X A A X D (2026-12-05): pp4096 22,078-22,090 -> 22,630-22,767 tok/s (+2.5-3.1 %), pp16384
+    // 21,258-21,289 -> 21,798-21,809 (+2.4-2.6 %); a second window, arms D N A A N D (N: --no-fast-path q8-dual-int8),
+    // pp4096 21,987-22,080 -> 22,754-22,768 (+3.1-3.6 %), pp16384 21,254-21,271 -> 21,855-21,873 (+2.7-2.9 %). It
+    // couples nothing: every prefill call of an admitted problem
+    // takes it. Registered by the owner's fast-path rule; every KV format (the dense projections do not read the KV).
+    Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // Qwen4-35B-A3B FP8's block-FP8 prompt experts on two MXFP8 terms per activation (expert-fp8-pair; fast_path_applies
+    // admits block-FP8 banks only, so the bit-exact NVFP4 artifact sharing these entries never takes it). Op level
+    // (infernix_offloaded_moe_fp8_test with a 300x channel and a zero group, RTX 5090, 2026-12-05): RMS error
+    // 1.1e-6..4.8e-5 of the BF16-rounded FP64 oracle and 5.0e-5..1.3e-4 against the exact limb route; the expert pass
+    // at 4,096 tokens 6.37 -> 3.09 ms (2.06x), at 16,384 20.63 -> 9.25 ms (2.23x). End to end (infernix_bench, INT8 KV,
+    // own FP8 n-gram volume, -r 3, fresh process and expert state, arms X P P X): pp4096 4,806-4,808 -> 4,873-4,877
+    // tok/s (+1.4 %), pp16384 11,110-11,125 -> 16,367-16,390 (+47.3 %). Perplexity quick set (INT8 KV) 4.7109 against
+    // the exact route's 4.7094, KL 1.14e-2, top-1 96.1 % (two precise routes differ by ~1.8e-2 on these windows).
+    // Registered by the owner's fast-path rule; every KV format (the expert tiles do not read the KV).
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair,
                   {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
     // Qwen4-35B-A3B's kernel fast-path sweep (the owner's decision 7 and fast-path rule, 2026-12-04/05; Dense8, INT8 KV,
     // RTX 5090, arms D X X D). router-mma (the prefill router [257, 2048] on BF16 tensor cores: products exact in FP32,
     // another summation order), infernix_bench with production drafting, 3 repetitions after a warm-up: pp4096
@@ -767,6 +799,7 @@ std::string describe(const FastPathConfiguration& configuration) {
                        kv_name(configuration.kv) + " KV";
     // The registry's configurations are Flash-Next's geometry; another is named.
     if (configuration.hidden != kFlashNextHidden) { text += ", hidden " + std::to_string(configuration.hidden); }
+    if (configuration.fp8_experts) { text += ", block-FP8 experts"; }
     return text;
 }
 
@@ -777,7 +810,8 @@ FastPathConfiguration fast_path_configuration(const Config& config, const Engine
     return {.dense      = dense_kernels(config.text.dense_format),
             .a4_experts = !config.text.moe.a16_experts,
             .kv         = options.kv_cache == KvCacheStorage::Bf16Packed ? KvCacheStorage::BFloat16 : options.kv_cache,
-            .hidden     = config.text.hidden_size};
+            .hidden     = config.text.hidden_size,
+            .fp8_experts = config.text.expert_format == QType::FP8_E4M3FN_B128};
 }
 
 bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration,
@@ -800,6 +834,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::PrefillGroups: return options.max_concurrency > 1;
     case FastPath::PromptPv16:
     case FastPath::PromptInt8Scores: return false; // Inkling 2's prompt attention only
+    // Qwen4-35B-A3B's wide Q8 dense projections (the problems ops/linear/q8/q8_dual_int8_ops.h admits).
+    case FastPath::Q8DualInt8: return configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
     case FastPath::BatchedDecode:
     case FastPath::BatchedA8Decode:
     case FastPath::BatchedA4Decode:
@@ -857,6 +893,10 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // pp32K/64K prefill, removed 2026-10-28).
     case FastPath::F16AccumulatePrefill:
         return configuration.dense == DenseKernels::Fp8Row || configuration.dense == DenseKernels::Mxfp8;
+    // Block-FP8 experts' prompt jobs on two MXFP8 terms (ops::offloaded_moe::WideA16::kFp8Pair): the geometry
+    // fp8_expert_a8.cuh's tiles are built for, Qwen4-35B-A3B FP8's 2,048 / 512. Flash-Next's official FP8 import
+    // (2,560 / 512) has no such tiles.
+    case FastPath::ExpertFp8Pair: return configuration.fp8_experts && configuration.hidden == kQwen4MoeHidden;
     // Qwen3.5's dense causal attention only (Flash-Next attends through QSA).
     case FastPath::Bf16PromptSplit: return false;
     // Every Flash-Next artifact's BF16 router (512 experts plus the shared expert's score).
@@ -891,7 +931,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
 
 bool fast_path_qualified(FastPath path, const FastPathConfiguration& configuration) {
     return std::any_of(kQualified.begin(), kQualified.end(), [&](const Qualification& entry) {
-        return entry.path == path && entry.configuration == configuration;
+        return entry.path == path && entry.configuration.same_kernels(configuration);
     });
 }
 
@@ -916,9 +956,9 @@ bool FastPathSelection::request_invariant() const noexcept {
         if (path == FastPath::GdnConvFused) { return verifying_lanes; }
         // q8-sliced-k picks its reduction order by the round's column count, so a decode column's bits
         // depend on the other requests of its round.
-        // expert-a4-residual (either term count, and its narrow form) routes an expert, and fp8-a8-pair
-        // (either scale grain) a dense problem, by its column count in the call, which batched rounds share
-        // between requests. ggml-bf16-prefill routes a prompt's GGUF projections by its calls' widths, whose
+        // expert-a4-residual (either term count, and its narrow form) and expert-fp8-pair route an expert, and
+        // fp8-a8-pair (either scale grain) a dense problem, by its column count in the call, which batched rounds
+        // and grouped prompts share between requests. ggml-bf16-prefill routes a prompt's GGUF projections by its calls' widths, whose
         // boundaries prefix-cache resumes move; f16-accumulate-prefill likewise its FP8 and MXFP8 projections,
         // and router-mma the router. screened-lm-head screens a round only when every row of it may be screened.
         // prefill-groups gives a grouped prompt's expert jobs the other prompts' entries.
@@ -928,7 +968,7 @@ bool FastPathSelection::request_invariant() const noexcept {
         return path == FastPath::AdaptiveSpeculation || path == FastPath::DFlash2Pairs || path == FastPath::DFlash2Rows ||
                path == FastPath::FreeCacheResume || path == FastPath::Preemption || path == FastPath::Q8SlicedK ||
                path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3 ||
-               path == FastPath::ExpertA4ResidualDecode ||
+               path == FastPath::ExpertA4ResidualDecode || path == FastPath::ExpertFp8Pair ||
                path == FastPath::Fp8A8Pair || path == FastPath::Fp8A8PairBlock32 ||
                path == FastPath::GgmlBf16Prefill || path == FastPath::F16AccumulatePrefill ||
                path == FastPath::RouterMma || path == FastPath::ScreenedLmHead || path == FastPath::PrefillGroups;
@@ -945,6 +985,7 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
     ops::LinearRoutes prefill = ops::LinearRoutes::Exact;
     if (selected(FastPath::GgmlBf16Prefill)) { prefill = prefill | ops::LinearRoutes::GgmlBf16Wide; }
     if (selected(FastPath::F16AccumulatePrefill)) { prefill = prefill | ops::LinearRoutes::F16Accumulate; }
+    if (selected(FastPath::Q8DualInt8)) { prefill = prefill | ops::LinearRoutes::Q8DualInt8; }
     return {.dense_routes       = routes,
             .prefill_routes     = prefill,
             .gdn_conv_fused     = selected(FastPath::GdnConvFused),
@@ -953,6 +994,7 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
                                   : selected(FastPath::ExpertA4Residual) ? 2
                                                                           : 0,
             .expert_a4_narrow   = selected(FastPath::ExpertA4ResidualDecode),
+            .expert_fp8_pair    = selected(FastPath::ExpertFp8Pair),
             .gdn_arithmetic    = selected(FastPath::GdnF16Accumulate) ? ops::GdnChunkArithmetic::Fp16Accumulate
                                                                        : ops::GdnChunkArithmetic::Compensated,
             .router_mma        = selected(FastPath::RouterMma)};
@@ -1016,12 +1058,49 @@ A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType 
     out.mxfp8_dense = configuration.dense == DenseKernels::Mxfp8;
     // Prefill: the experts' wide calls on the 8-bit tiles (beside their narrow route); not yet measured end to end.
     out.experts_prefill = out.ggml_experts || out.nvfp4_experts;
+    // Prefill: Qwen4-35B-A3B's wide Q8 dense projections on int8 tensor cores, one int8 code per value under a
+    // power-of-two scale per 32 (ops::LinearRoutes::Q8Int8): 1.31-1.45x the row-split ring at 4,096 columns at the op
+    // level (RTX 5090, 2026-12-05); not yet measured end to end.
+    out.q8_dense_prefill = configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
+    // Prefill: Qwen4-35B-A3B's experts on expert-a4-residual's two A4 terms (owner 2026-12-05: the 8-bit class route of
+    // both artifacts, whose defaults keep them on BF16 tensor cores). On the bit-exact artifact (RTX 5090, INT8 KV,
+    // DFlash2 auto, infernix_bench, arms D A A D, 2026-12-05) pp4096 21,285-21,291 tok/s and pp16384 20,579-20,583
+    // against the 16-bit route's 18,734-18,741 and 18,240-18,264 (+13.6 %, +12.8 %).
+    out.a4r_experts_prefill = nvfp4 && configuration.hidden == kQwen4MoeHidden && !configuration.a4_experts;
+    // Prefill: Qwen4-35B-A3B FP8's experts' wide prompt jobs on one MXFP8 term per activation (the 8-bit class), in
+    // place of expert-fp8-pair's two. infernix_bench (RTX 5090, INT8 KV, the artifact's FP8 n-gram volume, a fresh
+    // process and expert state per run, 3 repetitions after a warm-up, 2026-12-05), --a8-activations (on this artifact
+    // only this route: the hyper-connection Q8 repack is GGUF-only) against the exact limbs: pp4096 4,810 / 4,819 ->
+    // 4,932 / 4,932 tok/s (+2.4-2.6 %), pp16384 11,123 / 11,116 -> 19,386 / 19,377 (+74.2-74.4 %); against two terms
+    // (expert-fp8-pair, same session: 4,873 / 4,872 and 16,404 / 16,402) +1.2 % and +18.2 %. Perplexity quick set
+    // (4,096-token windows, INT8 KV): KL 1.82e-2 from the exact route, top-1 agreement 0.950 (two terms 1.14e-2,
+    // 0.961; the bit-exact NVFP4 artifact's --a8-activations 1.25e-2, 0.959).
+    out.fp8_experts_wide = expert_format == QType::FP8_E4M3FN_B128 && configuration.hidden == kQwen4MoeHidden;
+    // Prefill: Dense8's Q8 hyper-connection mixers on one int8 code per 32 values (the down GEMM's operand and m on int8
+    // tensor cores, the up GEMM too). With the mixers' NInfer-structure prefill route (hyper_connection_prefill.cu),
+    // Dense8 --a8-activations against the build before both (infernix_bench, INT8 KV, DFlash2 auto, B N N B, RTX 5090,
+    // 2026-12-05): pp4096 28,125 / 28,067 -> 28,669 / 28,678 tok/s (+2.0 %), pp16384 26,564 / 26,562 -> 27,065 /
+    // 27,068 (+1.9 %); the mix alone (op bench, 4,096 / 16,384 columns) 263.3 / 1,098.0 us against the 16-bit
+    // route's 278.6 / 1,195.2.
+    out.hc_prefill = configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
     return out;
 }
 
 A8Routes a8_activation_routes(const Config& config, const FastPathSelection& fast) {
     return a8_activation_routes(fast.configuration, config.text.expert_format, config.text.ggml_projections,
                                 fast.selected(FastPath::ExpertA4ResidualDecode));
+}
+
+A8Routes a4_prompt_dense_routes(const Config& config, const FastPathConfiguration& configuration) noexcept {
+    A8Routes out;
+    // Qwen4-35B-A3B's W4A4 prompt calls (MoeConfig::a4_prompts): Dense8's wide Q8 dense projections of prompt calls on
+    // --a8-activations' one int8 code per value (owner, 2026-12-05: the 4-bit option's prompts are never more precise
+    // than the 8-bit option's), so the option takes the fastest prompt route on its own: the hyper-connection mixers'
+    // 8-bit prefill route too. The bit-exact artifact's BF16 dense projections and mixers have no 8-bit route.
+    out.q8_dense_prefill =
+        config.text.moe.a4_prompts && configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
+    out.hc_prefill = out.q8_dense_prefill;
+    return out;
 }
 
 void A8Routes::apply(execution::ForwardFastPaths& fast) const noexcept {
@@ -1037,6 +1116,12 @@ void A8Routes::apply(execution::ForwardFastPaths& fast) const noexcept {
         fast.prefill_routes = static_cast<ops::LinearRoutes>(static_cast<std::uint16_t>(fast.prefill_routes) & ~kF16) |
                               ops::LinearRoutes::Fp8A8PairBlock32;
     }
+    // The one-limb int8 route takes precedence over q8-dual-int8 in the dispatch.
+    if (q8_dense_prefill) { fast.prefill_routes = fast.prefill_routes | ops::LinearRoutes::Q8Int8; }
+    // Two terms where no expert-a4-residual path gave any (expert-a4-residual3's three stay).
+    if (a4r_experts_prefill && fast.expert_a4_terms == 0) { fast.expert_a4_terms = 2; }
+    fast.fp8_a8_experts_wide = fp8_experts_wide;
+    fast.a8_hc_prefill       = hc_prefill;
 }
 
 std::string A8Routes::describe() const {
@@ -1055,6 +1140,13 @@ std::string A8Routes::describe() const {
     }
     if (mxfp8_dense) { add(prefill, "the MXFP8 dense projections (two E4M3 terms per 32 values, fp8-a8-pair-block32)"); }
     if (experts_prefill) { add(prefill, "the routed experts (calls of more than 128 columns)"); }
+    if (q8_dense_prefill) { add(prefill, "the wide Q8 dense projections (int8 codes per 32 values, int8 tensor cores)"); }
+    if (a4r_experts_prefill) { add(prefill, "the routed experts (two A4 terms per activation, expert-a4-residual's route)"); }
+    if (fp8_experts_wide) {
+        add(prefill, "the routed experts' prompt jobs of more than 8 columns (one MXFP8 term per activation on FP8 "
+                     "tensor cores, in place of expert-fp8-pair's two; narrower jobs exact)");
+    }
+    if (hc_prefill) { add(prefill, "the hyper-connection mixers (int8 codes per 32 values, int8 tensor cores)"); }
     return "decode and verification: " + (decode.empty() ? std::string("none") : decode) +
            "; prefill: " + (prefill.empty() ? std::string("none") : prefill);
 }

@@ -211,6 +211,9 @@ struct MoeCpuChannel {
     // Whether the service computes 8-bit activation requests (CpuMissService::Options::ggml_a8); moe_experts
     // requires it to equal the source's MoeGgmlBank::a8 for a GGUF bank.
     std::int32_t ggml_a8 = 0;
+    // The expert geometry the service's jobs compute (CpuMissService::Options::shape); moe_experts requires it to
+    // equal the source's shape, since a service of another geometry would read the records as other matrices.
+    offloaded_moe::ExpertShape shape = offloaded_moe::kFlashNextShape;
 };
 
 /// Device memory a call warms into L2 while it waits for its CPU-served misses (design §19.3.3
@@ -331,6 +334,10 @@ struct MoeExpertSource {
     // W4A4 banks whose every expert shares its gate and up input scales (every NVIDIA export): their narrow jobs
     // then take the tensor-core narrow kernels (one A4 x per entry); otherwise the one-column kernels.
     bool a4_shared_input = false;
+    // With a4_shared_input: every routed expert's gate (= up) input scale is one value (Qwen4-35B-A3B's checkpoint: one
+    // per layer), so a column's A4(x) is the same for all its routed entries and the W4A4 routes quantize it once per
+    // column (the shared job's entries take its own scale, scales[E]). Qwen4-35B-A3B's geometry only.
+    bool a4_layer_input = false;
     std::uint8_t* staging_base  = nullptr;
     std::int32_t staging_slots  = 0;
     // With staging: the caller knows the call's misses fit the staging slots (a streamed chunk's experts evicted since

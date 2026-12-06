@@ -560,6 +560,9 @@ private:
         bool key_records   = false;
         KvCacheStorage storage{};
     };
+    // The routed experts' activation in this call: the bank's, but W4A4 in a prompt call of a bank whose prompt
+    // calls run W4A4 (MoeConfig::a4_prompts; MoeParameters::prompt_scales). One expression for run and plan.
+    [[nodiscard]] ops::offloaded_moe::ExpertActivation expert_call_activation(const MoeParameters& p) const noexcept;
     // The routed experts' wide route for this layer's bank (moe's, one expression for run and plan).
     [[nodiscard]] ops::offloaded_moe::WideA16 expert_wide_a16(const MoeParameters& p) const;
     [[nodiscard]] ops::offloaded_moe::NarrowA16 expert_narrow_a16(const MoeParameters& p) const;
@@ -602,8 +605,16 @@ private:
                                      const CallShape& shape);
     template <class A> Tensor ple_embedding_impl(A& a, const PleParameters& p, const ForwardBatch* batch,
                                                  const CallShape& shape, std::int32_t columns);
+    // A mix takes hc_routes (--a8-activations' Q8Int8 reaches its prefill route in prefill calls).
     template <class A> Tensor mix_impl(A& a, const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject,
                                        Tensor* into = nullptr);
+    // Whether `p`'s mix of T columns takes the attention half's inject itself (ops::hyper_connection_mix_takes_inject).
+    [[nodiscard]] bool mix_takes_inject(const HyperConnectionParameters& p, std::int32_t T) const;
+    // The attention half's inject (inject_lane) of the mixer output y, then the MLP half's mix of `p` (into `into` when
+    // given). Where that mix takes the inject and no --ablate cut acts on the lane, one Op does both
+    // (ops::hyper_connection_inject_mix): the residual is read once.
+    template <class A> Tensor inject_mix_impl(A& a, const Tensor& y, std::uint32_t layer, const HyperConnectionParameters& p,
+                                              Tensor& inject, Tensor& residual, const ForwardBatch* batch, Tensor* into);
     template <class A> Tensor mix_mixer_input_impl(A& a, const BlockParameters& block, Tensor& residual, Tensor& inject,
                                                    Tensor& x_a8);
     template <class A> Tensor mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
@@ -699,6 +710,8 @@ private:
     // (prefill chunks, forced tokens), so decode and verification rounds keep their routes whatever their
     // column count.
     [[nodiscard]] ops::LinearRoutes dense_routes() const noexcept;
+    // The routes a hyper-connection mix takes: --a8-activations' Q8Int8 in prefill calls (ForwardFastPaths::a8_hc_prefill).
+    [[nodiscard]] ops::LinearRoutes hc_routes() const noexcept;
 
     const Parameters& parameters_;
     const TextConfig& config_;

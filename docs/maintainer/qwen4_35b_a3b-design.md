@@ -38,7 +38,7 @@ G: SGLang).
 |---|---|---|---|
 | D1 | The 35B joins the existing `qwen4_exp` model family: same mathematics as Qwen3.8-Flash-Next at other widths. The converter accepts `Qwen4MoeForConditionalGeneration` and writes Qwen4's official artifact architecture `Qwen4MoeForCausalLM` (`qwen4_moe_text`, vision `qwen4_moe_vision`; owner 2026-12-04, before publication), which the registry resolves to the same `qwen4_exp` implementation as Flash-Next's `Qwen4ExpForCausalLM`; the geometry comes from the config. Renaming the internal family to `qwen4` is deferred to its own commit | B2: Flash-Next's model code (config, hash, PLE, HC, QSA, GDN, MTP, vision, frontend) is width-generic; only Op registrations are keyed on Flash-Next widths | a new family or architecture name (duplicates the mathematics and frontend) |
 | D2 | An explicit **resident expert mode inside the existing `qwen4_exp` Program**, chosen by the bindings (routed banks bound `Residency::Device`). The offloaded mode is unchanged. Changed 2026-12-04 from the planned separate resident Program (§5.1 has the evidence) | The Program's offload machinery is entangled with its generic parts (156 `residency_->` lines in `program_impl.h`); a separate Program would duplicate ~5,500-6,500 lines, resident mode changes ~450 and moves ~400 | a separate resident Program; running the unchanged offload Program with an all-resident cache |
-| D3 | Experts use Flash-Next's NVFP4 `rg16` kernels (`offloaded_sparse_moe`), which are templated on `ExpertGeometry` and use ModelOpt static scales. They are instantiated at 2048/512 and bound resident; Inkling 2's `w4a4_sparse_moe` is the precedent for the resident contract and its prompt routes. **Activation default by the owner's rule, per route class (§9.4):** 8-bit only where appreciably faster than 16-bit. The prediction from Infernix's own Inkling 2 measurements is 8-bit-class two-term FP4 for prompt calls and exact A16 for decode and verify. `--reproducible` runs A16 (exact limbs in decode and verification, BF16 tensor cores in prompts since 2026-12-05); `--lossless` its own correctly rounded kernels. Opt-ins: `--a8-activations` (int8 A8, dense included), `--a16-activations` (A16 in both classes) and `--expert-a4-activations` (canonical W4A4 on the checkpoint's static input scales) | the record format decides the kernel lineage: `sparse_moe` (Qwen3.6's) reads only row-split Q4/Q5/Q6/Q8 banks, so it would requantize the checkpoint | requantizing to `sparse_moe` banks (not RadixArk's bits) |
+| D3 | Experts use Flash-Next's NVFP4 `rg16` kernels (`offloaded_sparse_moe`), which are templated on `ExpertGeometry` and use ModelOpt static scales. They are instantiated at 2048/512 and bound resident; Inkling 2's `w4a4_sparse_moe` is the precedent for the resident contract and its prompt routes. **Activation default by the owner's rule, per route class (§9.4):** 8-bit only where appreciably faster than 16-bit. The prediction from Infernix's own Inkling 2 measurements was 8-bit-class two-term FP4 for prompt calls and exact A16 for decode and verify; the owner set A16 prompts on both artifacts (2026-12-05: BF16 tensor cores; Dense8's dense prompt projections on q8-dual-int8's 16-bit limbs). `--reproducible` runs A16 too (exact limbs in decode and verification, BF16 tensor cores in prompts); `--lossless` its own correctly rounded kernels. Opt-ins: `--a8-activations` (two-term FP4 prompt experts, Dense8's dense Q8 prompts on one int8 limb) and `--expert-a4-activations` (canonical W4A4 on the checkpoint's static input scales) | the record format decides the kernel lineage: `sparse_moe` (Qwen3.6's) reads only row-split Q4/Q5/Q6/Q8 banks, so it would requantize the checkpoint | requantizing to `sparse_moe` banks (not RadixArk's bits) |
 | D4 | Two RadixArk recipes, built together (owner, 2026-12-04). **Dense8** is the primary implementation: 8-bit dense, HC and head, with the experts and n-gram table byte for byte. **Exact** is bit-exact to RadixArk's weights: BF16 dense, HC and head bound as `bf16_p12` at load. The activation choice (D3) applies to both. Dense8's KLD is reported; it is not a precondition | Dense8 is the Flash-Next precedent and like-for-like with Qwen3.6's Q8 dense; exact is the quality anchor | – |
 | D5 | Hyper-connections: fused two-kernel mixer templated on H, instantiated at H 2048, rank 256 (the Flash-Next fused route is 2560-only); combine fused into the next stage's norm and into the attention and expert epilogues | 81 mixers a token at Flash-Next's 8.5-10 µs each would be 0.7-0.8 ms of a ~3 ms token; this is the first rung of §8 | composed mixer route (three-plus kernels a mixer) |
 | D6 | QSA at 16Q/2KV: an exact group-8 decode instance (keys as the MMA M side, the 8 query heads of a KV head on N = 8), radix top-512, the target's top-k shared across MTP draft steps, and all eight KV storages. KV semantics follow the reference implementations (Transformers, llama.cpp): no FP4 round trip (owner, 2026-12-04) | group 8 runs today only on the padded `kMaxGroup = 16` instance (`qsa.cu:1369-1379`) | gather into a BF16 scratch and run a generic decode (SGLang's SM120 path) |
@@ -335,14 +335,47 @@ final mixer (no norm) → head logits FP32 → sampler; MTP or DFlash2 drafts fr
 | **RadixArk Dense8** (`qwen4_35b_a3b_nvfp4_dense8`) | recipe B's classes in `q8_g32_fp16`: GDN q/k/v/z/output, QSA output, shared experts, HC mixers, PLE projections, final mixer, head. The router, shared-expert gate, GDN a/b, embedding and the QSA q/gate/k/v/indexer parent (one group with the selection-sensitive indexer) stay BF16 (`bf16_p12` at load) | 3.24 GB (3.13 with the BF16 group as `bf16_p12`) | ~21.4 GB (+0.43 GB with MTP experts) | **primary implementation** (owner, O2); KLD reported. Candidate variant: the QSA group in Q8 (−0.19 GB a token), adopted only if KLD and top-k selection agreement stay within bounds |
 | **GGUF bit-exact** (ggml-org Q4_K_M / Q6_K / Q8_0; Unsloth UD) | Flash-Next's GGUF importer (`tools/convert --gguf`), Qwen4 tensor names (llama.cpp merges down + inject; `eh_proj`); engram tables separate | 2.52 GB (Q4_K_M-like) | ~17-20 GB | P3: llama.cpp quality by construction |
 | RadixArk DFlash2 companion | 5 layers Q8 (0.42 GB), selector codebooks Q8, fc [2048, 10240] Q8, `target_config` written by the converter. **Bundled** into both RadixArk artifacts, so `--spec auto` can choose it (§12.1) | – | 0.42 GB (bound only when it drafts) | P2 |
-| Amalgam (P3 experiment) | RadixArk Dense8 with the experts of a few sensitive layers taken from Qwen's FP8 release (FP8 block-128, the official W8A8 experts). Layers chosen by measured KLD gain per VRAM: each layer +352 MB VRAM and ~0.36 % more decode bytes. Needs FP8 block-128 expert kernels at 2048/512 (refused today at non-Flash shapes, B2) and the Qwen FP8 checkpoint (60.2 GB, not yet approved). Built only if the exact-artifact KLD column (§14.5) shows quality left to buy | +0.4 % a layer | +0.35 GB a layer | P3, measured |
+| Amalgam (P3 experiment) | RadixArk Dense8 with the experts of a few sensitive layers taken from Qwen's FP8 release (FP8 block-128, the official W8A8 experts). Layers chosen by measured KLD gain per VRAM: each layer +352 MB VRAM and ~0.36 % more decode bytes. Needs FP8 block-128 expert kernels at 2048/512 (on main with the FP8 artifact below, GPU and CPU, offloaded banks) and the Qwen FP8 checkpoint (downloaded 2026-12-05 for that artifact). Built only if the exact-artifact KLD column (§14.5) shows quality left to buy | +0.4 % a layer | +0.35 GB a layer | P3, measured |
 | Local Inference Lab NVFP4 | MXFP8 dense, NVFP4 experts, post-training | – | 23.4 GiB | later candidate |
 | Proposal head | Q4 [131,072, 2048] + INT32 token table (`--proposal`) | – | 0.15 GB | P2 |
 | Vision | BF16 tower as RadixArk stores it (resident, loaded only with `--vision`; compute-bound once per image, so the checkpoint's precision is kept) | – | 0.83 GiB (measured in the converted artifact) | P2 |
 
-Later, outside Phase A: Qwen FP8 and BF16 artifacts on the offloaded Program (they need FP8-b128 and BF16 expert
-kernels at 2048/512 in the CPU and GPU offload engines). The NVIDIA NVFP4 artifact would follow if NVIDIA publishes
-one.
+Outside Phase A:
+
+- **Qwen FP8 (`qwen4_35b_a3b_fp8`, owner 2026-12-05).** Qwen/Qwen4-35B-A3B-FP8 bit-exact: routed experts
+  `fp8_e4m3fn_b128` word for word (the checkpoint's F32 tile scales, every one a BF16 value, stored as BF16), every BF16
+  tensor kept, MTP drafter re-quantized (Q4 experts, Q8 projections), RadixArk's DFlash2 drafter with its NVFP4 MLP,
+  vision, proposal head and screens; its own n-gram volume holds Qwen's FP8 table (RadixArk's differs from it, so
+  `--ngram-reuse` refuses that one). 40.1 GB; its 30 GiB of experts do not fit beside the model, so it runs on the
+  offloaded Program as Flash-Next's FP8 artifact does (RAM layouts, SSD tier, CPU-served misses, vision offload,
+  `--ngram-residency`). The FP8 expert kernels (GPU narrow, wide and lossless; the CPU engine's block-FP8 route and
+  team) take the expert geometry as a parameter (`ExpertShape`: Flash-Next's 2560/640 or this model's 2048/512),
+  qualified against their exact oracles at both. `verify_artifact` matched every expert, tensor and n-gram row.
+  Measured on the artifact (2026-12-05, RTX 5090):
+  - **Against an FP64 reference over 48 tokens** (`tools.flash_next.reference`, BF16 boundaries): the last
+    position's logits have KL 1.45e-5 and the same top-1.
+  - **Block residuals:** they stay within 0.3-0.6 % while the routes match. A routing near-tie then swaps one expert
+    (every first departure takes the reference's 9th-11th expert, a median 0.007 logits below its 8th), and the
+    error grows to a median of about 16 % by block 30. The ≤ ~1 % residual criterion fixed before the comparison is
+    therefore not met as stated.
+  - **With the reference forced onto Infernix's routes** (`--force-routes`): the medians run 0.46 % at block 0,
+    1.11 % at block 20 and 1.22 % at block 39; logits KL is 4.75e-8. That is as far apart as the two FP64 references
+    that round at different BF16 points are from each other (0.48 → 1.27 %).
+  - **Greedy outputs:** identical between the two RAM layouts, with and without the SSD tier and vision offload, with
+    the n-gram table in RAM or read from its volume (each table), and drafted (MTP, DFlash2, the proposal head)
+    against plain. `--reproducible` gives the same ids from a warm or an empty cache.
+  - **Expert order:** the built-in calibrated order (`calibrated_order_35b.inc`) is ranked from route traces of the
+    collection task set (infernix-serve's warm-up requests left out). On a first request after a fresh start it
+    decoded 46-48 % faster than an empty cache plain and 67-97 % faster with DFlash2 (two held-out prompts, greedy,
+    512 tokens; VRAM hits 95.8-97.5 % against 89.4-91.5 %; [guide](../qwen4-35b-a3b.md#experts-in-ram)).
+  - **Drafting:** DFlash2 against MTP, both at `--draft-tokens auto` with the proposal head (16 x 512 + 256 tokens,
+    temperature 1, fresh processes from the built-in order): 1.106-1.118 at one lane, 1.059-1.068 at two,
+    1.003-1.006 at four and 1.015-1.019 at eight, so `resolve_auto_speculative_backend`'s DFlash2 holds on offloaded
+    experts. Rounds of three or more rows decode plain, as on Flash-Next (`dflash2-rows` needs resident experts);
+    drafted rows of three or four were not measured on this model. One lane: DFlash2 `auto` 249.7-251.7 tok/s, 7 drafts
+    a round 213.2-213.5, plain greedy 164.2-164.6.
+- BF16 experts on the offloaded Program would need BF16 expert kernels at 2048/512; not planned. The NVIDIA NVFP4
+  artifact would follow if NVIDIA publishes one.
 
 ### 6.2 Converter work (`tools/convert/qwen4_exp.py`)
 
@@ -561,6 +594,41 @@ bounds.
 - **Oracle.** An FP64 mixer reference with the BF16 rounding points of Flash-Next §16.5.
 - **Bench.** `infernix_hyper_connection_bench` at 2048/256, T = 1-8 and the prefill widths. The target is ≤ 4 µs of
   non-bandwidth time a mixer at T = 1. Above that, §8's predictions drop by up to 0.13 ms a token.
+- **Prefill route (past 96 columns, `hyper_connection_prefill.cu`; NInfer's structure since 2026-12-05).** Three
+  launches a mix:
+  - *Norm.* One CTA a column (eight features of every stream a thread) applies the attention lane's pending inject
+    for the MLP mix (`hyper_connection_inject_mix`: the inject's bits, the residual read once; a cut lane keeps the
+    separate inject), forms each stream's inverse RMS, f = (R r)(1 + w) in FP32, the injects from FP32 dots of the
+    injection rows' exact values over f (Q8 code × scale, BF16, bf16_p12 decoded; the down GEMM no longer runs a fifth
+    64-row tile for the 4 injection rows, 20 % of its MMAs), and the down GEMM's operand: BF16 Rn, or under
+    `--a8-activations` (Dense8's Q8 mixers, `A8Routes::hc_prefill`) q8-dual-int8's one int8 code per 32 values of f.
+  - *Down.* z = W_down Rn over the 256 rank rows on BF16 TMA tiles (W_down decoded once a call: Q8 as bf16(code ×
+    scale), bf16_p12 unpacked, BF16 in place), m = bf16(SiLU(z / 4)) from the FP32 sum (z no longer rounded to BF16).
+    `--a8-activations`: the Q8 codes on int8 tensor cores (the q8-dual-int8 ring), m encoded in the epilogue as one
+    int8 code per 32 rank values.
+  - *Up + collapse.* u = W_up m on persistent CTAs whose 64-row tiles are the 4 streams of 16 features (striped
+    rows), the collapse in registers from the FP32 u (no BF16 rounding) with a fast sigmoid (`__expf`, `__fdividef`;
+    the accurate one cost about 60 µs a mix at 4,096 columns in an epilogue that shares issue slots with the MMAs):
+    x = bf16(mean_s sigmoid(u_s) Rn_s). `--a8-activations`: int8 tensor cores, persistent, f recomputed from R, r and w.
+  Every column's bits are independent of the call's width and other columns (op test: a wide call's first 97 and last
+  129 columns alone give its bits). Against the FP64 oracle (`infernix_hyper_connection_test`, 97 to 16,384 columns):
+  RMS error 1.84-1.85e-3 of RMS x on every 16-bit form against the composed route's 2.69e-3 (0.68x); `--a8` 4.3e-3
+  (1.6x the composed route's); injects within 1e-5 relative. Bits changed on the default and reproducible routes of
+  both artifacts (model-quality.md §6.8). Op bench (RTX 5090, 48 layers' weights, median a mix; before → after):
+  Dense8 attention mix 297.5 → 278.6 µs at 4,096 columns, 1,272.5 → 1,195.2 at 16,384; the MLP mix (inject + norm,
+  then the mix) about 366 → 340.2 at 4,096 and about 1,617 → 1,425.0 at 16,384 (before: `inject_norm` 147.9 / 596.7
+  plus the mix less its norm, an estimate); bf16_p12 299.4 → 272.9 and 1,269.1 → 1,185.7; split bf16_p12 301.0 →
+  274.8 and 1,274.8 → 1,190.6; `--a8` 263.3 / 1,098.0 (MLP 307.9 / 1,270.3). At 4,096 columns: norm 93 µs (its
+  bytes, 128 MB, are ~70 µs of DRAM), down 84 µs (17.2 GFLOP: the BF16 FP32-accumulate peak's 82), up + collapse
+  94 µs. 97-256 columns unchanged within 0.4 µs.
+  - *Rejected:* q8-dual-int8's two int8 limbs as Dense8's down operand. Their RMS error equals the BF16 operand's
+    (m's BF16 rounding dominates) and the down GEMM took 115-117 µs on its best tiles (411 on the linear's 128 × 128
+    plus tail plan) against BF16's 84 at 4,096 columns: two k32 integer MMAs and a per-group FP32 epilogue a 32-value
+    group cost more than one BF16 k16 pair at this 256-row shape. NInfer's per-token FP8 activations (its
+    `AllowA8` default) stay out of the 16-bit routes. An earlier recompute-f collapse on the BF16 route (no Rn read)
+    cost 160 µs against the Rn-read 94 µs.
+  - *End to end* (`infernix_bench -p 4096,16384 -r 3 --warmup 1 --spec dflash2 --draft-tokens auto --lm-head-draft
+    --kv-dtype int8`, B N N B after a discarded run, 2026-12-05): Dense8 pp4096 22,037 / 22,043 → 22,074 / 22,204 tok/s (+0.5 %), pp16384 21,179 / 21,122 → 21,310 / 21,319 (+0.8 %; a run on the route's first commit read +0.8 % at both widths); the bit-exact artifact 20,531 / 20,560 → 20,771 / 20,758 (+1.1 %) and 19,835 / 19,884 → 20,058 / 20,061 (+1.0 %); Dense8 `--a8-activations` (the int8 mixers too) 28,125 / 28,067 → 28,669 / 28,678 (+2.0 %) and 26,564 / 26,562 → 27,065 / 27,068 (+1.9 %). The route it replaced (the mixers decoded to BF16 copies, the gates in down's store, the inject and norm in one pass; 2026-12-05) had given Dense8 +2.2 % and the bit-exact artifact +4.2 % at pp4096 over the composed route.
 
 ### 9.2 QSA, 16Q/2KV, d256, group 8 (D6)
 
@@ -583,7 +651,32 @@ bounds.
   - **Splits.** 128-key splits (17 for 2,051 keys), cp.async 64-key tiles and register accumulators (L15), then an
     LSE merge fused with the sigmoid gate.
   - **Storages.** Each of the 8 KV storages decodes in registers. VQ2 and K4V2 keep their exact INT8 recent window.
-- **Sparse prefill.** Flash-Next's `qsa_prompt`, re-tiled for group 8: M = 8 heads × 8 tokens = 64 rows a KV head.
+- **Sparse prefill.** BF16, packed BF16 and INT8 KV take two 8-head kernels (2026-12-05). Both use NInfer's
+  `qsa_shared_kv` MMA mapping: keys on the MMA's 16 rows, the 8 heads on n = 8. Flash-Next's per-column
+  `qsa_prompt` pads the 8 heads to 16 rows. The other storages keep `qsa_prompt`.
+  - **Columns before position 4,096: the shared-stage kernel** (`ops/qsa/qsa_prompt_shared.cu`).
+    - One CTA per 8 consecutive columns and one KV head. The columns' block union is staged once, one warp a column.
+    - Width-invariance is kept. A warp never iterates the union: it forms its column's own tiles through per-lane
+      `ldmatrix` row addresses. Its blocks come in ascending order, four a tile, restarting at every span (16 blocks
+      for INT8, 8 for BF16). Slots that are not the column's read a zero row.
+  - **Later columns: column8** (`ops/qsa/qsa_prompt_column8.cu`). This is `qsa_prompt`'s structure with the 8-head
+    mapping:
+    - one CTA per (column, KV head);
+    - per-warp tiles of the column's list, merged in warp order;
+    - two CTAs an SM for INT8, three for BF16 (the query rows pass through the stages).
+  - **Routing.** Which kernel serves a column, and its arithmetic, depend on the column alone. A column's bits so
+    stay independent of its neighbours and of the call's start.
+  - **Why the split at 4,096.** The span restarts cost tiles where selections are sparse. On selections captured
+    from a 16K prefill:
+    - 1.07x the list's tiles in the first 4K chunk, and 1.49x in the last;
+    - the 8 columns' i-th tiles rarely coincide (26.7 distinct blocks of 32 a round at 16K), so a list-order shared
+      kernel was rejected (1.1-1.6x slower than `qsa_prompt`).
+  - **Speed.** Op bench on those selections, 4,096-column chunks, attention only, cold L2:
+    - INT8: 1.74 -> 1.07 ms in the first chunk, 2.26 -> 1.74 ms at 4K-16K;
+    - BF16: 2.15 -> 1.09 ms in the first chunk, 2.95 -> 2.66-2.71 ms at 4K-16K.
+  - **Not taken from NInfer.** Its INT8 keys decoded as code × scale rounded to FP16. Ours keep exact codes with
+    FP32 group-scale partials, as `qsa_prompt` does.
+  - **Oracle.** Errors equal `qsa_prompt`'s within 1e-6 relative L2.
 - **Oracle.** QSA oracle runs at 16/2 for all 8 storages (today's tests fix 24 heads, `test_qsa.cpp:88-89`), plus
   an FP64 attention reference over the selected sets and an exact top-k oracle.
 
@@ -713,10 +806,12 @@ and battery.
   identical bits at every width, and its prompt class (the BF16 route, every job of a prompt call) one arithmetic at
   every width, so a token never depends on prefill chunk width or on the columns other lanes route to the same expert
   (a one-token prompt call is decode-form: below).
-- **W4A4 is not** (corrected 2026-12-05; this section said it was). Its narrow kernels sum exactly in int64, its wide
-  GEMM in the tensor core's FP32 order, as on Flash-Next (`wide_expert.h`), so an expert's bits follow its entry count
-  in the call (`moe_routes_by_width` is true for W4A4 banks). The route goes by the reference call's counts
-  (`route_offsets`), as for two-term FP4: deterministic, placement-invariant, not width-invariant.
+- **W4A4 is too at 2048/512, for shared-scale banks (since 2026-12-05).** Its narrow kernels (`narrow_a4_fp4.cuh`)
+  run the wide GEMM's arithmetic, so a narrow job's outputs are the wide route's to the bit (op test criterion W).
+  Before, they summed exactly in int64 while the wide GEMM summed in the tensor core's FP32 order, as on Flash-Next
+  (`wide_expert.h`), so an expert's bits followed its entry count in the call. Flash-Next and split-scale banks keep
+  that split (`moe_routes_by_width` stays true for W4A4 banks; the route goes by the reference call's counts,
+  `route_offsets`).
 - **Prompt and decode classes differ by contract.**
   - **Prompt class.** Each prompt arithmetic (two-term FP4, int8 A8, A16) runs one arithmetic at every prompt width,
     as Inkling 2's prompt route does. A prompt column's bits never depend on the call.
@@ -765,19 +860,59 @@ and battery.
   expert geometry (`a4_shape`: 2560/640 and 2048/512), not copied; resident banks only (the CPU engine that serves an
   offloaded bank's misses computes W4A4 at 2560/640 alone, so an offloaded 35B start with the option is refused), and
   the design reference's A4 inputs (`--lossless --reference`) stay Flash-Next's.
+  - **Prompt calls only (since 2026-12-05, the owner's decision).** The option is a prompt-class arithmetic: the banks
+    stay 16-bit (`MoeConfig::a16_experts`, A16 scalars), `MoeConfig::a4_prompts` keeps the checkpoint's W4A4 scalars
+    beside them (`ExpertBank::prompt_scales`, `MoeParameters::prompt_scales`), and a prompt call (an eager chunk,
+    `Forward::expert_call_activation`) runs every job on the W4A4 routes below. Decode and verification keep the
+    16-bit decode class (the exact narrow kernels and limbs), so generated tokens' experts are the default's. W4A4 in
+    every call measured too little at decode to keep (Dense8, INT8 KV, DFlash2 auto, decode_quality_gen 16 x (512 +
+    256), decode phase): one lane 0.3-0.6 % slower sampled and level greedy, two lanes about 2 % and four about 4 %
+    faster a round. Consequences: the fast-path configuration is the 16-bit one (`a4_experts` names the banks; the
+    4-bit-expert 35B rows were removed); saved prefix-cache states record `prompt_experts=w4a4`; `--lossless` keeps
+    its own kernels (the option has no effect there, as before). Flash-Next's FP4-Local keeps W4A4 in every call
+    (NVIDIA's specification). The same 16-bit decode on Flash-Next's W4A4 banks and Inkling 2 measured 17-34 % slower
+    at their drafters' verify widths (2026-12-05), so they keep their 4-bit decode until faster 16-bit decode kernels
+    exist. Since 2026-12-05 the option's prompt calls also take `--a8-activations`' 8-bit dense route on Dense8
+    (`a4_prompt_dense_routes`: the wide Q8 dense projections on one int8 code per value, and since the mixers' 8-bit
+    prefill route also the Q8 hyper-connection mixers (`hc_prefill`); not under `--reproducible`), so the 4-bit option
+    is never more precise or slower in prompts than the 8-bit one. With the mixers (the merged build against 23a8527e3; Dense8, INT8 KV, DFlash2 auto, O N N O): pp4096 29,759-29,980 → 30,650-30,731 tok/s (+2.7 %), pp16384 28,163-28,202 → 28,791-28,834 (+2.2 %); with `--a8-activations` added 30,591-30,683 and 28,741-28,828 (level). With it (Dense8, INT8 KV,
+    DFlash2 auto, RTX 5090, 2026-12-05, one build, P/PA/PA/P after a discarded warm-up): pp4096 29,130-29,185 and
+    pp16384 27,522-27,528 tok/s, the same as with `--a8-activations` added (29,139-29,151 and 27,512-27,547), so the
+    remaining gap to it is closed; the reproducible route's prompt bits stay equal across call widths
+    (prefill_width_real, 24 comparisons). The route admits a projection by its shape alone, so every prompt width takes
+    it, and it is the one-limb instance of the kernel whose two-limb default that test covers. Measured before that
+    change, on an earlier build (before the hyper-connection prefill squash, Dense8 prompts +2.0 %) (Dense8, INT8 KV,
+    DFlash2 auto, RTX 5090, 2026-12-05): prompts pp4096 26,162-26,213 and pp16384 24,795-24,821 tok/s (the 16-bit
+    default 21,822-21,876 and 20,972-20,988; with `--a8-activations` 28,604-28,609 and 27,007-27,027); eight-lane
+    decode level with the default's (25.64-25.82 against 25.67-25.90 s); with one and two lanes the generated text
+    differs, so acceptance does, at the default's time per step (one lane sampled 4.72 against 4.79 ms).
   - **Narrow route.** Jobs of at most 8 columns, in calls of any width: the tensor-core narrow kernels (s8 MMA on
     doubled codes, L9; x encoded once a column from 2 columns, L10), 16 gate/up and 32 down CTAs a job. (Flash-Next
     keeps a wider call's narrow jobs on the one-column kernels, its measured choice; at 2048/512 they made a
     512-column call 769 us against 429 us here, the same output hashes.) A bank whose experts' gate and up scales
     differ takes the one-column kernels (36,864-byte gate/up slices, two CTAs an SM). Both sum exactly in int64: the
-    canonical arithmetic's bits.
+    canonical arithmetic's bits. Since 2026-12-05 a shared-scale bank's narrow jobs take the block-scaled FP4 kernels
+    instead (`narrow_a4_fp4.cuh`, the same CTA shapes without the K split): x and h in the W4A4 plane layout, each
+    output one chain of m16n8k64 steps from the wide kernel's own B fragments (`rg16_fragments.cuh`), y =
+    bf16_rn(acc alpha), so a narrow job gives the wide route's bits. Op bench (frames, cold L2, CUDA graph): 1 / 2 / 4 /
+    8 columns 22.5 / 30.7 / 43.0 / 65.5 -> 18.5 / 28.7 / 38.9 / 63.5 us, 128 / 512-column calls -4.6 / -2 %; the
+    output hashes equalled the int64 kernels' at every width on the bench's records.
   - **Wide route.** The grouped `mxf4nvf4.block_scale` m16n8k64 pipeline (L13) at G = 2048/512: 8 gate/up and 16 down
     128-row blocks, 16 and 4 K tiles; 64-token warp tiles from 512 columns an expert. The A4(h) row reuses the entry's
-    h block row (896 bytes), the A4(x) row is 1,152 bytes.
-  - **Bits.** Narrow exact, wide in FP32 tensor-core order (see Invariance); qualified against the FP64 oracle.
+    h block row (896 bytes), the A4(x) row is 1,152 bytes. The checkpoint has one gate (= up) input scale for all routed
+    experts of a layer (and one down scale), so a column's A4(x) is the same in its eight routed entries: such a layer
+    (`MoeExpertSource::a4_layer_input`, set at load from the scales; the shared expert keeps its own scale) quantizes
+    A4(x) once per column and stores it in every dispatched entry's row, narrow ones included, so the FP4 narrow
+    kernels skip their encode (the per-entry encode quantized each block once per wide entry: 113 us a layer at
+    pp4096, nsys; the same bytes). The gate/up epilogue encodes A4(h) on the conversion instructions (the canonical
+    E4M3 and E2M1 encoders' codes for every non-NaN binary32, NaN mapped to theirs) and skips the 16-column MMA tiles
+    past a tile's valid columns; Flash-Next's instances keep their code.
+  - **Bits.** Wide, and narrow on a shared-scale bank, in FP32 tensor-core order (one arithmetic at every width);
+    a split-scale bank's narrow exact (see Invariance); qualified against the FP64 oracle.
   - **Qualification (2026-12-05, RTX 5090).** `infernix_offloaded_moe_a4_geometries_test`: 32 experts top 8 plus the
     shared expert as the call's last job, resident / frames / 64 staging slots, 1-8, 24, 65, 160, 1,024, 4,096 and
-    16,384 columns, a bank with split gate/up scales, +Inf and NaN inputs; Flash-Next's geometry as the oracle's
+    16,384 columns, a bank with split gate/up scales, a bank with one gate and one down input scale for every routed
+    expert (the per-column A4(x) encode; 2 to 16,384 columns), +Inf and NaN inputs; Flash-Next's geometry as the oracle's
     control. Every narrow entry equals the canonical arithmetic bit for bit; every wide output lies inside the FP32
     bound of the exact down sums over its own A4(h); wide A4(h) equal the canonical A4(h) (relative L2 0 at 2048/512,
     one entry 0.0045 at Flash-Next's 4,096); end to end against the FP64 chain the wide entries' mean relative L2 is
@@ -793,16 +928,41 @@ and battery.
     the exact limbs' 782-791 / 1,092 / 2,338-2,347 / 8,322-8,324 at 512 / 1,024 / 4,096 / 16,384. So W4A4 is not
     faster at decode and is faster only on wide prompt calls; the rule (A4 only if trained in 4-bit) keeps it an
     opt-in either way. No end-to-end measurement.
+  - **Prompt-call speed work (2026-12-05, RTX 5090, CUDA 13.4, timed slots).** Diagnosis (nsys pp4096 per layer:
+    gate/up GEMM 320 us, down 172 us, A4(x) encode 113 us; ncu of the gate/up kernel): the K loop ran its LSU pipe at
+    64 % and the tensor pipe at 33 % (a warp per K tile: 16 MMAs beside ~44 LDS, 27 LOP3, 21 PRMT for the rg16 B
+    decode), the instructions outside the K loop (the epilogue's canonical SwiGLU and A4(h), tile setup, the producer)
+    were half the kernel's executed instructions, and the WarpTile64 instance at 16,384 columns ran 21 % occupancy
+    (145 registers). Landed: the per-column A4(x) encode, the
+    conversion-instruction encoders and the idle-tile skips above; the narrower calls' GEMM takes `ScheduleA4Skip`.
+    Op bench (`--geometry 35b --staging-slots 0 --placement frames --layer-input-scales --distinct 256`: every expert its
+    own record, best of three interleaved runs; the bits equal at every width): 376 / 411 / 437 / 664 / 2,140 us at 128
+    / 512 / 1,024 / 4,096 / 16,384 columns before, 319 / 362 / 384 / 566 / 1,746 after (-15 %, -12 %, -12 %, -15 %,
+    -18 %); the per-column encode is -11 to -15 % alone, the encoders -0.5 to -4 % (the most at 16,384; +1 % at
+    1,024), the skip -1 % at 4,096. The two-term route on the same records: 353 / 414 / 427 / 775 / 2,619 (W4A4 now
+    takes 10 %, 13 %, 10 %, 27 % and 33 % less time). The GEMM schedules tried (`ScheduleA4Skip`'s comment) were
+    within ±2 % or slower. No single pipe
+    limits the K loop (its top stalls are the LDS queue, fixed-latency dependencies and stage waits); why the tensor
+    pipe stays near a third busy is not established. A trivial epilogue (a probe, not shipped)
+    would save only 7 % at 4,096 and 13 % at 16,384. End to end (`infernix_bench`, Dense8, INT8 KV, `--spec dflash2
+    --draft-tokens auto --lm-head-draft -p 4096,16384 -r 3 --warmup 1`, B N N B): `--expert-a4-activations`
+    25,830 -> 26,615 tok/s at pp4096 (+3.0 %) and 24,573 -> 25,207 at pp16384 (+2.6 %); with `--a8-activations` too
+    28,344 -> 29,179 (+2.9 %) and 26,797 -> 27,506 (+2.6 %), against `--a8-activations` alone (two-term FP4 experts)
+    27,338 and 25,847 in the same window. `--prefill-chunk 8192` / `16384` with the option: pp16384 25,333 / 25,766
+    (+0.5 % / +2.2 % against the default 4,096 chunk), pp4096 26,273 / 25,758 (-1.3 % / -3.2 %); the old kernels gain
+    the same at pp16384 (+0.9 % / +2.5 %).
   - **Real tests with the option (Dense8, INT8 KV, 2026-12-05).** Passed: `resume_width` (reproducible route), `prefill_width`
     (1,024 / 3,072 / 6,144-token chunks give equal readouts), the
     reproducible half of `resume_cold` (resumed equals cold), `preemption`, the forward test's `--decode-widths`
     (every decode width 1-8 equals the solo row) and `--trim-last-layer` (every trimmed call equals the untrimmed).
     Failed, consistent with the configuration's fast paths rather than the kernels: the default halves of
     `resume_cold` and `prefix_cache` ("next-turn prefill") expect resumes off the chunk grid, which need
-    `free-cache-resume`. Every 35B row of the fast-path registry (`adaptive-speculation`, `dflash2-pairs`,
-    `dflash2-rows`, `free-cache-resume`, `preemption`, `expert-a4-residual`) names 16-bit experts, and selection needs
-    an exact configuration match, so with the option none is selected (adding rows for 4-bit experts is the owner's
-    call; the dense, GDN and head routes have no 35B fast path either way). The forward `--decode-widths` and
+    `free-cache-resume`. Every 35B row of the fast-path registry then named 16-bit experts, and selection needs an exact
+    configuration match, so with the option none was selected. Since 2026-12-05 (the owner: W4A4 as fast as possible
+    with DFlash2) the 4-bit-expert configurations registered `router-mma`, `qsa-prepare-fused`, `q8-dual-int8`,
+    `dflash2-pairs`, `dflash2-rows`, `free-cache-resume` and `preemption` (measured on Dense8: prompts +9.4 % /
+    +8.4 %, DFlash2 two lanes 9.14 -> 6.38 s and four 6.03 -> 4.76 s; model-quality.md §6.7 and the guide); with the
+    option prompt-only (above) it takes the 16-bit configuration's rows instead. The forward `--decode-widths` and
     `--trim-last-layer` runs predate the move of wide calls' narrow jobs to the tensor-core kernels (same bits by the
     op test and the bench hashes; not rerun at the model level). The forward test's default check (600 random token ids: prefill's
     top token against decode's) flips a near tie (top-2 0.13-0.16 apart): max |decode - prefill| 1.55 (INT8 KV) and
@@ -1000,7 +1160,8 @@ and battery.
     MTP on every prompt. `--lm-head-draft` against DFlash2's full head: +10.8 %, -2.8 %, +1.6 to +14 % (the full
     head's two runs on the third prompt differ by 11 %). The `screened-lm-head` candidate (verify head screened; not
     qualified at 2,048, so never a default) gave 767.1-989.3 / 755.8-841.3 / 887.9-975.3: its pairs differ by 8-25 %,
-    far more than the other arms', so it is not judged here. Some second runs read low (11:33:45-11:34:10 and
+    far more than the other arms', so it is not judged here (a decode-phase A/B on 2026-12-05 registered it on Dense8:
+    row 14). Some second runs read low (11:33:45-11:34:10 and
     11:45:40-11:47:10: the 1-draft arm 330.2 against 426.2, plain 263.1 against 271.8) with no other session's job
     running; they stay in the ranges above.
   - **DFlash2's draft costs at resident experts.** The fixed lengths 1 / 3 / 5 / 7 took 1.21-1.23 / 1.41-1.44 /
@@ -1430,13 +1591,13 @@ Status: **reuse** (works once the forward does), **build** (new work here), **N/
 | 6 | `--reproducible` | build. 2026-12-04: the forward's decode-width check (`infernix_qwen4_exp_forward_real_test TOKENS --decode-widths`) found the one problem whose route changed arithmetic with the call's width: the GDN input projection Q8 [12288,2048] (Qwen3.6-35B's routes: DecodeR8Direct at one column, split-K MMA at 2-96), which made `startup_capture`, `preemption`, `queued_growth` and the vision contention case leave their solo ids. Decode and verification calls of up to 16 columns now take its column-invariant schedule (the same split-K reduction; only the one-column kernel changes). Verified 2026-12-04 15:02: the decode-width check passes (every width 1-8 bit for bit), and `startup_capture`, `preemption`, `queued_growth` and `vision_lend` pass; the invariant schedule costs nothing (one column 19.04-19.49 us against DecodeR8Direct's 19.58, graph-timed, cold L2; 2-16 columns the same kernels). Every other 35B problem passed (Q8 tables, HC, QSA, router, experts, the trimmed last layer) | `--decode-widths`, `startup_capture_real`, `preemption_real`, `queued_growth_real`, `vision_lend_real` |
 | 7 | `--lossless` | works (2026-12-04): `lossless_real` (deterministic, width- and selection-invariant scoring) and `lossless_generation_real` (the cache form equals the window form) pass on the screened Dense8; the lossless tile products checked at K 2,048 and 512 against the exact oracle (`infernix_lossless_linear_test`). The default and reproducible routes' KL against it: `quality_35b.ps1` | `lossless_real`, `lossless_generation_real`, `lossless_linear` |
 | 8 | `--logits-dtype`, `--fast-path`, `--no-fast-path` | reuse (registry with the geometry key) | fast-path unit test |
-| 8a | Expert activations by the owner's rule per route class (§9.4; predicted two-term FP4 prompts, exact A16 decode). Opt-ins: `--a8-activations` (int8 A8 in both classes, dense Q8 problems included), `--a16-activations` (A16 in both classes, as the reproducible route: exact limbs in decode and verification, BF16 tensor cores in prompts since 2026-12-05; the lossless route keeps its own kernels), `--expert-a4-activations` (canonical W4A4 on the checkpoint's static scales). Dense activations stay 16-bit by default, as in Qwen's FP8 release | build the four expert arithmetics at 2048/512 and the K 2,048 dense A8 problems. **Prompt class decided (2026-12-04): two-term FP4** (`expert-a4-residual`, registered on both artifacts: pp4096 15,888 -> 21,400-21,419 tok/s, pp16384 15,737 -> 20,680-20,696, Dense8 INT8 KV; three terms slower; registered by the owner's fast-path rule, no certification run; 2026-12-05: still 13.9 % / 12.7 % faster than A16's fastest prompt route, BF16 tensor cores, which `--a16-activations` and `--reproducible` now take for prompts: pp4096 +18.2 % and pp16384 +16.5 % over the limbs, indicative). **Decode class decided: exact A16** (op bench, §9.4: int8 A8 never faster, two-term decode kernels 64-71 % slower at Flash-Next's geometry, not ported). **`--expert-a4-activations` built (2026-12-05):** canonical W4A4 at 2048/512 on resident banks, Flash-Next's narrow, one-column and wide kernels templated on the geometry, qualified against the FP64 oracle (§9.4), offered by the launcher as an opt-in; no model-level quality run yet. `--a8-activations` still finds no route there (its W4A8 expert kernels are qualified at Flash-Next's width only), and the launcher does not offer it | route oracle tests per arithmetic; resumed-equals-cold and chunk-width tests; KLD per arithmetic (§14.5) |
+| 8a | Expert activations by the owner's rule per route class (§9.4; A16 prompts and decode on both artifacts since 2026-12-05). Opt-ins: `--a8-activations` (int8 A8 in both classes, dense Q8 problems included), `--a16-activations` (A16 in both classes, as the reproducible route: exact limbs in decode and verification, BF16 tensor cores in prompts since 2026-12-05; the lossless route keeps its own kernels), `--expert-a4-activations` (canonical W4A4 on the checkpoint's static scales, in prompt calls since 2026-12-05; decode and verification stay A16). Dense activations stay 16-bit by default, as in Qwen's FP8 release | build the four expert arithmetics at 2048/512 and the K 2,048 dense A8 problems. **Prompt class decided (2026-12-05): A16 on both artifacts** (BF16 tensor cores with FP32 sums; the owner moved the bit-exact artifact, then Dense8, whose dense prompt projections take `q8-dual-int8`'s 16-bit limbs). The two-term FP4 route (`expert-a4-residual`, Dense8's default from 2026-12-04 to 2026-12-05) is `--a8-activations`' on both: on the bit-exact artifact +13.6 % / +12.8 % there with the BF16 tiles of 2026-12-05 (bit-exact default pp4096 18,734-18,741, pp16384 18,240-18,264, +59.8 % / +58.0 % over the runtime-shape mixers); Dense8: pp4096 15,888 -> 21,400-21,419 tok/s, pp16384 15,737 -> 20,680-20,696, Dense8 INT8 KV; three terms slower; registered by the owner's fast-path rule, no certification run; 2026-12-05: still 13.9 % / 12.7 % faster than A16's fastest prompt route, BF16 tensor cores, which `--a16-activations` and `--reproducible` now take for prompts: pp4096 +18.2 % and pp16384 +16.5 % over the limbs, indicative). **Decode class decided: exact A16** (op bench, §9.4: int8 A8 never faster, two-term decode kernels 64-71 % slower at Flash-Next's geometry, not ported). **`--expert-a4-activations` built (2026-12-05):** canonical W4A4 at 2048/512 on resident banks, Flash-Next's narrow, one-column and wide kernels templated on the geometry, qualified against the FP64 oracle (§9.4), offered by the launcher as an opt-in; no model-level quality run yet. `--a8-activations` (2026-12-05): both artifacts' experts' prompt calls on two A4 terms, and Dense8's wide Q8 dense projections of prompt calls on int8 tensor cores, one int8 code per value under a power-of-two scale per 32; the experts' int8 W4A8 kernels are not used (qualified at Flash-Next's width only and slower here); the launcher offers it for both artifacts. **Dense prompt projections (2026-12-05): `q8-dual-int8` registered on Dense8** (two int8 limbs per value, a 16-bit fixed point per 32 values on int8 tensor cores; more precise than the BF16 route and prompts +2.4-3.6 %) | route oracle tests per arithmetic; resumed-equals-cold and chunk-width tests; KLD per arithmetic (§14.5) |
 | 9 | `--spec auto / mtp / dflash2 / off`, `--draft-tokens N / auto`, `--spec-min-p` | build (calibration, auto choice) | `spec_auto` startup test; B3 |
 | 10 | `--spec dflash` (v1), `--spec dspine` | N/A: no DFlash v1 or DSpine drafter exists for Qwen4 (built when one exists) | – |
 | 11 | Tree verification (`--draft-tree-nodes`, `--draft-tree-paths`) | build in P3, after tracing trees through QSA | `dflash2_tree_greedy_real` on the 35B |
 | 12 | N-gram copy proposals incl. `auto` | build `auto` by measurement | `ngram_*_real` |
 | 13 | `--lm-head-draft` | build (Q4 proposal head at K 2,048) | proposal-head test; acceptance unchanged in output |
-| 14 | Decode screen (screened full head), `--screen-heads` | build. Written 2026-12-04, not yet compiled or run: the screen kernels are templated on the head width (`ScreenWidth<2560>` and `<2048>`, `ops::screened_head_width`), so the MTP drafter's proposal head binds its screen at 2,048 with `--lm-head-draft`, a `screened-lm-head` candidate applies (no configuration at 2,048 is qualified, so it runs only when asked for, and the LM head's screen stays unbound otherwise: 143 MB of VRAM), and `--screen-heads` takes `Qwen4MoeForCausalLM`. Speed against the unscreened heads to be measured | `screened_head` op test at both widths; drafting A/B |
+| 14 | Decode screen (screened full head), `--screen-heads` | built (written 2026-12-04, measured 2026-12-05): the screen kernels are templated on the head width (`ScreenWidth<2560>` and `<2048>`, `ops::screened_head_width`), so the MTP drafter's proposal head binds its screen at 2,048 with `--lm-head-draft`, a `screened-lm-head` candidate applies (registered on Dense8 since 2026-12-05: greedy decode -1.5 % at one lane and -3 % at eight, the same tokens, model-quality.md §6.7; elsewhere it runs only when asked for, and the LM head's screen stays unbound otherwise: 143 MB of VRAM), and `--screen-heads` takes `Qwen4MoeForCausalLM`. Measured against the unscreened heads on Dense8 (above) | `screened_head` op test at both widths; drafting A/B |
 | 15 | Ablation sidecars (`--ablate`, attention and MLP lanes, 40 layers, `direction_dim` 2,048) | reuse; check `tools/ablate` at hidden 2,048 [U] | `ablate_real` on the 35B |
 | 16 | Dynamic ablation (`--dynamic-ablation on`, gate in the sidecar) | built 2026-12-05 (§15A.3): engine port and `tools/ablate` support; a fitted sidecar with a gate is owed (owner) | a stock request under the option equals the no-sidecar run bit for bit (reproducible); a cut request equals the always-on run from its first token; sticky conversation; prefix-cache separation; restart with saved scores |
 | 17 | Constrained decoding (GBNF, choice, regex, JSON object or schema, all HTTP forms) | reuse | `constraint_real`, `grammar_real` |
@@ -1446,7 +1607,7 @@ Status: **reuse** (works once the forward does), **build** (new work here), **N/
 | 21 | Causal scoring (`--causal-scoring`, `infernix-perplexity`, `infernix-certify`) | reuse | `score_real` |
 | 22 | Vision (images, video, PDF), `--vision-offload`, media caches | the resident encode window and residency-keyed offload (§15B); video verified against `processing_qwen4.py` | `vision_golden_real`, `video_golden_real` on the 35B; offload on/off bit identity |
 | 23 | LoRA (`--lora`, HF PEFT) | later (owner, 2026-12-04, O6): not in Phases P0-P3 | – |
-| 24 | Launcher (family classification, option rules, defaults, catalog, "Will it fit?", Ablation page, adapter matching) | build. Written 2026-12-04: family `qwen4-35b-a3b` by hidden 2,048 with resident experts, `--max-context auto` default, no `--expert-a4-activations` / `--a8-activations` (`--a16-activations` offered since 2026-12-05: 16-bit prompt experts); the catalog lists both artifacts (Dense8 recommended), each offering both n-gram volumes with its repository's own recommended, and the web UI names BF16 P12 and Q8_0 volumes. "Will it fit?" is `infernix-serve --plan`, which plans the resident Program | `test_launcher`, option-coverage test |
+| 24 | Launcher (family classification, option rules, defaults, catalog, "Will it fit?", Ablation page, adapter matching) | build. Written 2026-12-04: family `qwen4-35b-a3b` by hidden 2,048 with resident experts, `--max-context auto` default; since 2026-12-05 it offers `--expert-a4-activations` (canonical W4A4) and `--a8-activations` (both artifacts: the two-term prompt experts, and Dense8's one-limb Q8 dense prompt projections), not `--a16-activations` (the experts run 16-bit by default); the catalog lists both artifacts (Dense8 recommended), each offering both n-gram volumes with its repository's own recommended, and the web UI names BF16 P12 and Q8_0 volumes. "Will it fit?" is `infernix-serve --plan`, which plans the resident Program | `test_launcher`, option-coverage test |
 | 25 | `--rope-yarn-factor` | reuse (QSA RoPE) | startup bound test |
 | 26 | Host-tier GDN state precision `--cache-host-state` | reuse | prefix-cache tests |
 | 27 | `--use-original-*-prefill-kernel`, `--prefill-split-workspace-mib` | N/A (27B prompt kernels) | – |
