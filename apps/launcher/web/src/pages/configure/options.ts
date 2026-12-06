@@ -887,7 +887,7 @@ const ROUTES: FormSection = {
       kind: "switch",
       flag: "--a16-activations",
       label: "16-bit activations",
-      help: "16-bit activations where the checkpoint specifies fewer bits: NVIDIA's W4A4 experts (Flash-Next's NVFP4, NVFP4 Dense8 and NVFP4-QAD conversions), the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B, and Inkling 2's routed experts. Changes the output; the default follows the checkpoint and is recommended.",
+      help: "16-bit activations where the checkpoint specifies fewer bits: NVIDIA's W4A4 experts (Flash-Next's NVFP4, NVFP4 Dense8 and NVFP4-QAD conversions), the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B, Inkling 2's routed experts, and Qwen4-35B-A3B's NVFP4 prompt experts (three A4 terms by default). Changes the output; the default follows the checkpoint and is recommended.",
     },
     {
       kind: "number",
@@ -973,14 +973,14 @@ const LORA: FormSection = {
 const LOOP: FormSection = {
   id: "loop",
   title: "Loop adapter",
-  description: "Looped Qwen3.8-27B: the middle layers run several times per token (docs/looped-qwen.md)",
+  description: "Looped Qwen3.8-27B and Qwen4-35B-A3B: the middle layers run several times per token (docs/looped-qwen.md)",
   icon: Repeat,
   controls: [
     {
       kind: "text",
       flag: "--loop-adapter",
       label: "Loop adapter folder",
-      help: "The Looped Qwen3.8-27B adapter's folder (one ckpt_*.safetensors with its .json beside it). Qwen3.8-27B only; not with a LoRA adapter or an ablation sidecar.",
+      help: "The Looped Qwen adapter's folder (one ckpt_*.safetensors with its .json beside it). Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next (on Qwen4-35B-A3B and Qwen3.8-Flash-Next every request runs at this depth); not with a LoRA adapter or an ablation sidecar.",
       placeholder: "none",
       mono: true,
       path: "folder",
@@ -990,7 +990,7 @@ const LOOP: FormSection = {
       kind: "number",
       flag: "--loop-passes",
       label: "Passes",
-      help: "Passes over the adapter's core layers, 1-8 (1 is the base model). Also the deepest a request may ask for with its loop_passes field; each pass costs KV and decode speed.",
+      help: "Passes over the adapter's core layers, 1-8 (1 is the base model). On Qwen3.8-27B also the deepest a request may ask for with its loop_passes field (Qwen4-35B-A3B runs every request at this depth; default its adapter's num_passes); each pass costs KV and decode speed.",
       placeholder: "3 (default)",
       min: 1,
       max: 8,
@@ -1015,6 +1015,13 @@ const LOOP: FormSection = {
       placeholder: "0 (off)",
       min: 0,
       step: 0.05,
+      more: true,
+    },
+    {
+      kind: "switch",
+      flag: "--loop-prompt-split",
+      label: "Prompt split",
+      help: "Qwen4-35B-A3B: prompts run the core once and give the later passes that state; decode runs every pass. Prompts run at about the base model's speed; the output changes.",
       more: true,
     },
   ],

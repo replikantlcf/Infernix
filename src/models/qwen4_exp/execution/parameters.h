@@ -11,6 +11,7 @@
 #include "models/qwen4_exp/model.h"
 #include "infernix/ops/ggml_linear.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
+#include "infernix/ops/loop.h"
 #include "infernix/ops/rope.h"
 #include "infernix/ops/weight_input.h"
 
@@ -48,6 +49,9 @@ struct AttentionParameters {
     // [q | gate | k | v, H] here and [index q | index k, H] in index_projection.
     LinearParameters projection;
     std::optional<LinearParameters> index_projection;
+    // A Q8 copy of a BF16 `projection` that the 8-bit dense prompt route reads (Parameters' prompt_q8): prompt calls
+    // under LinearRoutes::Q8Int8 only; every other call reads `projection`.
+    std::optional<LinearParameters> prompt_projection;
     Tensor query_norm, key_norm, index_query_norm, index_key_norm;
     LinearParameters output;
 };
@@ -136,6 +140,58 @@ struct DraftHeadParameters {
     std::optional<Weight> screen;
 };
 
+// --loop-adapter (docs/looped-qwen.md) over the hyper-connection stack: FP32 views of Parameters' loop storage, the
+// gate rows of the visit's pass selected, the norm gains as the stack Ops read them (LoopAdapter::gain).
+struct LoopStackEntryParameters {
+    Tensor state_norm, anchor_norm, down, up; // [W], [W], [2W, R_e], [R_e, W]
+    ops::LoopGateRow state_gate, mix_gate;
+};
+
+struct LoopStackMixerParameters {
+    ops::LoopMixDown down; // norm [W], down [W, R_m]
+    Tensor up;             // [R_m, W]
+    ops::LoopGateRow kappa, gamma;
+};
+
+// One low-rank update of a projection at a visit: down FP32 [K, R], up FP32 [R, N] (views of Parameters' loop storage)
+// and the visit's gate (a core visit's pass rows of its tables and the scale, a coda visit's scale alone).
+struct LoopLowRank {
+    Tensor down, up;
+    ops::LowRankGate gate;
+};
+
+// A visit's low-rank updates by site (LoopSite): a later pass's core visit or, with two or more passes, a coda visit.
+// `query` adds to the query parent's rows and `query_gate` to the gate parent's, from the same down (q_proj's update).
+struct LoopVisitUpdates {
+    std::optional<LoopLowRank> gdn_qkv, gdn_z, gdn_a, gdn_b, gdn_out;
+    std::optional<LoopLowRank> query, query_gate, key, value, output;
+    std::optional<LoopLowRank> router, shared_gate, shared_up, shared_down;
+
+    [[nodiscard]] bool gdn_input() const noexcept { return gdn_qkv || gdn_z || gdn_a || gdn_b; }
+    [[nodiscard]] bool shared() const noexcept { return shared_gate || shared_up || shared_down; }
+};
+
+// The loop's steps around one visit (Forward::loop_before), in order, before the visit's layer:
+// - `anchor` (pass 0's first core visit): the residual is kept as the anchor;
+// - `entry` (a later pass's first core visit): the residual, the previous pass's output, is kept as `previous` and
+//   replaced by the workspace entry of the anchor and it;
+// - `mixer` (a later pass's core visit with a cross-pass mixer): the mixer in place on the residual, reading
+//   `previous`.
+struct LoopVisitParameters {
+    bool anchor = false;
+    std::optional<LoopStackEntryParameters> entry;
+    std::optional<LoopStackMixerParameters> mixer;
+    // The visit's own layer's low-rank updates (Forward::updates_), none on pass 0 and at one pass.
+    std::optional<LoopVisitUpdates> updates;
+
+    [[nodiscard]] bool acts() const noexcept { return anchor || entry || mixer; }
+};
+
+struct LoopParameters {
+    ops::LoopStackForm form;
+    std::vector<LoopVisitParameters> visits; // one per visit (TextConfig::loop)
+};
+
 struct BlockParameters {
     HyperConnectionParameters attn_hc, mlp_hc;
     std::variant<AttentionParameters, GdnParameters> mixer;
@@ -150,7 +206,10 @@ public:
     // (ops::hyper_connection_repack_q8), so each mix reads half the weight bytes; the MTP drafter keeps its own.
     // Other artifacts keep theirs (the repack was measured faster on a GGUF import only). The Model's views of those matrices are not BF16
     // afterwards: only these Parameters may read them.
-    explicit Parameters(const Model& model, bool hc_q8 = false);
+    // prompt_q8 (--a8-activations or --expert-a4-activations, LOSSY, opt-in): on an artifact with Q8 dense
+    // projections (Dense8), each attention block's BF16 parent projection also gets a Q8 copy (q8_g32.h) for prompt
+    // calls on the 8-bit dense route (AttentionParameters::prompt_projection); decode keeps the BF16 matrix.
+    explicit Parameters(const Model& model, bool hc_q8 = false, bool prompt_q8 = false);
     ~Parameters();
     Parameters(const Parameters&)            = delete;
     Parameters& operator=(const Parameters&) = delete;
@@ -171,8 +230,13 @@ public:
     DraftHeadParameters draft_head;
     std::optional<qwen3_5::execution::VisionParameters> vision; // --vision (shared tower types)
     std::uint32_t hc_q8_repacked = 0; // matrices the hc_q8 repack rewrote
+    std::uint32_t prompt_q8_copies = 0; // attention parents given a prompt_q8 copy
+    std::uint64_t prompt_q8_bytes  = 0; // their device bytes
     // --ablate (docs/ablate.md): the direction's device copy and each layer's cuts; nullopt without a sidecar.
     std::optional<AblateParameters> ablate;
+    // --loop-adapter with two or more passes: the loop's steps per visit (layers above then holds one entry per visit,
+    // a copy of its stored layer's operands); nullopt otherwise.
+    std::optional<LoopParameters> loop;
 
     // A lane's cut at `layer`: inactive without --ablate or where the sidecar leaves the lane uncut.
     [[nodiscard]] ops::DirectionCut ablate_cut(std::uint32_t layer, AblateParameters::Lane lane) const noexcept {
@@ -189,6 +253,10 @@ private:
     // A GGUF import's GDN output permutation: input block j of the output projection is value head
     // gdn_value_perm_[j] (ggml's tiled order).
     DeviceBuffer gdn_value_perm_;
+    DeviceBuffer prompt_q8_; // the prompt_q8 copies' codes and scales, one allocation (kPromptQ8Alignment)
+    DeviceBuffer loop_storage_; // the loop adapter's FP32 entry, mixer and low-rank operands
+
+    void prepare_loop();
 };
 
 } // namespace infernix::models::qwen4_exp::execution

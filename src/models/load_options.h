@@ -52,12 +52,13 @@ struct LoadOptions {
     std::filesystem::path draft_model;
     // Qwen3.5 dense and Inkling 2: the LoRA adapter applied at runtime (EngineOptions::lora_path), empty for none.
     std::filesystem::path lora;
-    // Qwen3.5 dense: the loop adapter applied at runtime and its pass count (EngineOptions::loop_adapter_path,
+    // Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B: the loop adapter applied at runtime and its pass count (EngineOptions::loop_adapter_path,
     // loop_passes), empty for none.
     std::filesystem::path loop_adapter;
     std::uint32_t loop_passes = 0;
     float loop_cd_omega       = 0; // EngineOptions::loop_cd_omega
     std::uint32_t loop_default_passes = 0; // EngineOptions::loop_default_passes
+    bool loop_prompt_split            = false; // EngineOptions::loop_prompt_split
     // Every model: the ablation sidecar applied at runtime (EngineOptions::ablate_sidecar_path), empty for none.
     std::filesystem::path ablate;
     // Qwen4Exp: the artifact's 2-bit screens (--screen-heads), each bound when present for its consumer (an
@@ -84,6 +85,9 @@ struct LoadOptions {
     // Qwen4Exp --a8-activations with fast paths: a GGUF import's hyper-connection matrices are repacked to Q8 at load
     // (execution::Parameters' hc_q8), so its mixers stay BF16 for that repack; every other artifact's mixers pack.
     bool hc_q8_repack = false;
+    // Qwen4Exp --a8-activations or --expert-a4-activations with fast paths: the attention blocks' BF16 parents of an
+    // artifact with Q8 dense projections get a Q8 copy for the 8-bit dense prompt route (execution::Parameters' prompt_q8).
+    bool prompt_q8 = false;
     // Inkling 2 --q8-weights (EngineOptions::q8_weights): the fused attention input projections and the head become
     // Q8 at load (models/q8_weights.h), and the head is not packed.
     bool q8_weights = false;
@@ -173,6 +177,7 @@ struct LoadOptions {
             .loop_passes              = options.loop_passes,
             .loop_cd_omega            = options.loop_cd_omega,
             .loop_default_passes      = options.loop_default_passes,
+            .loop_prompt_split        = options.loop_prompt_split,
             .ablate                   = options.ablate_sidecar_path,
             // The screens are Qwen4Exp's (a Qwen3.5 Program compares these options with its loaded ones).
             .proposal_head_screen     = architecture == Architecture::Qwen4Exp &&
@@ -194,6 +199,9 @@ struct LoadOptions {
                          !options.lossless,
             .hc_q8_repack    = architecture == Architecture::Qwen4Exp && options.a8_activations && !options.lossless &&
                             options.fast_paths,
+            .prompt_q8       = architecture == Architecture::Qwen4Exp &&
+                         (options.a8_activations || options.expert_a4_activations) && !options.lossless &&
+                         options.fast_paths,
             .q8_weights = architecture == Architecture::Inkling2Loop && options.q8_weights && !options.lossless &&
                           options.fast_paths};
 }

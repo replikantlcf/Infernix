@@ -69,6 +69,13 @@ void report(const EngineOptions& options, DiagnosticLevel level, const std::stri
     report_engine(options, level, text);
 }
 
+// The model a Qwen4Exp artifact holds, as its refusals and memory checks name it: Qwen4-35B-A3B (Qwen4MoeForCausalLM)
+// or Qwen3.8-Flash-Next (Qwen4ExpForCausalLM), from an artifact is_qwen4_exp accepted.
+std::string model_label(const artifact::Reader& reader) {
+    const auto& names = reader.directory().component("text").config.at("architectures");
+    return names[0] == "Qwen4MoeForCausalLM" ? "Qwen4-35B-A3B" : "Qwen3.8-Flash-Next";
+}
+
 // --ablate (docs/ablate.md): the startup log names the cut applied, and warns when the sidecar names another artifact
 // as the one its direction was fitted on (the geometry matches, so it loads, but it was not measured here).
 void report_ablate(const EngineOptions& options, const models::qwen4_exp::Model& model) {
@@ -87,7 +94,12 @@ void check_selection_formats(const models::qwen4_exp::execution::Parameters& par
                              const models::qwen4_exp::Config& config) {
     std::optional<QType> dense;
     std::uint32_t ggml = 0;
-    for (const auto& block : parameters.layers) {
+    // A loop adapter's visits repeat the core's stored layers (Parameters::layers holds one block a visit): the load
+    // plan counted each stored layer once, so count each layer's pass-0 visit only.
+    const auto& loop = config.text.loop;
+    for (std::size_t visit = 0; visit < parameters.layers.size(); ++visit) {
+        if (loop && loop->looping() && loop->visits.at(visit).pass != 0) { continue; }
+        const auto& block = parameters.layers[visit];
         if (const auto* gdn = std::get_if<models::qwen4_exp::execution::GdnParameters>(&block.mixer)) {
             if (!dense) { dense = gdn->projection.weight.qtype; }
             ggml += std::uint32_t{gdn->projection.is_ggml()} + gdn->output.is_ggml();
@@ -109,7 +121,8 @@ void check_selection_formats(const models::qwen4_exp::execution::Parameters& par
 }
 
 // The frontend a start makes (Qwen4ExpInstance), whose chat template Engine::plan compiles too.
-models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options) {
+// `loop_passes`: the depth a loop adapter runs (its own num_passes when --loop-passes is not given), 0 without one.
+models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options, std::uint32_t loop_passes) {
     return {.chat_template_path       = options.chat_template_path,
             .architecture             = models::Architecture::Qwen4Exp,
             .vision_enabled           = options.enable_vision,
@@ -118,7 +131,9 @@ models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options) 
             .media_live_bytes         = options.media_live_bytes,
             .media_preprocess_threads = options.media_preprocess_threads,
             .vision_max_merged_tokens = options.vision_max_merged_tokens,
-            .thinking_budget_message  = options.thinking_budget_message};
+            .thinking_budget_message  = options.thinking_budget_message,
+            .loop_max_passes          = loop_passes,
+            .loop_fixed_depth         = !options.loop_adapter_path.empty()};
 }
 
 // Engine::plan: the device plan and the VRAM check a start makes before it reads the weights
@@ -126,13 +141,15 @@ models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options) 
 // pools' chunk slack, and the largest --max-context whose device plan still leaves the expert cache
 // room (the check passes) with the other options as given. An explicit KV capacity equal to
 // --max-context (infernix-serve's default without the prefix cache) follows the context. `adapter` is the device
-// memory beside the dense weights (an --ablate sidecar's direction), counted as a start counts it.
+// memory beside the dense weights (an --ablate sidecar's direction), counted as a start counts it. Resident experts
+// have no expert cache: the plan reports none (null), as the start sizes none.
 void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
                         const models::qwen4_exp::ProgramOptions& program_options, const models::qwen4_exp::Config& config,
-                        std::uint32_t public_tokens, std::uint64_t dense, std::uint64_t adapter, const VramSnapshot& before) {
+                        std::uint32_t public_tokens, std::uint64_t dense, std::uint64_t adapter, const VramSnapshot& before,
+                        const std::string& label) {
     const auto device_plan = models::qwen4_exp::Program::plan_device(program_options, config, public_tokens);
     const ExpertVramCheck check =
-        size_expert_vram(options, "Qwen3.8-Flash-Next", before, dense + adapter + device_plan.fixed_bytes(),
+        size_expert_vram(options, label, before, dense + adapter + device_plan.fixed_bytes(),
                          device_plan.graph_bound, device_plan.expert_frame_bytes, device_plan.max_frames,
                          device_contributors(dense, device_plan));
     const std::uint32_t slack = expert_offload::pool_slack_frames(
@@ -147,10 +164,14 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
     vram.workspace_bytes           = device_plan.workspace;
     vram.graph_allowance_bytes     = check.sizing.reserve; // the reserve for graph executables
     vram.headroom_bytes            = check.sizing.headroom;
-    vram.expert_frames             = check.sizing.frames > slack ? check.sizing.frames - slack : 0U;
-    vram.expert_cache_bytes        = static_cast<std::uint64_t>(*vram.expert_frames) * device_plan.expert_frame_bytes;
+    std::uint64_t expert_cache     = 0;
+    if (!program_options.resident_experts) {
+        vram.expert_frames      = check.sizing.frames > slack ? check.sizing.frames - slack : 0U;
+        expert_cache            = static_cast<std::uint64_t>(*vram.expert_frames) * device_plan.expert_frame_bytes;
+        vram.expert_cache_bytes = expert_cache;
+    }
     if (adapter != 0) { vram.adapter_bytes = adapter; }
-    vram.planned_bytes             = dense + adapter + device_plan.fixed_bytes() + *vram.expert_cache_bytes;
+    vram.planned_bytes             = dense + adapter + device_plan.fixed_bytes() + expert_cache;
     const std::uint64_t used       = vram.planned_bytes + check.sizing.headroom + check.sizing.reserve;
     vram.left_bytes                = before.device_free > used ? before.device_free - used : 0;
     if (!check.refusal.empty()) { plan_refuse(plan, check.refusal); }
@@ -162,15 +183,15 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
         trial.max_context                       = context;
         if (kv_follows) { trial.kv_capacity_tokens = context; }
         const auto trial_plan = models::qwen4_exp::Program::plan_device(trial, config, public_tokens);
-        return size_expert_vram(options, "Qwen3.8-Flash-Next", before, dense + adapter + trial_plan.fixed_bytes(),
+        return size_expert_vram(options, label, before, dense + adapter + trial_plan.fixed_bytes(),
                                 trial_plan.graph_bound, trial_plan.expert_frame_bytes, trial_plan.max_frames, {})
             .refusal.empty();
     });
 }
 
-void validate(const EngineOptions& options) {
+void validate(const EngineOptions& options, const std::string& label) {
     if (options.purpose != EnginePurpose::Generation && options.purpose != EnginePurpose::CausalScoring) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next serves generation and causal scoring");
+        throw std::invalid_argument(label + " serves generation and causal scoring");
     }
     if (options.speculative.backend == SpeculativeBackend::DFlash || options.speculative.ngram_archive_bytes != 0) {
         throw std::invalid_argument("Qwen4Exp speculates with its MTP drafter, a DFlash2 drafter (--spec dflash2: "
@@ -180,12 +201,12 @@ void validate(const EngineOptions& options) {
     // verify chains.
     if (options.speculative.backend == SpeculativeBackend::DFlash2 &&
         (options.speculative.draft_tokens == 0 || options.speculative.draft_tokens > 7)) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next DFlash2 drafts 1-7 tokens per round (--draft-tokens)");
+        throw std::invalid_argument(label + " DFlash2 drafts 1-7 tokens per round (--draft-tokens)");
     }
     if (options.speculative.draft_tree_auto ||
         std::any_of(options.speculative.draft_tree_nodes.begin(), options.speculative.draft_tree_nodes.end(),
                     [](std::uint32_t nodes) { return nodes != 0; })) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next verifies neural drafts as chains: --draft-tree-nodes is not "
+        throw std::invalid_argument(label + " verifies neural drafts as chains: --draft-tree-nodes is not "
                                     "supported (--ngram-tree-nodes verifies n-gram copies as trees)");
     }
     // N-gram trees verify each root-to-leaf path as its own row over the lane's state: side rows write their KV
@@ -200,7 +221,7 @@ void validate(const EngineOptions& options) {
         }
         if (options.kv_cache == KvCacheStorage::Vq2 || options.kv_cache == KvCacheStorage::Q4KeyVq2Value ||
             options.kv_cache == KvCacheStorage::Bf16Packed) {
-            throw std::invalid_argument("Qwen3.8-Flash-Next n-gram trees need a KV storage without per-lane windows "
+            throw std::invalid_argument(label + " n-gram trees need a KV storage without per-lane windows "
                                         "or packed rows (bf16, int8, fp8, nvfp4 or k8v4)");
         }
         if (options.lossless) { throw std::invalid_argument("the lossless route verifies no n-gram trees"); }
@@ -267,12 +288,22 @@ std::vector<std::filesystem::path> dflash2_companions_beside(const std::filesyst
     return out;
 }
 
+// The 8-bit prompt copies of the attention parents (Parameters' prompt_q8), for the route's Info line.
+static std::string prompt_q8_note(const models::qwen4_exp::execution::Parameters& parameters) {
+    if (parameters.prompt_q8_copies == 0) { return {}; }
+    return "; the " + std::to_string(parameters.prompt_q8_copies) + " BF16 attention parents read through 8-bit copies (" +
+           std::to_string((parameters.prompt_q8_bytes + (1 << 20) - 1) >> 20) + " MiB)";
+}
+
 Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> source, const EngineOptions& options)
     // --a8-activations: a GGUF import's hyper-connection matrices repacked to Q8 at load (execution::Parameters'
-    // hc_q8; the loader left them unpacked for it).
+    // hc_q8; the loader left them unpacked for it). --a8-activations / --expert-a4-activations: the attention
+    // parents' Q8 prompt copies on a Dense8 artifact (prompt_q8).
     : model(std::move(source)),
-      parameters(*model, models::load_options(options, models::Architecture::Qwen4Exp).hc_q8_repack),
-      frontend(models::qwen3_5::make_frontend(model->resources(), frontend_options(options))),
+      parameters(*model, models::load_options(options, models::Architecture::Qwen4Exp).hc_q8_repack,
+                 models::load_options(options, models::Architecture::Qwen4Exp).prompt_q8),
+      frontend(models::qwen3_5::make_frontend(
+          model->resources(), frontend_options(options, model->loop() != nullptr ? model->loop()->config.passes : 0))),
       capacity(options.max_context) {}
 
 Qwen4ExpInstance::~Qwen4ExpInstance() = default;
@@ -314,13 +345,15 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     const bool plan_only  = planned != nullptr;
     // An EngineHost's idle page-locked chunks are this start's to take: the plan counts them as free and pinnable.
     const std::uint64_t pooled = slot_pool && !plan_only ? slot_pool->idle_bytes() : 0;
-    validate(options);
     const auto start = std::chrono::steady_clock::now();
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path);
     if (!models::qwen4_exp::is_qwen4_exp(reader)) {
         throw std::invalid_argument("artifact is not Qwen4ExpForCausalLM or Qwen4MoeForCausalLM");
     }
+    // Refusals and memory checks name the model the artifact holds; the options are checked before any weight is read.
+    const std::string label = model_label(reader);
+    validate(options, label);
     inspect.complete();
     const auto qwen4_load = [&](bool stream_experts, bool resident_experts = false) {
         auto load             = models::load_options(options, models::Architecture::Qwen4Exp);
@@ -390,7 +423,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     if (plan_only) {
         planned->architecture = plan.config().text.architecture_name;
         plan_readings(*planned, device.props.name, vram->query(), host_memory_snapshot(), options);
-        planned->vram.weights_bytes = plan.device_bytes();
+        planned->vram.weights_bytes = plan.device_bytes() + plan.prompt_q8_bytes();
         planned->vram.planned_bytes = planned->vram.weights_bytes;
     }
     // --host-context-mib auto (the size unset, the default): the prefix cache's Host tier is sized after the experts
@@ -461,9 +494,40 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     }
     // The speculative rounds of several rows size the verification buffers (verify_rows, verify_columns), so the
     // device plan below sees them: two-row rounds (MTP's adaptive-speculation, DFlash2's dflash2-pairs) and DFlash2's
-    // rounds of several rows (dflash2-rows: up to four rows with resident experts, seven with offloaded ones).
+    // rounds of several rows (dflash2-rows: up to four rows with resident experts, seven with offloaded ones, or eight
+    // where the bank's 16-column narrow calls keep the fork route: DeviceLayout::fork_columns).
     program_options.pair_speculation = fast.selected(FastPath::AdaptiveSpeculation) || fast.selected(FastPath::DFlash2Pairs);
     program_options.row_speculation  = fast.selected(FastPath::DFlash2Rows);
+    // The selected fast paths and the 8- and 4-bit prompt routes, which the device plan below sizes with the Program's
+    // own rule: the routed experts' wide route sizes the workspace (wide_a16), as do the prefill routes' encoded inputs,
+    // and BF16 logits, the free-cache-resume chunk grid, sampled MTP drafts' and the screened head's graphs and the
+    // FP16 GDN pool size theirs. Set after the plan, these left Qwen4-35B-A3B's default A4 prompt route (Dense8, INT8
+    // KV, two lanes, 2026-12-06) ~26 KB of VRAM a prefill chunk token past what --max-context auto and
+    // infernix-serve --plan counted (about 445 MiB at 16,384 tokens, 136 at the default 4,096), --a8-activations ~14 KB.
+    program_options.fast_paths                   = fast.forward();
+    // The 16-bit experts' prompt class on BF16 tensor cores where every expert stays resident (the route computes every
+    // job on the GPU; ForwardFastPaths::expert_b16_prompt), on every route but the lossless one (its own Forward).
+    program_options.fast_paths.expert_b16_prompt = resident_experts && !options.lossless;
+    program_options.free_cache_resume            = fast.selected(FastPath::FreeCacheResume);
+    program_options.preemption                   = fast.selected(FastPath::Preemption);
+    program_options.prefill_groups               = fast.selected(FastPath::PrefillGroups);
+    program_options.sampled_mtp_drafts           = fast.selected(FastPath::SampledMtpDrafts);
+    program_options.screened_lm_head             = fast.selected(FastPath::ScreenedLmHead);
+    program_options.fp16_gdn_state               = fast.selected(FastPath::Fp16GdnState);
+    program_options.block_verification           = fast.selected(FastPath::BlockVerification);
+    program_options.gumbel_sampling              = !options.fast_paths;
+    program_options.reproducible                 = !options.fast_paths;
+    program_options.bf16_logits                  = options.logits_dtype == LogitsDtype::BF16;
+    // --a8-activations: the 8-bit activation routes, in decode and verification calls and in prefill calls.
+    if (options.a8_activations) { a8.apply(program_options.fast_paths); }
+    // --expert-a4-activations on Qwen4-35B-A3B (W4A4 prompt calls): its prompts' dense projections take
+    // --a8-activations' 8-bit route too, so the 4-bit option is never more precise or slower than the 8-bit one in
+    // prompts (owner, 2026-12-05). The default route only, as --a8-activations is: --reproducible keeps the dense
+    // projections exact.
+    const models::qwen4_exp::A8Routes a4_dense = !options.a8_activations && options.fast_paths
+                                                     ? models::qwen4_exp::a4_prompt_dense_routes(plan.config(), fast.configuration)
+                                                     : models::qwen4_exp::A8Routes{};
+    if (a4_dense.any()) { a4_dense.apply(program_options.fast_paths); }
     program_options.causal_scoring  = options.purpose == EnginePurpose::CausalScoring;
     program_options.prefill_chunk   = options.prefill_chunk;
     // The lossless route reads its experts through serial staging passes: no prefill stream, layer
@@ -553,26 +617,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
                    " or lower; output changes (lower quality) for faster decode");
     }
 
-    // The VRAM check (design §19.3.7), before the weights are read: the dense weights, the
-    // Program's fixed allocations, the reserve for graph executables and the display headroom
-    // must leave room for the expert cache. The check counts sampled-mtp-drafts' draft graphs whenever
-    // it could be selected; the Program plans with the selection (`fast`).
-    const auto listed = [](const std::vector<FastPath>& paths, FastPath path) {
-        return std::find(paths.begin(), paths.end(), path) != paths.end();
-    };
-    program_options.sampled_mtp_drafts =
-        options.speculative.backend == SpeculativeBackend::Mtp &&
-        ((options.fast_paths && !listed(options.fast_path_exclusions, FastPath::SampledMtpDrafts)) ||
-         listed(options.fast_path_candidates, FastPath::SampledMtpDrafts));
-    // screened-lm-head's graphs likewise: asked for as a candidate, or with fast paths where the loader bound the
-    // LM head's screen (the path is qualified per configuration) and --no-fast-path leaves it in.
-    program_options.screened_lm_head =
-        listed(options.fast_path_candidates, FastPath::ScreenedLmHead) ||
-        (options.fast_paths && plan.has_output_head_screen() &&
-         !listed(options.fast_path_exclusions, FastPath::ScreenedLmHead));
-    // fp16-gdn-state's smaller pool likewise (it is qualified nowhere, so only a candidate selects it).
-    program_options.fp16_gdn_state = std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
-                                               FastPath::Fp16GdnState) != options.fast_path_candidates.end();
+    // The dense weights, with the attention parents' 8-bit prompt copies the Parameters make beside them (Dense8 under
+    // --a8-activations or --expert-a4-activations: 205 MiB on Qwen4-35B-A3B).
+    const std::uint64_t prompt_q8 = plan.prompt_q8_bytes();
+    const std::uint64_t dense     = plan.device_bytes() + prompt_q8;
+    // --ablate: the sidecar's direction; --loop-adapter: the loop's FP32 operands; both beside the dense weights (the
+    // Parameters allocate them before the frames).
+    const std::uint64_t adapter = (plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0) +
+                                  (plan.loop() != nullptr ? plan.loop()->device_bytes() : 0);
 
     // ---- The RAM plan: the experts, then the n-gram table, then the prefix cache's Host tier ----
     // --expert-ram-layout full: every expert keeps a RAM copy (full mode) whenever the ledger allows; an explicit
@@ -593,12 +645,12 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         frames_demand.headroom    = options.vram_headroom_bytes;
         frames_demand.elastic     = true;
         frames_demand.graphs      = estimate.graph_bound;
-        frames_demand.fixed       = plan.device_bytes() + estimate.fixed_bytes();
+        frames_demand.fixed       = dense + adapter + estimate.fixed_bytes();
         frames_demand.frame_bytes = estimate.expert_frame_bytes;
         frames_demand.max_frames  = estimate.max_frames;
         const auto sizing           = expert_offload::size_expert_frames(vram->query(), frames_demand);
         const std::uint64_t frames  = sizing.frames;
-        const std::uint64_t keys    = static_cast<std::uint64_t>(plan.config().text.num_hidden_layers) * plan.config().text.moe.experts;
+        const std::uint64_t keys    = static_cast<std::uint64_t>(plan.config().text.stored_layers()) * plan.config().text.moe.experts;
         // A quarter of the frames is the loan; the shadows also cover the copies decode's swaps hold at that moment
         // (a quarter alone left IQ3_S ~570 loan victims a request without a copy: 2026-10-27, x2_iq3_dec8k), so 5/16.
         const std::uint64_t kv_frames =
@@ -801,9 +853,6 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         report(options, DiagnosticLevel::Debug, line);
     }
 
-    const std::uint64_t dense = plan.device_bytes();
-    // --ablate: the sidecar's direction, beside the dense weights (the Parameters allocate it before the frames).
-    const std::uint64_t adapter = plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0;
     // --max-context auto (resident experts only; design §16 row 2): the largest context whose KV pool, shared by the
     // lanes so one request may fill it, fits beside the weights, the Program's other allocations, the graph reserve and
     // the headroom, up to the model's positions (more with --rope-yarn-factor) and an explicit --kv-capacity. Offloaded
@@ -825,7 +874,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
             trial.kv_capacity_tokens                = explicit_kv ? options.kv_capacity.explicit_tokens : context;
             trial.resident_vision_window_bytes      = resident_vision_window(plan, context);
             const auto trial_plan = models::qwen4_exp::Program::plan_device(trial, plan.config(), plan.public_token_count());
-            return size_expert_vram(options, "Qwen4Exp with resident experts", reading, dense + adapter + trial_plan.fixed_bytes(),
+            return size_expert_vram(options, label, reading, dense + adapter + trial_plan.fixed_bytes(),
                                     trial_plan.graph_bound, 0, 0, device_contributors(dense, trial_plan))
                 .refusal.empty();
         };
@@ -862,27 +911,28 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         planned_ram.ngram_residency = ngram_in_ram ? NgramResidency::Ram : NgramResidency::Volume;
         plan_ram_totals(*planned, ram.ledger.planned + ram.ledger.expert_ram);
         plan_device_memory(*planned, options, program_options, plan.config(), plan.public_token_count(), dense, adapter,
-                           before);
+                           before, label);
         // A start meets the pinned block's check in the load, after the VRAM check.
         if (std::string shortfall = artifact::pinned_shortfall(plan.materialization(), available_host_memory_bytes());
             !shortfall.empty()) {
             plan_refuse(*planned, std::move(shortfall));
         }
         // Then its frontend compiles the chat template (Qwen4ExpInstance), which may refuse --chat-template.
-        (void)models::qwen3_5::make_frontend(plan.resources(), frontend_options(options));
+        (void)models::qwen3_5::make_frontend(
+            plan.resources(), frontend_options(options, plan.loop() != nullptr ? plan.loop()->config.passes : 0));
         return {};
     }
     if (resident_experts) {
         // Resident experts have no frames to size: the check only refuses a card the weights (the banks among them),
         // the Program's allocations, the graph reserve and the headroom do not fit.
-        if (ExpertVramCheck check = size_expert_vram(options, "Qwen4Exp with resident experts", before,
+        if (ExpertVramCheck check = size_expert_vram(options, label, before,
                                                      dense + adapter + device_plan.fixed_bytes(), device_plan.graph_bound,
                                                      0, 0, device_contributors(dense, device_plan));
             !check.refusal.empty()) {
             throw std::runtime_error(std::move(check.refusal));
         }
     } else {
-        (void)check_expert_vram(options, "Qwen3.8-Flash-Next", before, dense + adapter + device_plan.fixed_bytes(),
+        (void)check_expert_vram(options, label, before, dense + adapter + device_plan.fixed_bytes(),
                                 device_plan.graph_bound, device_plan.expert_frame_bytes, device_plan.max_frames,
                                 device_contributors(dense, device_plan));
     }
@@ -923,8 +973,20 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Qwen4ExpInstance>(std::move(model), options);
     frontend.complete();
+    // The VRAM checks above counted the prompt copies the plan predicted (LoadPlan::prompt_q8_bytes); a difference is
+    // a planning defect, which this start reports rather than hides.
+    if (instance->parameters.prompt_q8_bytes != prompt_q8) {
+        report(options, DiagnosticLevel::Warning,
+               "the VRAM plan counted " + std::to_string(prompt_q8) + " bytes of 8-bit prompt copies, the load made " +
+                   std::to_string(instance->parameters.prompt_q8_bytes));
+    }
     check_selection_formats(instance->parameters, instance->model->config());
     report_ablate(options, *instance->model);
+    if (const auto* loop = instance->model->loop()) {
+        report(options, DiagnosticLevel::Info,
+               "loop adapter " + loop->source.string() + ": " + loop->describe() + "; " +
+                   std::to_string((loop->device_bytes() + (1U << 20) - 1) >> 20) + " MiB of VRAM");
+    }
     // Qwen4-35B-A3B: the chat template's tokens that open and end a user message (--dynamic-ablation's gate reads the
     // ends; causal scoring offers the hidden states there, ScoreOptions::hidden_states_at_last_user_end).
     if (instance->model->config().text.architecture_name == "Qwen4MoeForCausalLM") {
@@ -960,22 +1022,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         report(options, DiagnosticLevel::Info, "--dynamic-ablation gate calibration: " + gate.calibration);
     }
 
-    // The fast paths selected before the load.
-    program_options.fast_paths        = fast.forward();
-    // The 16-bit experts' prompt class on BF16 tensor cores where every expert stays resident (the route computes every
-    // job on the GPU; ForwardFastPaths::expert_b16_prompt), on every route but the lossless one (its own Forward).
-    program_options.fast_paths.expert_b16_prompt = resident_experts && !options.lossless;
-    program_options.free_cache_resume = fast.selected(FastPath::FreeCacheResume);
-    program_options.preemption        = fast.selected(FastPath::Preemption);
-    program_options.prefill_groups    = fast.selected(FastPath::PrefillGroups);
-    program_options.sampled_mtp_drafts = fast.selected(FastPath::SampledMtpDrafts);
-    program_options.screened_lm_head   = fast.selected(FastPath::ScreenedLmHead);
-    program_options.fp16_gdn_state     = fast.selected(FastPath::Fp16GdnState);
-    program_options.block_verification = fast.selected(FastPath::BlockVerification);
-    program_options.gumbel_sampling    = !options.fast_paths;
-    program_options.reproducible       = !options.fast_paths;
     program_options.vram_in_use_before_load = before.device_total - std::min(before.device_total, before.device_free);
-    program_options.bf16_logits        = options.logits_dtype == LogitsDtype::BF16;
     // Routed experts that are W4A4 by their checkpoint, run here with 16-bit activations (--a16-activations) or on
     // the 8-bit route (--a8-activations): the default follows NVIDIA's specification, so the launch says so.
     if (const auto& moe = instance->model->config().text.moe; moe.a4_native && moe.a16_experts) {
@@ -988,10 +1035,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
                    "4-bit route follows NVIDIA's specification, is faster on prompts and is the recommended "
                    "configuration");
     }
-    // --a8-activations: the 8-bit activation routes resolved before the load, in decode and verification calls and
-    // in prefill calls. Every other call keeps its route.
+    // --a8-activations: the 8-bit activation routes (applied before the plan), in decode and verification calls and in
+    // prefill calls. Every other call keeps its route.
     if (options.a8_activations) {
-        a8.apply(program_options.fast_paths);
         // The 8-bit route's CPU-served GGUF misses take a larger team: 24 workers against 16 on the i9-13900K
         // (IQ3_S, DFlash2 auto, the hyper-connection repack on): -3.6 % conv and -3.3 % struct per decode step,
         // 28 no faster (2026-11-01). default_workers still caps it at the process's logical CPUs less four.
@@ -1011,20 +1057,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
                         ? "; the " + std::to_string(instance->parameters.hc_q8_repacked) +
                               " hyper-connection matrices repacked to 8-bit weights at load"
                         : std::string()) +
-                   "; every other call keeps its route");
+                   prompt_q8_note(instance->parameters) + "; every other call keeps its route");
     }
-    // --expert-a4-activations on Qwen4-35B-A3B (W4A4 prompt calls): its prompts' dense projections take --a8-activations'
-    // 8-bit route too, so the 4-bit option is never more precise or slower than the 8-bit one in prompts (owner,
-    // 2026-12-05). The default route only, as --a8-activations is: --reproducible keeps the dense projections exact.
-    if (!options.a8_activations && options.fast_paths) {
-        if (const auto dense = models::qwen4_exp::a4_prompt_dense_routes(instance->model->config(), fast.configuration);
-            dense.any()) {
-            dense.apply(program_options.fast_paths);
-            report(options, DiagnosticLevel::Info,
-                   "--expert-a4-activations (approximate): prompt calls run the routed experts W4A4 and the wide Q8 "
-                   "dense projections and hyper-connection mixers on 8-bit activations (int8 codes per 32 values, as "
-                   "--a8-activations); decode and verification stay 16-bit");
-        }
+    // --expert-a4-activations on Qwen4-35B-A3B: the dense projections' 8-bit prompt routes (applied before the plan).
+    if (a4_dense.any()) {
+        report(options, DiagnosticLevel::Info,
+               "--expert-a4-activations (approximate): prompt calls run the routed experts W4A4 and the wide Q8 "
+               "dense projections and hyper-connection mixers on 8-bit activations (int8 codes per 32 values, as "
+               "--a8-activations)" + prompt_q8_note(instance->parameters) + "; decode and verification stay 16-bit");
     }
     // Every default route forks the shared expert at the layer's input (after the routed experts' early encoding,
     // where the call has one), and the routes with NVFP4 W4A16 experts (FP4-Local, Huihui, recipe C) also put the side
@@ -1051,6 +1091,15 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     instance->program =
         std::make_unique<models::qwen4_exp::Program>(instance->parameters, device, std::move(program_options));
+    // The VRAM checks, --max-context auto and Engine::plan sized the Program with device_plan; a Program that plans
+    // other allocations or graphs (options set after the plan) is a planning defect, which this start reports.
+    if (const auto& made = instance->program->device_plan();
+        made.fixed_bytes() != device_plan.fixed_bytes() || made.graph_bound != device_plan.graph_bound) {
+        report(options, DiagnosticLevel::Warning,
+               "the VRAM plan counted " + std::to_string(device_plan.fixed_bytes()) + " bytes of Program allocations and " +
+                   std::to_string(device_plan.graph_bound) + " graphs, the Program plans " +
+                   std::to_string(made.fixed_bytes()) + " and " + std::to_string(made.graph_bound));
+    }
     if (options.ram_resize) { instance->program->start_ram_resize(options.ram_free_bytes, prefix_auto); }
     const auto& sizing = instance->program->vram_sizing();
     const std::uint64_t frames_bytes =
@@ -1137,7 +1186,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         signature += a4_prompts                    ? ";prompt_experts=w4a4"
                      : routes.a8_experts_wide || routes.fp8_a8_experts_wide ? ";prompt_experts=a8"
                      : routes.expert_fp8_pair      ? ";prompt_experts=fp8pair"
-                     : routes.expert_a4_terms != 0 ? ";prompt_experts=a4r" + std::to_string(routes.expert_a4_terms)
+                     : routes.expert_a4_terms != 0 ? ";prompt_experts=a4r" + std::to_string(routes.expert_a4_terms) +
+                                                         (routes.expert_a4_h_terms != routes.expert_a4_terms
+                                                              ? "h" + std::to_string(routes.expert_a4_h_terms)
+                                                              : std::string())
                      : routes.expert_b16_prompt    ? ";prompt_experts=b16"
                                                    : ";prompt_experts=a16";
         // The Q8 dense projections' prompt arithmetic (Qwen4-35B-A3B Dense8): q8-dual-int8's two int8 limbs or
@@ -1190,7 +1242,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     if (const auto* ablate = instance->model->ablate()) {
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();
     }
-    summary.load_seconds         = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (const auto* loop = instance->model->loop()) {
+        summary.loop_adapter = loop->source.string() + ": " + loop->describe();
+    }
+    summary.load_seconds        = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     summary.upload_seconds       = stats.upload_seconds;
     summary.artifact_bytes_read  = stats.read_bytes;
     summary.host_to_device_bytes = stats.h2d_bytes;

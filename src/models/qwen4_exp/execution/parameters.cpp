@@ -3,10 +3,12 @@
 #include "core/ggml_format.h"
 #include "core/weight_view.h"
 #include "infernix/ops/hyper_connection.h"
+#include "infernix/ops/q8_g32.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <map>
 #include <vector>
 
 #include <array>
@@ -129,6 +131,7 @@ public:
         const bool joined = one_parent({a.query, a.gate, a.key, a.value, a.index_query, a.index_key});
         AttentionParameters out{joined ? linear({a.query, a.gate, a.key, a.value, a.index_query, a.index_key})
                                        : linear({a.query, a.gate, a.key, a.value}),
+                                std::nullopt,
                                 std::nullopt,
                                 tensor(a.query_norm),
                                 tensor(a.key_norm),
@@ -294,7 +297,7 @@ private:
 
 } // namespace
 
-Parameters::Parameters(const Model& source, bool hc_q8) : model(source) {
+Parameters::Parameters(const Model& source, bool hc_q8, bool prompt_q8) : model(source) {
     const Prepare prepare(source);
     const auto& w = source.weights();
     const auto& c = source.config().text;
@@ -509,6 +512,42 @@ Parameters::Parameters(const Model& source, bool hc_q8) : model(source) {
             throw std::invalid_argument("Qwen4Exp vision: the merger's output width differs from the text hidden size");
         }
     }
+    // prompt_q8: on an artifact whose GDN projections are Q8 (Dense8), the attention blocks' BF16 parents get a Q8 copy
+    // for the 8-bit dense prompt route, which reads Q8 matrices on int8 tensor cores. Dense8 keeps Qwen4-35B-A3B's QSA
+    // parent [9856, 2048] in BF16, the one dense projection that route left on the BF16 tensor cores: 745 us a
+    // 4,096-column call against the int8 route's ~540 us at the larger [12288, 2048] (nsys 2026-12-06).
+    const bool q8_dense = std::any_of(layers.begin(), layers.end(), [](const BlockParameters& block) {
+        const auto* gdn = std::get_if<GdnParameters>(&block.mixer);
+        return gdn != nullptr && gdn->projection.weight.qtype == QType::Q8_G32_FP16;
+    });
+    if (prompt_q8 && q8_dense) {
+        // Every copy in one allocation, each at kPromptQ8Alignment (LoadPlan::prompt_q8_bytes counts the same layout).
+        std::vector<std::pair<AttentionParameters*, std::size_t>> copies; // each copy's block and offset
+        for (auto& block : layers) {
+            auto* attention = std::get_if<AttentionParameters>(&block.mixer);
+            if (attention == nullptr || attention->index_projection || attention->projection.is_ggml() ||
+                !ops::q8_g32_quantizable(attention->projection.weight)) {
+                continue;
+            }
+            const Weight& bf16        = attention->projection.weight;
+            const std::size_t offset = (prompt_q8_bytes + kPromptQ8Alignment - 1) / kPromptQ8Alignment * kPromptQ8Alignment;
+            copies.emplace_back(attention, offset);
+            prompt_q8_bytes = offset + ops::q8_g32_bytes(bf16.n, bf16.k);
+        }
+        if (!copies.empty()) { prompt_q8_ = DeviceBuffer(prompt_q8_bytes); }
+        for (const auto& [attention, offset] : copies) {
+            const Weight& bf16 = attention->projection.weight;
+            auto* codes        = static_cast<std::uint8_t*>(prompt_q8_.p) + offset;
+            auto* scales       = codes + static_cast<std::size_t>(bf16.n) * ops::q8_g32_padded_columns(bf16.k);
+            attention->prompt_projection =
+                LinearParameters{.weight = ops::quantize_bf16_q8_g32(bf16, codes, scales, nullptr),
+                                 .policy = attention->projection.policy};
+            ++prompt_q8_copies;
+        }
+        if (prompt_q8_copies > 0 && cudaStreamSynchronize(nullptr) != cudaSuccess) {
+            throw std::runtime_error("Qwen4Exp: the attention parents' Q8 prompt copies failed");
+        }
+    }
     // Only a GGUF import's (its dense projections are ggml blocks) hyper-connection matrices are repacked: the 8-bit
     // mix was measured faster there (design §19.3.31) and never on NVIDIA's artifacts' BF16 matrices, and an 8-bit
     // route stays only where it measured faster.
@@ -539,6 +578,140 @@ Parameters::Parameters(const Model& source, bool hc_q8) : model(source) {
         }
     }
     ablate = prepare_ablate(source.ablate(), c.num_hidden_layers, c.hidden_size); // nullopt without --ablate
+    // Last: every step above reads each stored layer once (the repacks rewrite weights in place).
+    prepare_loop();
+}
+
+void Parameters::prepare_loop() {
+    const LoopAdapter* adapter = model.loop();
+    const TextConfig& c        = model.config().text;
+    if (adapter == nullptr || !c.loops()) { return; }
+    const LoopConfig& loop = *c.loop;
+    if (layers.size() != loop.stored_layers) {
+        throw std::logic_error("--loop-adapter: the text layers are not the stored layers");
+    }
+    // Each visit runs a copy of its stored layer's operands (views: the weights are not copied).
+    std::vector<BlockParameters> stored = std::move(layers);
+    layers.clear();
+    layers.reserve(loop.visits.size());
+    for (const LoopVisit& visit : loop.visits) { layers.push_back(stored.at(visit.layer)); }
+
+    // The FP32 operands the entry and mixers read, one 256-byte aligned region each, in a fixed order.
+    const auto W = static_cast<std::int32_t>(c.residual_width());
+    struct Region {
+        std::uint64_t offset   = 0; // bytes
+        std::uint64_t elements = 0;
+    };
+    std::map<std::string, Region> regions;
+    std::vector<std::string> order;
+    std::uint64_t size = 0;
+    const auto add = [&](const std::string& name) {
+        const std::uint64_t elements = adapter->file->tensors().at(name).elements();
+        regions[name]                = {size, elements};
+        order.push_back(name);
+        size += (elements * 4 + 255) / 256 * 256;
+    };
+    for (const std::string& name : adapter->tensor_names()) { add(name); }
+    loop_storage_ = DeviceBuffer(size); // LoopAdapter::device_bytes()
+    for (const std::string& name : order) {
+        const std::vector<float> values = adapter->operand(name);
+        loop_storage_.copy_from_host(values.data(), values.size() * sizeof(float), regions.at(name).offset);
+    }
+    auto* base = static_cast<std::uint8_t*>(loop_storage_.p);
+    // A view of a region from element `first`: [d0] or [d0, d1].
+    const auto view = [&](const std::string& name, std::int32_t d0, std::int32_t d1 = 0, std::uint64_t first = 0) {
+        void* data = base + regions.at(name).offset + first * sizeof(float);
+        return d1 != 0 ? Tensor(data, DType::FP32, {d0, d1}) : Tensor(data, DType::FP32, {d0});
+    };
+    const auto gate = [&](const std::string& base_name, const std::string& pass_name, const std::string& rem_name,
+                          std::uint32_t pass) {
+        return ops::LoopGateRow{view(base_name, W),
+                                view(pass_name, W, 0, static_cast<std::uint64_t>(loop.pass_slot(pass)) * W),
+                                view(rem_name, W, 0, static_cast<std::uint64_t>(loop.remaining_slot(pass)) * W)};
+    };
+    const auto e = [](const char* leaf) { return LoopAdapter::entry_name(leaf); };
+    const auto re = static_cast<std::int32_t>(loop.entry_rank), rm = static_cast<std::int32_t>(loop.mixer_rank);
+    LoopParameters out;
+    out.form = ops::LoopStackForm{
+        .streams     = static_cast<std::int32_t>(c.hc.streams),
+        .entry_scale = loop.entry_rms_match ? ops::LoopEntryScale::RmsMatch : ops::LoopEntryScale::ReferenceRms,
+        .delta_scale = loop.delta_rms_match ? ops::LoopDeltaScale::RmsMatch : ops::LoopDeltaScale::Raw};
+    // A visit's low-rank updates: the reference's lora(layer, gates) on a later pass's core visit (gated by the pass's
+    // rows where the update has tables), lora(layer, None) on a coda visit (its scale alone).
+    const auto low_rank = [&](std::uint32_t layer, std::uint32_t pass, bool gated) {
+        std::optional<LoopVisitUpdates> updates;
+        const auto site = [&](LoopSite which, std::optional<LoopLowRank>& into) {
+            const LoopUpdateTensors* u = adapter->update(layer, which);
+            if (u == nullptr) { return; }
+            const auto r = static_cast<std::int32_t>(loop.lowrank_rank);
+            LoopLowRank update{.down = view(u->down, static_cast<std::int32_t>(u->inputs), r),
+                               .up   = view(u->up, r, static_cast<std::int32_t>(u->outputs)),
+                               .gate = ops::LowRankGate{.scale = adapter->lowrank_scale}};
+            if (gated && !u->pass.empty()) {
+                update.gate.pass      = view(u->pass, r, 0, static_cast<std::uint64_t>(loop.pass_slot(pass)) * r);
+                update.gate.remaining = view(u->remaining, r, 0, static_cast<std::uint64_t>(loop.remaining_slot(pass)) * r);
+            }
+            if (!updates) { updates.emplace(); }
+            into = update;
+        };
+        LoopVisitUpdates scratch;
+        site(LoopSite::GdnQkv, scratch.gdn_qkv);
+        site(LoopSite::GdnZ, scratch.gdn_z);
+        site(LoopSite::GdnA, scratch.gdn_a);
+        site(LoopSite::GdnB, scratch.gdn_b);
+        site(LoopSite::GdnOut, scratch.gdn_out);
+        site(LoopSite::Query, scratch.query);
+        site(LoopSite::Key, scratch.key);
+        site(LoopSite::Value, scratch.value);
+        site(LoopSite::Output, scratch.output);
+        site(LoopSite::Router, scratch.router);
+        site(LoopSite::SharedGate, scratch.shared_gate);
+        site(LoopSite::SharedUp, scratch.shared_up);
+        site(LoopSite::SharedDown, scratch.shared_down);
+        if (scratch.query) {
+            // q_proj's update: operand() stored its up as the query parent's rows [R, QW], then the gate parent's.
+            const std::int32_t QW = scratch.query->up.ne[1] / 2, r = scratch.query->up.ne[0];
+            const Tensor whole    = scratch.query->up;
+            scratch.query->up     = Tensor(whole.data, DType::FP32, {r, QW});
+            scratch.query_gate    = scratch.query;
+            scratch.query_gate->up =
+                Tensor(static_cast<std::uint8_t*>(whole.data) + static_cast<std::size_t>(r) * QW * sizeof(float),
+                       DType::FP32, {r, QW});
+        }
+        if (updates) { updates = std::move(scratch); }
+        return updates;
+    };
+    out.visits.resize(loop.visits.size());
+    for (std::size_t v = 0; v < loop.visits.size(); ++v) {
+        const auto [layer, pass] = loop.visits[v];
+        const bool core          = layer >= loop.core_begin && layer < loop.core_end;
+        if (!core) {
+            if (layer >= loop.core_end && layer < loop.coda_end) { out.visits[v].updates = low_rank(layer, 0, false); }
+            continue;
+        }
+        LoopVisitParameters& step = out.visits[v];
+        if (pass != 0) { step.updates = low_rank(layer, pass, true); }
+        if (pass == 0) {
+            step.anchor = layer == loop.core_begin;
+            continue;
+        }
+        if (layer == loop.core_begin) {
+            step.entry = LoopStackEntryParameters{view(e("norm_s.weight"), W),
+                                                  view(e("norm_a.weight"), W),
+                                                  view(e("entry_a"), 2 * W, re),
+                                                  view(e("entry_b"), re, W),
+                                                  gate(e("g_state_base"), e("g_state_pass"), e("g_state_rem"), pass),
+                                                  gate(e("g_mix_base"), e("g_mix_pass"), e("g_mix_rem"), pass)};
+        }
+        if (loop.has_mixer(layer)) {
+            const auto m = [&](const char* leaf) { return adapter->mixer_name(layer, leaf); };
+            step.mixer   = LoopStackMixerParameters{ops::LoopMixDown{view(m("norm.weight"), W), view(m("mix_a"), W, rm)},
+                                                    view(m("mix_b"), rm, W),
+                                                    gate(m("delta_kappa"), m("dkappa_pass"), m("dkappa_rem"), pass),
+                                                    gate(m("gamma"), m("gamma_pass"), m("gamma_rem"), pass)};
+        }
+    }
+    this->loop = std::move(out);
 }
 
 Parameters::~Parameters() = default;

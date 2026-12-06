@@ -8,6 +8,7 @@
 #include "models/qwen3_5/load/vision_overlay.h"
 #include "models/qwen4_exp/config.h"
 #include "models/qwen4_exp/expert_offload.h"
+#include "models/qwen4_exp/loop.h"
 #include "models/ablate/binding.h"
 #include "models/qwen4_exp/weights.h"
 #include "ops/offloaded_sparse_moe/cpu/ggml_expert.h"
@@ -24,6 +25,11 @@ namespace infernix::models::qwen4_exp {
 // The frontend (tokenizer, chat template, output parsing) is the Qwen3.5 family's, unchanged
 // (docs/maintainer/qwen3_8-flash-next-design.md §7).
 using FrontendResources = qwen3_5::FrontendResources;
+
+// Dense8's 8-bit prompt copies of its attention parents (execution::Parameters makes them, LoadPlan::prompt_q8_bytes
+// counts them): one device allocation with each copy at this alignment. An allocation each was rounded up to 2 MiB by
+// the driver, 15 MiB more than the copies on Qwen4-35B-A3B (2026-12-06).
+inline constexpr std::uint64_t kPromptQ8Alignment = 256;
 
 struct InstanceInfo {
     std::string name;
@@ -107,6 +113,8 @@ public:
     }
     // LoadOptions::ablate (--ablate, docs/ablate.md): the sidecar read at load; null without one.
     [[nodiscard]] const AblateSidecarBinding* ablate() const noexcept { return ablate_ ? &*ablate_ : nullptr; }
+    // LoadOptions::loop_adapter (--loop-adapter, docs/looped-qwen.md): the adapter read at load; null without one.
+    [[nodiscard]] const LoopAdapter* loop() const noexcept { return loop_ ? &*loop_ : nullptr; }
 
 private:
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,
@@ -136,6 +144,7 @@ private:
     InstanceInfo info_;
     std::optional<qwen3_5::VisionOverlayAssets> overlay_vision_;
     std::optional<AblateSidecarBinding> ablate_;
+    std::optional<LoopAdapter> loop_;
 };
 
 } // namespace infernix::models::qwen4_exp

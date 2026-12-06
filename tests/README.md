@@ -132,7 +132,12 @@ logits' bits on the default, reproducible and lossless routes.
 the workspace entry, the cross-pass mixer (alone, and a pass's mixers from one product, byte for byte as the mixer alone
 writes them), LoopCD-Hidden and their low-rank products against FP64 oracles at the 27B adapter's shapes, at decode,
 verification and prompt widths. It also checks that a column's bytes do not change with the width of a call of up to
-64 columns, and every refusal.
+64 columns, and every refusal. On Qwen4-35B-A3B ([Looped Qwen4-35B-A3B](../docs/looped-qwen.md#looped-qwen4-35b-a3b))
+it also checks the hyper-connection stack's entry and mixers (`loop_stack_*`) against FP64 oracles at that adapter's
+shapes; `infernix_qwen4_exp_loop_adapter_test` (host only, synthetic adapters) the adapter reader in both layouts, the
+gate-slot rule, the visits and every refusal; `infernix_qwen3_5_frontend_test` a request's `loop_passes` against a
+per-request and a fixed depth; and `infernix_ops_recurrent_test gdn_replay_fold` the replay fold at the looped visit
+counts.
 
 `--ablate` ([Ablation sidecars](../docs/ablate.md)): `infernix_direction_cut_test` checks the cut injects (the plain
 lane form and the fused MoE combine) at Flash-Next's shapes and the single-stream cut after a lane's write
@@ -520,7 +525,11 @@ the staging slots), and an eight-column call must have. It prints the counts per
 expert in RAM or VRAM: a drafter whose start was short of RAM (the rest read from the artifact, 64 staging slots by
 design) is skipped and reported, so give it the RAM of an exclusive-layout start (about 60 GiB free). It reads
 `INFERNIX_QWEN4_ARTIFACT`, `INFERNIX_QWEN4_NGRAM` and `INFERNIX_QWEN4_DFLASH2` (dflash2 skips without it); run it on
-a shared-bank artifact (NVFP4-QAD) and a dense-shared one.
+a shared-bank artifact (NVFP4-QAD) and a dense-shared one. Its `rows` case (`infernix_qwen4_exp_fork_route_rows_real_test`)
+runs Qwen4-35B-A3B's FP8 artifact with `INFERNIX_QWEN4_DFLASH2=bundled` on eight lanes and eight requests:
+dflash2-rows' rounds of up to eight rows verify in one call of up to 16 columns, every call of 1-16 columns must keep
+the fork and a 16-column call must have taken it; an artifact whose expert calls past 8 columns cannot fork (not a
+block-FP8 bank on its exact route) is skipped and reported.
 
 The entries above compare requests inside one Engine. `tools/reproducible_digest.py` compares two processes: it
 starts `infernix-serve --reproducible` twice with launch arguments of your choice (`--a`, `--b`: fewer expert frames

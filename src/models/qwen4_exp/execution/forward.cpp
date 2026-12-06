@@ -173,13 +173,21 @@ void screened_text_head_logits(const Parameters& parameters, const Tensor& x, Te
 }
 
 // The shared expert's SiLU(gate) * up: one fused call for Q8 weights (gate and up stay FP32); BF16
-// weights (recipe A) project, split and multiply.
+// weights (recipe A) project, split and multiply, as do Q8 weights on the 8-bit dense prompt route.
 template <class A>
 void shared_swiglu(const Tensor& x, const LinearParameters& gate_up, Tensor& out, A& work, cudaStream_t s,
                    ops::LinearRoutes routes = ops::LinearRoutes::Exact) {
     // Q8 (Dense8) at every width; BF16 (the bit-exact artifact) on its register-streamed route at decode
-    // and verification widths, the tuned GEMM then SwiGLU beyond.
-    if (gate_up.weight.qtype == QType::Q8_G32_FP16 || (gate_up.weight.qtype == QType::BF16 && x.ne[1] <= 16)) {
+    // and verification widths, the tuned GEMM then SwiGLU beyond. Under the 8-bit dense prompt route (Q8Int8:
+    // --a8-activations, --expert-a4-activations) a prompt call's Q8 gate/up projects on int8 tensor cores like the
+    // other dense projections, then SwiGLU from BF16 gate and up (the routed experts' boundary): the fused BF16-rate
+    // call took 123 us a layer at 4,096 columns (nsys 2026-12-06).
+    // Every width of such a call, as the route's other projections (Q8Int8 is a prompt call's route only): a column's
+    // bits do not depend on the call's width.
+    const bool int8_prompt =
+        gate_up.weight.qtype == QType::Q8_G32_FP16 && ops::has_route(routes, ops::LinearRoutes::Q8Int8);
+    if (!int8_prompt &&
+        (gate_up.weight.qtype == QType::Q8_G32_FP16 || (gate_up.weight.qtype == QType::BF16 && x.ne[1] <= 16))) {
         if constexpr (kRuns<A>) {
             ops::linear_swiglu(x, gate_up.weight, out, gate_up.policy, work, s);
         } else {
@@ -250,6 +258,9 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
     if (const auto& dflash2 = parameters_.model.config().dflash2) {
         draft_taps_ = dflash2->target_layer_ids;
         draft_tap_  = dflash2->tap;
+        // With a loop adapter the drafter reads the visits that leave the stored layers it was trained on (a core
+        // layer's last pass; a mixer-input tap the visit after it): the taps are visit indices from here on.
+        for (std::uint32_t& tap : draft_taps_) { tap = config_.visit_of(tap); }
     }
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
 }
@@ -263,6 +274,9 @@ Forward::Forward(PlanOnly, const Parameters& parameters, DeviceContext& device, 
     if (const auto& dflash2 = parameters_.model.config().dflash2) {
         draft_taps_ = dflash2->target_layer_ids;
         draft_tap_  = dflash2->tap;
+        // With a loop adapter the drafter reads the visits that leave the stored layers it was trained on (a core
+        // layer's last pass; a mixer-input tap the visit after it): the taps are visit indices from here on.
+        for (std::uint32_t& tap : draft_taps_) { tap = config_.visit_of(tap); }
     }
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
 }
@@ -310,12 +324,19 @@ ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) con
     const bool b16_prompt = eager_chunk_ && fast_.expert_b16_prompt && nvfp4_a16 &&
                             ops::offloaded_moe::b16_shape(p.bank->shape());
     const bool fp8_prompt = format == QType::FP8_E4M3FN_B128 && eager_chunk_;
+    // Qwen4-35B-A3B's A4 residual routes (expert-a4-residual-3 by default on its NVFP4 artifacts, --a8-activations' two
+    // terms, the expert-a4-residual-3h2 opt-in) are prompt routes, as the BF16 prompt route they replace: its decode and
+    // verification calls keep the exact route, so a round's experts compute as on the 16-bit default whatever the prompt
+    // route. Flash-Next's take every call.
+    const bool a4_residual = fast_.expert_a4_terms != 0 && format == QType::NVFP4_MUL &&
+                             (eager_chunk_ || p.bank->shape() != ops::offloaded_moe::kQwen4_35BShape);
     return (fast_.a8_experts_wide && (ggml_bank || nvfp4_a16)) || (fast_.fp8_a8_experts_wide && fp8_prompt)
                ? ops::offloaded_moe::WideA16::kA8
            : fast_.expert_fp8_pair && fp8_prompt ? ops::offloaded_moe::WideA16::kFp8Pair
-           : fast_.expert_a4_terms != 0 && format == QType::NVFP4_MUL
-               ? (fast_.expert_a4_terms == 3 ? ops::offloaded_moe::WideA16::kA4Residual3
-                                             : ops::offloaded_moe::WideA16::kA4Residual)
+           : a4_residual
+               ? (fast_.expert_a4_terms != 3     ? ops::offloaded_moe::WideA16::kA4Residual
+                  : fast_.expert_a4_h_terms == 2 ? ops::offloaded_moe::WideA16::kA4Residual3H2
+                                                 : ops::offloaded_moe::WideA16::kA4Residual3)
            : b16_prompt ? ops::offloaded_moe::WideA16::kBf16
            : ggml_bank && ops::has_route(dense_routes(), ops::LinearRoutes::GgmlBf16Wide)
                ? ops::offloaded_moe::WideA16::kGgmlBf16
@@ -458,16 +479,28 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     // A gated call's copy-ahead guess (its routing and dispatch; gated calls are at most the CPU channel's width).
     const std::size_t g = std::min<std::size_t>(t, ops::offloaded_moe::kMaxCpuWideCallColumns);
     bytes += k * g * 8 + g * 4 + ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * g));
-    // The bank's arithmetic, and with W4A4 prompt calls (MoeConfig::a4_prompts) the larger of it and theirs.
+    // The bank's arithmetic, and with W4A4 prompt calls (MoeConfig::a4_prompts) the larger of it and theirs. Under an
+    // A4 residual route the larger of it and the exact route's, which Qwen4-35B-A3B's decode and verification calls
+    // take (expert_wide_a16).
     const auto experts_ws = [&](ops::offloaded_moe::ExpertActivation activation) {
-        return ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)},
-                                                dim(c.moe.experts + sj), dim((k + sj) * t), std::max(columns, 1), activation,
-                                                wide_a16);
+        const auto route_ws = [&](ops::offloaded_moe::WideA16 route) {
+            return ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)},
+                                                    dim(c.moe.experts + sj), dim((k + sj) * t), std::max(columns, 1),
+                                                    activation, route);
+        };
+        const bool a4_residual = wide_a16 == ops::offloaded_moe::WideA16::kA4Residual ||
+                                 wide_a16 == ops::offloaded_moe::WideA16::kA4Residual3 ||
+                                 wide_a16 == ops::offloaded_moe::WideA16::kA4Residual3H2;
+        return a4_residual ? std::max(route_ws(wide_a16), route_ws(ops::offloaded_moe::WideA16::kExact)) : route_ws(wide_a16);
     };
     bytes += h * (k + sj) * t * bf +
              (c.moe.a4_prompts ? std::max(experts_ws(expert_activation(c)), experts_ws(ops::offloaded_moe::ExpertActivation::kA4))
                                : experts_ws(expert_activation(c)));
     bytes += 2 * std::size_t(c.moe.shared_intermediate) * t * bf * 3;
+    // A loop visit's low-rank updates (Forward::low_rank): u of up to four downs over a slice of the columns.
+    if (c.loop && c.loop->looping() && c.loop->lowrank_rank != 0) {
+        bytes += 4 * std::size_t(c.loop->lowrank_rank) * std::min<std::size_t>(t, 1024) * 4 + 512;
+    }
     // Linear and GDN scratch (chunked recurrence), plus alignment slack per allocation.
     bytes += ops::gated_delta_net_workspace_capacity_bytes(dim(c.gdn.key_heads), dim(c.gdn.value_heads), 1,
                                                            std::max(columns, 1));
@@ -543,15 +576,238 @@ template <class A>
 void Forward::run_impl(A& a, const ForwardBatch* batch, const CallShape& shape, const FinishShape& finish,
                        Tensor* logits, const ForwardTap* tap) {
     Tensor residual = a.alloc(DType::BF16, {dim(config_.residual_width()), shape.batch * shape.width});
+    const LoopBuffers loop = loop_buffers(a, residual.ne[1]);
     embed_impl(a, batch, residual);
+    // A prompt call whose layers' mixes take the MoE combine (combine_mix_takes) keeps each MoE's outputs, routing
+    // weights, shared output and the injects past its layer's scope (MoeCarry); every layer's MoE then writes them in
+    // place. One predicate for runs and plans, so the plan's workspace holds them.
+    struct CarryScope {
+        MoeCarry& carry;
+        ~CarryScope() { carry = MoeCarry{}; }
+    } carry_scope{carry_};
+    carry_ = MoeCarry{};
+    const std::int32_t T = residual.ne[1];
+    if (eager_chunk_ && tap == nullptr && !config_.lossless && config_.num_hidden_layers > 1 &&
+        combine_mix_takes(parameters_.layers[1].attn_hc, T)) {
+        const std::int32_t H = dim(config_.hidden_size), K = dim(config_.moe.top_k);
+        const std::int32_t SJ = config_.moe.shared_bank ? 1 : 0;
+        carry_.enabled = true;
+        carry_.inject  = a.alloc(DType::FP32, {dim(config_.hc.streams), T});
+        carry_.outputs = a.alloc(DType::BF16, {H, (K + SJ) * T});
+        carry_.weights = a.alloc(DType::FP32, {K, T});
+        carry_.gate    = a.alloc(DType::FP32, {T});
+        if (SJ == 0) { carry_.shared = a.alloc(DType::BF16, {H, T}); }
+    }
+    // A prompt call holds one request (prefill groups and pair calls stay off while an adapter loops): see loop_before.
+    const bool loop_prompt = eager_chunk_ && shape.batch == 1;
+    // --loop-prompt-split: a prompt call skips the later passes' visits (split_state writes their state beside pass 0).
+    struct SplitScope {
+        bool& split;
+        ~SplitScope() { split = false; }
+    } split_scope{split_call_};
+    split_call_ = loop_prompt && tap == nullptr && config_.loop && config_.loop->looping() && config_.loop->prompt_split;
     for (std::uint32_t l = 0; l < config_.num_hidden_layers; ++l) {
+        if (split_call_) {
+            if (config_.loop->visits[l].pass == 0) { layer_impl(a, l, batch, shape, residual, tap); }
+            continue;
+        }
+        loop_before(a, l, residual, loop, loop_prompt);
         layer_impl(a, l, batch, shape, residual, tap);
     }
     finish_impl(a, batch, finish, residual, logits);
 }
 
+bool Forward::combine_mix_takes(const HyperConnectionParameters& p, std::int32_t T) const {
+    // mix_takes_inject's choice of injection rows, and the combine's top-k.
+    if (p.inject && p.inject->policy != p.down.policy) { return false; }
+    return ops::hyper_connection_combine_mix_supported(
+        p.down.weight, p.inject && p.combine ? &p.inject->weight : nullptr, p.up.weight, p.down.policy,
+        dim(config_.hc.streams), dim(config_.hc.rank), T, dim(config_.moe.top_k));
+}
+
+template <class A>
+Forward::LoopBuffers Forward::loop_buffers(A& a, std::int32_t columns) {
+    if (!parameters_.loop) { return {}; }
+    const std::int32_t W = dim(config_.residual_width());
+    return {a.alloc(DType::BF16, {W, columns}), a.alloc(DType::BF16, {W, columns})};
+}
+
+template <class A>
+void Forward::loop_before(A& a, std::uint32_t visit, Tensor& residual, const LoopBuffers& buffers, bool prompt) {
+    if (!parameters_.loop) { return; }
+    const LoopVisitParameters& step = parameters_.loop->visits.at(visit);
+    if (!step.acts()) { return; }
+    const cudaStream_t s          = device_.stream;
+    const ops::LoopStackForm form = parameters_.loop->form;
+    const std::int32_t T = residual.ne[1], W = dim(config_.residual_width());
+    if constexpr (kRuns<A>) {
+        // The anchor (the stack before the core), and the previous pass's output the entry replaces.
+        if (step.anchor || step.entry) {
+            const Tensor& target = step.anchor ? buffers.anchor : buffers.previous;
+            CUDA_CHECK(cudaMemcpyAsync(target.data, residual.data, residual.bytes(), cudaMemcpyDeviceToDevice, s));
+        }
+    }
+    // ops/loop.h: the loop Ops sum a call of more than 64 columns in another order than a narrower one. A decode or
+    // verification call's width is its round's rows together, so it runs slices of at most 64 columns: each column's
+    // bytes are a narrow call's whatever shares the round. A prompt call holds one request, and without
+    // free-cache-resume (the reproducible route) its calls are the cold prefill's: resumes lie on the prefill-chunk
+    // grid (ProgramImpl::resume_grid) and no request is paused for Replay (engine-architecture "Replay"), as for the
+    // other prefill routes whose arithmetic follows the call's width. So it keeps the wide products, in slices of at
+    // most kPromptSlice columns that bound the FP32 delta's workspace ([W, slice]: 32 MiB at 1,024).
+    constexpr std::int32_t kStepSlice = 64, kPromptSlice = 1024;
+    const std::int32_t kSlice = prompt ? kPromptSlice : kStepSlice;
+    for (std::int32_t from = 0; from < T; from += kSlice) {
+        const std::int32_t n = std::min(kSlice, T - from);
+        Tensor x             = residual.slice(1, from, n);
+        const Tensor previous = buffers.previous.slice(1, from, n);
+        if (step.entry) {
+            const LoopStackEntryParameters& e = *step.entry;
+            if constexpr (kRuns<A>) {
+                const Tensor anchor = buffers.anchor.slice(1, from, n);
+                ops::loop_stack_entry(anchor, previous, form, e.state_norm, e.anchor_norm, e.down, e.up, e.state_gate,
+                                      e.mix_gate, x, a, s);
+            } else {
+                plan_scratch(a, ops::loop_stack_entry_workspace_bytes(form, W, e.down.ne[1], n, n));
+            }
+        }
+        if (step.mixer) {
+            const LoopStackMixerParameters& m = *step.mixer;
+            auto scope                        = a.scope();
+            Tensor u     = a.alloc(DType::FP32, {m.down.down.ne[1], n});
+            Tensor stats = a.alloc(DType::FP32, {form.streams * n});
+            if constexpr (kRuns<A>) {
+                ops::loop_stack_mix_project(previous, form.streams, std::span<const ops::LoopMixDown>(&m.down, 1), u,
+                                            stats, s);
+                ops::loop_stack_mix_apply(x, u, 0, m.up, m.kappa, m.gamma, form, a, s);
+            } else {
+                (void)u, (void)stats;
+                plan_scratch(a, ops::loop_stack_mix_apply_workspace_bytes(form, W, n, n));
+            }
+        }
+    }
+}
+
+template <class A>
+void Forward::low_rank(A& a, const Tensor& x, std::span<const LowRankTarget> targets, cudaStream_t s) {
+    // The distinct downs in order (q_proj's query and gate updates share one) and each target's first rank row.
+    std::array<Tensor, ops::kLowRankMaximumDowns> downs{};
+    std::array<std::int32_t, 8> offsets{};
+    std::size_t count = 0;
+    std::int32_t rank = 0;
+    if (targets.size() > offsets.size()) { throw std::logic_error("Qwen4Exp loop: too many low-rank targets"); }
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        if (!targets[i].update->has_value()) { continue; }
+        const Tensor& down = (*targets[i].update)->down;
+        std::size_t j      = 0;
+        std::int32_t first = 0;
+        for (; j < count && downs[j].data != down.data; ++j) { first += downs[j].ne[1]; }
+        if (j == count) {
+            if (count == downs.size()) { throw std::logic_error("Qwen4Exp loop: too many low-rank downs"); }
+            downs[count++] = down;
+            rank += down.ne[1];
+        }
+        offsets[i] = first;
+    }
+    if (count == 0) { return; }
+    // loop_before's slices: 64 columns in decode and verification calls, wide ones in a prompt call.
+    const std::int32_t T = x.ne[1], kSlice = eager_chunk_ ? 1024 : 64;
+    for (std::int32_t from = 0; from < T; from += kSlice) {
+        const std::int32_t n = std::min(kSlice, T - from);
+        auto scope           = a.scope();
+        Tensor u             = a.alloc(DType::FP32, {rank, n});
+        if constexpr (kRuns<A>) {
+            ops::lowrank_project(x.slice(1, from, n), std::span<const Tensor>(downs.data(), count), u, s);
+            // One expansion launch per destination dtype and four targets.
+            std::array<Tensor, 8> slices{};
+            for (const DType dtype : {DType::BF16, DType::FP32}) {
+                std::array<ops::LowRankExpansion, ops::kLowRankMaximumExpansions> list{};
+                std::size_t listed = 0;
+                for (std::size_t i = 0; i < targets.size(); ++i) {
+                    if (!targets[i].update->has_value() || targets[i].destination.dtype != dtype) { continue; }
+                    slices[i]      = targets[i].destination.slice(1, from, n);
+                    list[listed++] = {.rank_offset = offsets[i],
+                                      .up          = (*targets[i].update)->up,
+                                      .gate        = (*targets[i].update)->gate,
+                                      .destination = &slices[i]};
+                    if (listed == list.size()) {
+                        ops::lowrank_expand_add(u, std::span<const ops::LowRankExpansion>(list.data(), listed), s);
+                        listed = 0;
+                    }
+                }
+                if (listed != 0) {
+                    ops::lowrank_expand_add(u, std::span<const ops::LowRankExpansion>(list.data(), listed), s);
+                }
+            }
+        } else {
+            (void)u, (void)s, (void)offsets;
+        }
+    }
+}
+
+template <class A>
+void Forward::split_state(A& a, std::uint32_t visit, const ForwardBatch* batch, const CallShape& shape,
+                          const Tensor& xa, const Tensor* xa_a8) {
+    const LoopConfig& loop    = *config_.loop;
+    const std::uint32_t layer = loop.visits.at(visit).layer;
+    if (layer < loop.core_begin || layer >= loop.core_end) { return; }
+    if constexpr (!kRuns<A>) {
+        // The K/V-only calls allocate on top of the mixer's output (still live in the layer's scope): plan them as
+        // they run. The Gated DeltaNet copies allocate nothing.
+        (void)batch;
+        if (config_.layer_types.at(visit) != MixerKind::Gdn) {
+            for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+                const std::uint32_t later = visit + pass * loop.core_layers();
+                auto scope                = a.scope();
+                (void)attention_impl(a, std::get<AttentionParameters>(parameters_.layers.at(later).mixer), xa, nullptr,
+                                     AttentionShape{.batch   = shape.batch,
+                                                    .width   = shape.width,
+                                                    .kv_only = true,
+                                                    .storage = storage_},
+                                     xa_a8);
+            }
+        }
+    } else {
+        const cudaStream_t s       = device_.stream;
+        const bool gdn             = config_.layer_types.at(visit) == MixerKind::Gdn;
+        const std::uint32_t source = config_.compact_layer_indices.at(visit);
+        if (gdn && batch->host_slots.empty()) { throw std::invalid_argument("Qwen4Exp prompt split: missing host slot"); }
+        // apply_loop's order: the core's pass p visit of a layer lies p core lengths after its pass-0 visit.
+        for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+            const std::uint32_t later  = visit + pass * loop.core_layers();
+            const std::uint32_t target = config_.compact_layer_indices.at(later);
+            if (gdn) {
+                const std::int32_t slot = batch->host_slots[0];
+                const std::pair<Tensor, Tensor> copies[] = {
+                    {state_.gdn->conv_slot(source, slot), state_.gdn->conv_slot(target, slot)},
+                    {state_.gdn->recurrent_slot(source, slot), state_.gdn->recurrent_slot(target, slot)}};
+                for (const auto& [from, to] : copies) {
+                    CUDA_CHECK(cudaMemcpyAsync(to.data, from.data, from.bytes(), cudaMemcpyDeviceToDevice, s));
+                }
+                continue;
+            }
+            auto scope = a.scope();
+            const AttentionCall call{.layer            = kv_.layers.at(target),
+                                     .tails            = state_.qsa_tails.at(target),
+                                     .key_records      = Tensor{},
+                                     .update_tails     = true,
+                                     .kv_only          = true,
+                                     .positions        = batch->positions,
+                                     .rope_positions   = batch->rope_positions,
+                                     .block_start_rope = batch->block_start_rope,
+                                     .slots            = batch->slots,
+                                     .table_rows       = batch->table_rows,
+                                     .batch            = batch->batch,
+                                     .width            = batch->width,
+                                     .context_bound    = batch->context_bound};
+            (void)attention_impl(a, std::get<AttentionParameters>(parameters_.layers.at(later).mixer), xa, &call,
+                                 attention_shape(call), xa_a8);
+        }
+    }
+}
+
 void Forward::run_split(const ForwardBatch& head, const ForwardBatch& tail, Tensor& logits,
                         const Tensor& draft_features, const std::function<void(std::uint32_t)>& at_split) {
+    if (parameters_.loop) { throw std::logic_error("Qwen4Exp forward: a loop adapter runs no pair call"); }
     for (const ForwardBatch* chunk : {&head, &tail}) {
         if (config_.lossless || chunk->batch != 1 || chunk->verify != nullptr || chunk->mtp_chunk != nullptr ||
             chunk->stream || chunk->decode_round || chunk->residual_out.data != nullptr ||
@@ -647,6 +903,7 @@ void Forward::run_joint(std::span<const ForwardBatch> chunks, std::span<const st
                         Tensor& logits, const Tensor& draft_features,
                         const std::function<void(std::size_t, std::uint32_t)>& after) {
     const std::size_t n = chunks.size();
+    if (parameters_.loop) { throw std::logic_error("Qwen4Exp forward: a loop adapter runs no joint call"); }
     if (config_.lossless || n < 2 || n > static_cast<std::size_t>(kMaxCallChunks) || logit_columns.size() != n) {
         throw std::invalid_argument("Qwen4Exp forward: a joint call takes 2 to 16 chunks, each with its logit column");
     }
@@ -793,20 +1050,50 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
             return;
         }
     }
+    // The visit's low-rank updates for its mixer and MoE (Forward::updates_), cleared when the layer ends.
+    struct UpdatesScope {
+        const LoopVisitUpdates*& updates;
+        ~UpdatesScope() { updates = nullptr; }
+    } updates_scope{updates_};
+    const LoopVisitUpdates* const visit_updates =
+        parameters_.loop && parameters_.loop->visits.at(layer).updates ? &*parameters_.loop->visits.at(layer).updates
+                                                                       : nullptr;
     try {
         auto scope = a.scope();
         if (block.ple) { ple_impl(a, *block.ple, residual, batch, shape); }
-        Tensor inject = a.alloc(DType::FP32, {dim(config_.hc.streams), T});
+        Tensor inject = carry_.enabled ? carry_.inject : a.alloc(DType::FP32, {dim(config_.hc.streams), T});
         Tensor xa_a8;
-        Tensor xa     = mix_mixer_input_impl(a, block, residual, inject, xa_a8);
+        Tensor xa;
         if constexpr (kRuns<A>) {
-            if (layer > 0) { capture_hidden(*batch, layer - 1, xa); }
-            if (batch->draft_features.data != nullptr) {
+            if (carry_.pending) {
+                // The previous layer's MoE combine (its moe_impl left it for this mix, which takes it: combine_mix_takes):
+                // formed in the mix's norm, `inject` holding its coefficients until the norm writes this mix's own.
+                carry_.pending = false;
+                const HyperConnectionParameters& p = block.attn_hc;
+                xa                                 = a.alloc(DType::BF16, {dim(config_.hidden_size), T});
+                ops::hyper_connection_combine_mix(carry_.moe, inject, residual, p.norm, p.down.weight,
+                                                  p.inject && p.combine ? &p.inject->weight : nullptr, p.up.weight,
+                                                  p.down.policy, dim(config_.hc.streams), dim(config_.hc.rank),
+                                                  config_.rms_norm_eps, xa, p.combine ? &inject : nullptr, a, device_.stream,
+                                                  hc_routes());
+            } else {
+                xa = mix_mixer_input_impl(a, block, residual, inject, xa_a8);
+            }
+        } else {
+            xa = mix_mixer_input_impl(a, block, residual, inject, xa_a8);
+        }
+        if constexpr (kRuns<A>) {
+            // xa is the output of visit layer - 1 (in a prompt-split call, of the stored layer it stands for).
+            if (layer > 0) { capture_hidden(*batch, tap_visit(layer - 1), xa); }
+            if (batch->draft_features.data != nullptr && layer > 0) {
                 const std::int32_t n = batch->draft_features.ne[1];
-                capture_mixer_input(layer, xa, MixerCapture{batch->draft_features, T - n, 0});
+                capture_mixer_input(tap_visit(layer - 1) + 1, xa, MixerCapture{batch->draft_features, T - n, 0});
             }
         }
+        updates_      = visit_updates;
         Tensor y      = mixer_impl(a, layer, batch, shape, xa, xa_a8.data != nullptr ? &xa_a8 : nullptr);
+        updates_      = nullptr;
+        if (split_call_) { split_state(a, layer, batch, shape, xa, xa_a8.data != nullptr ? &xa_a8 : nullptr); }
         // The attention half's inject, then the MLP half's mix (on its prefill route one Op injects and forms the
         // mix's norm). One fused Op folding the inject into the mixer's reads (candidates §7.3 D6) measured flat
         // (removed 2026-10-28).
@@ -816,9 +1103,14 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
         }
         // YC-01: the last layer's MoE over the trailing columns whose final residuals are read (their logits). The
         // mix stays whole: a layer walk mixes each chunk whole too, and its MoE then takes the same columns.
-        const std::int32_t kept =
-            tap == nullptr && shape.trim_last_layer && layer + 1 == config_.num_hidden_layers ? last_layer_kept(T) : 0;
+        // A visit with low-rank updates (a coda reaching the last layer) keeps its whole MoE: the trimmed call's
+        // reference router and shared expert would run without them.
+        const std::int32_t kept = tap == nullptr && visit_updates == nullptr && shape.trim_last_layer &&
+                                          layer + 1 == config_.num_hidden_layers
+                                      ? last_layer_kept(T)
+                                      : 0;
         Tensor ym;
+        updates_ = visit_updates;
         if (kept > 0) {
             Tensor xm_kept       = xm.slice(1, T - kept, kept);
             Tensor inject_kept   = inject.slice(1, T - kept, kept);
@@ -837,6 +1129,7 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
                 if (!fused_inject) { inject_lane(ym, layer, AblateParameters::Lane::Mlp, inject, residual, s, batch); }
             }
         }
+        updates_ = nullptr;
         if constexpr (kRuns<A>) {
             if (tap != nullptr) {
                 const std::pair<std::vector<Tensor>*, const Tensor*> copies[] = {
@@ -857,7 +1150,7 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
         if (batch->draft_features.data != nullptr) {
             const std::int32_t n = batch->draft_features.ne[1];
             if (n > T) { throw std::invalid_argument("Qwen4Exp forward: DFlash2 features exceed the call"); }
-            capture_draft_features(layer, residual.slice(1, T - n, n), batch->draft_features);
+            capture_draft_features(tap_visit(layer), residual.slice(1, T - n, n), batch->draft_features);
         }
         if (tap != nullptr && tap->residuals != nullptr) {
             Tensor& copy = tap->residuals->at(layer);
@@ -871,14 +1164,18 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
     }
 }
 
-void Forward::capture_hidden(const ForwardBatch& batch, std::uint32_t row, const Tensor& x) {
+void Forward::capture_hidden(const ForwardBatch& batch, std::uint32_t visit, const Tensor& x) {
     if (batch.hidden_columns.empty()) { return; }
+    // A row a stored layer: with a loop adapter a core layer's row is its last visit's (last pass's) output.
+    const std::uint32_t stored = config_.stored_layer(visit);
+    if (config_.visit_of(stored) != visit) { return; }
+    const auto row       = static_cast<std::int32_t>(stored);
     const std::int32_t H = dim(config_.hidden_size);
-    const auto L         = static_cast<std::int32_t>(config_.num_hidden_layers);
+    const auto L         = static_cast<std::int32_t>(config_.stored_layers());
     const auto n         = static_cast<std::int32_t>(batch.hidden_columns.size());
     if (batch.hidden_out.dtype != DType::BF16 || batch.hidden_out.ne[0] != H || batch.hidden_out.ne[1] != L * n ||
         x.dtype != DType::BF16 || x.ne[0] != H || batch.hidden_rows == nullptr ||
-        batch.hidden_rows->size() != config_.num_hidden_layers) {
+        batch.hidden_rows->size() != config_.stored_layers()) {
         throw std::invalid_argument("Qwen4Exp forward: the hidden-state capture does not match the call");
     }
     const std::size_t column_bytes = 2ULL * static_cast<std::size_t>(H);
@@ -1010,7 +1307,8 @@ Tensor Forward::mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch,
                                  .slots            = batch->slots,
                                  .table_rows       = batch->table_rows,
                                  .batch            = batch->batch,
-                                 .width            = batch->width};
+                                 .width            = batch->width,
+                                 .context_bound    = batch->context_bound};
         return attention_impl(a, std::get<AttentionParameters>(block.mixer), xa, &call, attention_shape(call), xa_a8);
     } else {
         (void)batch;
@@ -1436,7 +1734,10 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
     // gdn-conv-fused: a decode call's Q8 projection runs the causal convolution in its epilogue, from
     // the FP32 projection rather than its BF16 rounding. Verification and prefill stay composed.
     const bool decode     = !shape.verify && shape.width <= 1;
-    const bool fused_conv = fast_.gdn_conv_fused && decode && p.projection.weight.qtype == QType::Q8_G32_FP16;
+    // A loop visit's low-rank updates of q/k/v, z, a and b add to the projections' outputs (low_rank): composed.
+    const LoopVisitUpdates* const updates = updates_;
+    const bool fused_conv = fast_.gdn_conv_fused && decode && p.projection.weight.qtype == QType::Q8_G32_FP16 &&
+                            !(updates != nullptr && updates->gdn_input());
     Tensor qkv;
     if (!fused_conv) { qkv = shape.verify ? records.conv.view({C, T}) : a.alloc(DType::BF16, {C, T}); }
     Tensor z  = a.alloc(DType::BF16, {VW, T});
@@ -1542,6 +1843,13 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
     if (control_side) {
         if constexpr (kRuns<A>) { CUDA_CHECK(cudaStreamWaitEvent(s, experts_.shared_events[5], 0)); }
     }
+    if (updates != nullptr && updates->gdn_input()) {
+        const LowRankTarget targets[] = {{&updates->gdn_qkv, qkv},
+                                         {&updates->gdn_z, z},
+                                         {&updates->gdn_a, ab.slice(0, 0, NV)},
+                                         {&updates->gdn_b, ab.slice(0, NV, NV)}};
+        low_rank(a, x, targets, s);
+    }
     // A verification of at most kGdnReplayConvMaxWidth columns evaluates its convolution and gates inside the
     // recurrence (gated_delta_net_replay_record_conv, the same bits as the composed kernels below; design §19.3.38).
     const bool replay_conv = shape.verify && shape.width <= ops::kGdnReplayConvMaxWidth && NK == 16 &&
@@ -1628,7 +1936,9 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
     const Tensor gates = z.view({DV, NV * T});
     const ops::RmsGate gate_kind = g.output_gate == GateActivation::Sigmoid ? ops::RmsGate::Sigmoid : ops::RmsGate::Silu;
     Tensor y = a.alloc(DType::BF16, {H, T});
-    if (!(scan_ != nullptr && eager_chunk_) && p.output.is_ggml() &&
+    // The output projection's low-rank update reads the gated norm's BF16 output: no encoding producer then.
+    const bool output_update = updates != nullptr && updates->gdn_out;
+    if (!output_update && !(scan_ != nullptr && eager_chunk_) && p.output.is_ggml() &&
         ops::ggml_a8_takes_encoded(p.output.ggml, VW, T, dense_routes(), p.output.input_perm, p.output.perm_block)) {
         // --a8-activations: the gated norm writes the output projection's 8-bit columns (no encoding launch; the
         // same words, so the same bits).
@@ -1641,7 +1951,7 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
         }
         return y;
     }
-    if (producer_encodes(p.output, VW, T, dense_routes(), scan_ != nullptr && eager_chunk_)) {
+    if (!output_update && producer_encodes(p.output, VW, T, dense_routes(), scan_ != nullptr && eager_chunk_)) {
         // The gated norm writes the output projection's input encoded (no encoding launch).
         ops::GgmlEncodedColumns encoded = alloc_encoded(a, VW, T);
         if constexpr (kRuns<A>) {
@@ -1659,6 +1969,10 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
         scan_input(normed.view({VW, T}), scan_layer_, ActivationScan::Site::GdnOutput);
     }
     project(normed.view({VW, T}), p.output, y, a, s, dense_routes());
+    if (output_update) {
+        const LowRankTarget targets[] = {{&updates->gdn_out, y}};
+        low_rank(a, normed.view({VW, T}), targets, s);
+    }
     return y;
 }
 
@@ -1693,6 +2007,10 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
     }
     const bool ggml = p.projection.is_ggml() && p.projection.input_perm == nullptr &&
                       (!p.index_projection || (p.index_projection->is_ggml() && p.index_projection->input_perm == nullptr));
+    // A prompt call on the 8-bit dense route reads the BF16 parent's Q8 copy (Parameters' prompt_q8).
+    const LinearParameters& parent = p.prompt_projection && ops::has_route(dense_routes(), ops::LinearRoutes::Q8Int8)
+                                         ? *p.prompt_projection
+                                         : p.projection;
     Tensor qf = q.view({QW, T}), kf = k.view({KW, T}), vf = v.view({KW, T}), iqf = iq.view({IH * ID, T});
     // linear_qsa_group_supported reads its parts' data, which a plan's tensors do not have (with_data).
     const std::array<Tensor, 6> group_parts{with_data(qf),  with_data(gate), with_data(kf),
@@ -1717,26 +2035,27 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
         } else {
             project_ggml_split(x, segments, bounds, parts, ws, s, dense_routes());
         }
-    } else if (!p.index_projection && !p.projection.is_ggml() &&
-               ops::linear_qsa_group_supported(p.projection.weight,
+    } else if (!p.index_projection && !parent.is_ggml() &&
+               ops::linear_qsa_group_supported(parent.weight,
                                                std::array<const Tensor*, 6>{&group_parts[0], &group_parts[1],
                                                                             &group_parts[2], &group_parts[3],
                                                                             &group_parts[4], &group_parts[5]}
                                                    .data(),
-                                               p.projection.policy)) {
+                                               parent.policy)) {
         // The [13952,2560] parent writes its six parts directly (linear's bits), with no [13952,T] intermediate
         // and no split_rows copy (candidates §7 D7: FP4-Local pp32768 / pp65536 +0.7 / +0.6 %, Dense8 flat, 2026-10-28).
         if constexpr (kRuns<A>) {
             Tensor* parts[] = {&qf, &gate, &kf, &vf, &iqf, &ik};
-            ops::linear_qsa_group(x, p.projection.weight, parts, p.projection.policy, ws, s, dense_routes());
+            ops::linear_qsa_group(x, parent.weight, parts, parent.policy, ws, s, dense_routes());
         } else {
-            // linear_qsa_group's workspace is linear's for the parent problem.
-            plan_scratch(ws, ops::linear_workspace_capacity_bytes(p.projection.weight.qtype, p.projection.weight.n,
-                                                                  p.projection.weight.k, p.projection.policy, T, T));
+            // linear_qsa_group's workspace is linear's for the parent problem (with the route's encoded activations).
+            plan_scratch(ws, ops::linear_workspace_capacity_bytes(parent.weight.qtype, parent.weight.n,
+                                                                  parent.weight.k, parent.policy, T, T,
+                                                                  dense_routes()));
         }
     } else {
         Tensor projected = ws.alloc(DType::BF16, {2 * QW + 2 * KW + (p.index_projection ? 0 : index_rows), T});
-        project(x, p.projection, projected, ws, s, dense_routes());
+        project(x, parent, projected, ws, s, dense_routes());
         if (p.index_projection) {
             Tensor indexed = ws.alloc(DType::BF16, {index_rows, T});
             project(x, *p.index_projection, indexed, ws, s);
@@ -1750,6 +2069,13 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
             Tensor* parts[] = {&qf, &gate, &kf, &vf, &iqf, &ik};
             ops::split_rows(projected, parts, s);
         }
+    }
+    // A loop visit's low-rank updates of q (its query and gate parents' rows), k and v, before the norms and RoPE.
+    const LoopVisitUpdates* const updates = updates_;
+    if (updates != nullptr && (updates->query || updates->key || updates->value)) {
+        const LowRankTarget targets[] = {
+            {&updates->query, qf}, {&updates->query_gate, gate}, {&updates->key, kf}, {&updates->value, vf}};
+        low_rank(ws, x, targets, s);
     }
     // The vector-quantized storages' exact window is addressed by the sequences' state slots.
     ops::QsaKVLayer layer;
@@ -1767,7 +2093,8 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
                                   .block_start_rope = call->block_start_rope,
                                   .batch            = call->batch,
                                   .width            = call->width,
-                                  .update_tails     = call->update_tails};
+                                  .update_tails     = call->update_tails,
+                                  .context_bound    = call->context_bound};
     }
     const std::int32_t KVH          = dim(a.kv_heads);
     const ops::QsaGeometry geometry = qsa_geometry(config_);
@@ -1847,7 +2174,9 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
     // (candidates §7.3 D7) measured flat (removed 2026-10-28).
     Tensor gated = out.view({QW, T});
     Tensor y     = ws.alloc(DType::BF16, {H, T});
-    if (producer_encodes(p.output, QW, T, dense_routes(), scan_ != nullptr && eager_chunk_)) {
+    // The output projection's low-rank update reads the gated BF16 output: no encoding producer then.
+    const bool output_update = updates != nullptr && updates->output;
+    if (!output_update && producer_encodes(p.output, QW, T, dense_routes(), scan_ != nullptr && eager_chunk_)) {
         // The gate writes the output projection's input encoded (no encoding launch).
         ops::GgmlEncodedColumns encoded = alloc_encoded(ws, QW, T);
         if constexpr (kRuns<A>) {
@@ -1862,6 +2191,10 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
         scan_input(gated, scan_layer_, ActivationScan::Site::QsaOutput);
     }
     project(gated, p.output, y, ws, s, dense_routes());
+    if (output_update) {
+        const LowRankTarget targets[] = {{&updates->output, y}};
+        low_rank(ws, gated, targets, s);
+    }
     return y;
 }
 
@@ -1873,6 +2206,10 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     const cudaStream_t s = device_.stream;
     const auto& m        = config_.moe;
     const std::int32_t T = x.ne[1], H = dim(config_.hidden_size), E = dim(m.experts), K = dim(m.top_k);
+    const LoopVisitUpdates* const updates = updates_; // a loop visit's low-rank updates (the router's, the shared expert's)
+    if (updates != nullptr && updates->shared() && p.shared_bank != nullptr) {
+        throw std::logic_error("Qwen4Exp MoE: a shared expert bank takes no low-rank updates (the loader refuses them)");
+    }
     // A joint call's chunks (CallChunks: a pair call's two, a prefill group's one a lane): the router and the shared
     // expert pick their routes by the columns they are given, so each chunk's run on their own, as that chunk's own
     // call runs them; the routed experts run over every column.
@@ -1892,7 +2229,11 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
         call_chunks = {{0, T}};
     }
     Tensor logits = a.alloc(DType::FP32, {E + 1, T});
-    ops::MoeRouting routing{a.alloc(DType::I32, {K, T}), a.alloc(DType::FP32, {K, T}), a.alloc(DType::FP32, {T})};
+    // A prompt call's carried buffers (MoeCarry): this layer's combine inject is the call's persistent one.
+    const bool carried = carry_.enabled && inject != nullptr && residual != nullptr && inject->data == carry_.inject.data &&
+                         chunks.count == 0 && trimmed.shared == nullptr && trimmed.routes == nullptr && T == carry_.inject.ne[1];
+    ops::MoeRouting routing{a.alloc(DType::I32, {K, T}), carried ? carry_.weights : a.alloc(DType::FP32, {K, T}),
+                            carried ? carry_.gate : a.alloc(DType::FP32, {T})};
     // The route log holds the call's last `logged` columns: all of them (written by the dispatch), or
     // the trailing ones (a layer walk's grouped call logs its last chunk), copied from the routing.
     const std::int32_t logged = route_columns < 0 ? T : std::min(route_columns, T);
@@ -1903,7 +2244,7 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
             if (route_skipped < 0 || static_cast<std::size_t>(K) * (logged + route_skipped) > experts_.route_stride) {
                 throw std::invalid_argument("Qwen4Exp MoE: route log is too small for this call");
             }
-            std::int32_t* log = experts_.route_log + layer * experts_.route_stride;
+            std::int32_t* log = experts_.route_log + config_.stored_layer(layer) * experts_.route_stride;
             if (route_skipped > 0) {
                 // A trimmed last layer's skipped columns route nowhere (the residency skips ids past its experts).
                 CUDA_CHECK(
@@ -1975,8 +2316,8 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
         source.split_events[0] = experts_.split_events[0];
         source.split_events[1] = experts_.split_events[1];
         if (experts_.landing != nullptr) {
-            source.landing       = experts_.landing + static_cast<std::size_t>(layer) * experts_.landing_slots;
-            source.landed        = experts_.landed + static_cast<std::size_t>(layer) * experts_.landing_slots;
+            source.landing       = experts_.landing + static_cast<std::size_t>(config_.stored_layer(layer)) * experts_.landing_slots;
+            source.landed        = experts_.landed + static_cast<std::size_t>(config_.stored_layer(layer)) * experts_.landing_slots;
             source.landing_slots = experts_.landing_slots;
         }
     }
@@ -2081,7 +2422,7 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
         source.shared_expert = E;
         source.shared_record = reinterpret_cast<const std::uint8_t*>(p.shared_bank->planes.device_records);
     }
-    Tensor outputs = a.alloc(DType::BF16, {H, (K + SJ) * T});
+    Tensor outputs = carried ? carry_.outputs : a.alloc(DType::BF16, {H, (K + SJ) * T});
     const std::int32_t max_jobs = std::min(E, K * T) + SJ;
     // The bank's wide route (expert_wide_a16, the plan's too) and narrow route.
     source.wide_a16   = expert_wide_a16(p);
@@ -2106,18 +2447,37 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     // The dense shared expert's product and output (over its input), and the trailing T columns the combine reads; a
     // shared job's output is the call's last T columns.
     Tensor product    = shared_job ? Tensor{} : a.alloc(DType::BF16, {I, SW});
-    Tensor shared_all = shared_job ? Tensor{} : a.alloc(DType::BF16, {H, SW});
+    Tensor shared_all = shared_job ? Tensor{} : carried && SW == T ? carry_.shared : a.alloc(DType::BF16, {H, SW});
     Tensor shared     = shared_job ? outputs.slice(1, K * T, T) : shared_all.slice(1, SW - T, T);
     // Each call of the dense shared expert as that call alone runs it: every gate/up projection, then every down.
+    // A loop visit's low-rank updates of the shared expert: its gate and up project to BF16, take their updates, then
+    // SiLU(gate) * up; its down takes its own after the projection.
+    const bool shared_updates = updates != nullptr && updates->shared();
     const auto run_shared = [&](cudaStream_t stream) {
         for (const auto [from, n] : shared_chunks) {
             Tensor product_chunk = product.slice(1, from, n);
+            if (shared_updates) {
+                auto scope = a.scope();
+                Tensor gate_up = a.alloc(DType::BF16, {2 * I, n});
+                project(sx.slice(1, from, n), p.shared_gate_up, gate_up, a, stream, dense_routes());
+                const LowRankTarget targets[] = {{&updates->shared_gate, gate_up.slice(0, 0, I)},
+                                                 {&updates->shared_up, gate_up.slice(0, I, I)}};
+                low_rank(a, sx.slice(1, from, n), targets, stream);
+                if constexpr (kRuns<A>) {
+                    ops::silu_mul(gate_up.slice(0, 0, I), gate_up.slice(0, I, I), product_chunk, stream);
+                }
+                continue;
+            }
             shared_swiglu(sx.slice(1, from, n), p.shared_gate_up, product_chunk, a, stream, dense_routes());
         }
         if constexpr (kRuns<A>) { scan_input(product, layer, ActivationScan::Site::SharedDown); }
         for (const auto [from, n] : shared_chunks) {
             Tensor shared_chunk = shared_all.slice(1, from, n);
             project(product.slice(1, from, n), p.shared_down, shared_chunk, a, stream, dense_routes());
+            if (shared_updates) {
+                const LowRankTarget targets[] = {{&updates->shared_down, shared_chunk}};
+                low_rank(a, product.slice(1, from, n), targets, stream);
+            }
         }
     };
     // The shared expert runs while the host computes the CPU-served misses, and in decode and
@@ -2137,7 +2497,8 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     // has one) on the side stream at once, beside the router and the route's plan (a nearly idle device), instead of
     // after the plan beside the routed experts. Its scoped workspace lies past every buffer this call allocated, and
     // this stream allocates nothing until the join.
-    shared_early = side && !shared_job && experts_.shared_early && scan_ == nullptr;
+    // Not on a loop visit with low-rank updates: the router's update allocates on this stream after the fork.
+    shared_early = side && !shared_job && experts_.shared_early && scan_ == nullptr && updates == nullptr;
     if (early || shared_early) {
         CUDA_CHECK(cudaEventRecord(experts_.shared_events[2], s));
         CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[2], 0));
@@ -2156,6 +2517,10 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
         // A plan routes the copy-ahead's guess wherever the call may be gated (CallShape::may_gate): run mode
         // allocates its routing below when the stream's gated call reads it ahead.
         (void)log_tail, (void)logged, (void)route_plans, (void)streamed_chunk, (void)side;
+        if (updates != nullptr && updates->router) {
+            const LowRankTarget targets[] = {{&updates->router, logits}};
+            low_rank(a, x, targets, s); // its workspace (run mode adds into the logits above)
+        }
         if (shape.may_gate && layer + 1 < config_.num_hidden_layers) {
             ops::MoeRouting guess{a.alloc(DType::I32, {K, T}), a.alloc(DType::FP32, {K, T}), a.alloc(DType::FP32, {T})};
             (void)guess;
@@ -2188,6 +2553,12 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
         for (const auto [from, n] : call_chunks) {
             if (n > 0) { route(x, logits, from, n); }
         }
+    }
+    if (updates != nullptr && updates->router) {
+        // A loop visit's low-rank update of the router: its expert logits (not the shared gate's row), FP32.
+        if (R > 0 || chunks.count != 0) { throw std::logic_error("Qwen4Exp MoE: a loop visit's MoE is never trimmed or joint"); }
+        const LowRankTarget targets[] = {{&updates->router, logits.slice(0, 0, E)}};
+        low_rank(a, x, targets, s);
     }
     if (!route_plans) {
         ops::moe_route_dispatch(logits, K, routing, dispatch, route_log, s, ops::RouterLogits::kFp32, shared_job);
@@ -2285,6 +2656,9 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
             split.max_job_columns = channel.max_job_columns;
             split.narrow_a16      = channel.narrow_a16;
             split.ggml_a8         = channel.ggml_a8;
+            // The service's expert geometry: without it the split channel kept Flash-Next's, and moe_experts refused
+            // Qwen4-35B-A3B's first split call (an offloaded NVFP4 35B failed every prompt the split took, 2026-12-06).
+            split.shape           = channel.shape;
             // 4,096 stays the assisted share ramp's end; a wider gated call keeps no assisted share (split_keep_columns).
             split.max_columns     = std::max(T, ops::offloaded_moe::kMaxCpuCallColumns);
             split.pcie_divisor    = 0;
@@ -2386,6 +2760,14 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
             }
             if (const ops::DirectionCut cut = ablate_cut(layer, AblateParameters::Lane::Mlp, batch); cut.active()) {
                 ops::moe_combine_cut_inject(routed, routing, shared, cut, *inject, *residual, s);
+            } else if (carried && layer + 1 < config_.num_hidden_layers && batch != nullptr &&
+                       batch->draft_features.data == nullptr && !parameters_.layers[layer + 1].ple &&
+                       routing.mask.valid == nullptr && !loop_step_at(layer + 1) &&
+                       combine_mix_takes(parameters_.layers[layer + 1].attn_hc, T)) {
+                // The next layer's mix forms the combine (layer_impl; nothing reads the residual before it: not a
+                // visit whose loop step reads or rewrites the stack first, loop_before).
+                carry_.moe     = ops::MoeCombinePending{routed, routing.weights, routing.shared_gate, shared};
+                carry_.pending = true;
             } else {
                 ops::moe_combine_inject(routed, routing, shared, *inject, *residual, s);
             }

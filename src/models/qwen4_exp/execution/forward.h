@@ -14,6 +14,7 @@
 #include "models/qwen4_exp/execution/parameters.h"
 #include "models/qwen4_exp/execution/activation_scan.h"
 #include "models/qwen4_exp/execution/fast_path_flags.h"
+#include "infernix/ops/hyper_connection.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "infernix/ops/qsa.h"
 #include "infernix/ops/rope.h"
@@ -237,7 +238,8 @@ struct ForwardBatch {
     // A prompt's hidden states (ScoreOptions::prompt_hidden_states; --dynamic-ablation's gate probes): for each call
     // column hidden_columns[c] (ascending, inside the call), the call writes layer L + 1's mixer input into hidden_out's
     // column c * layers + L and the last layer's MoE input into column c * layers + layers - 1 (BF16 [H, layers * n]),
-    // counting each row it writes in (*hidden_rows)[L]. Empty: none.
+    // counting each row it writes in (*hidden_rows)[L]. `layers` and L count stored layers: with a loop adapter a core
+    // layer's row is its last pass's output (TextConfig::visit_of). Empty: none.
     Tensor hidden_out;
     std::span<const std::int32_t> hidden_columns;
     std::vector<std::uint8_t>* hidden_rows    = nullptr;
@@ -271,6 +273,10 @@ struct ForwardBatch {
     // Forward::last_layer_kept(T) columns only. The other columns' final residuals keep the attention half alone and
     // are not read; the layer's route log holds -1 for them.
     bool trim_last_layer = false;
+    // An eager prompt call's bound on every column's position + 1 (ops::QsaBatch::context_bound), from the host's own
+    // staged positions: it sizes the QSA selection's score rows. 0 (decode and verification rounds, which CUDA Graphs
+    // replay with new positions, and every call that does not know it): the max_context bound.
+    std::int32_t context_bound = 0;
 };
 
 // One call of the MTP drafter (design §11.2). Cell c of a sequence pairs a residual at position c
@@ -480,7 +486,8 @@ public:
     }
     // ForwardBatch::hidden_out: each column batch.hidden_columns[c] of `x` (BF16 [H, T]) into hidden_out's column
     // c * layers + row.
-    void capture_hidden(const ForwardBatch& batch, std::uint32_t row, const Tensor& x);
+    // The output of visit `visit` into its stored layer's row, when it is that layer's last visit.
+    void capture_hidden(const ForwardBatch& batch, std::uint32_t visit, const Tensor& x);
 
     // Runs the MTP drafter (requires MTP parameters and state).
     void run_mtp(const MtpCall& call);
@@ -574,6 +581,46 @@ private:
                                            const CallShape& tail_shape, Tensor& logits, const Tensor& draft_features,
                                            const std::function<void(std::uint32_t)>* at_split);
     template <class A> void embed_impl(A& a, const ForwardBatch* batch, Tensor& residual);
+    // --loop-adapter (Parameters::loop): the anchor and the previous pass's output over a call's columns (empty without
+    // a loop), and the loop's steps before visit `visit` (LoopVisitParameters) on the call's residual. The stack Ops
+    // run in slices of at most ops' 64 columns, so a column's bytes do not depend on its call's width.
+    struct LoopBuffers {
+        Tensor anchor, previous;
+    };
+    template <class A> LoopBuffers loop_buffers(A& a, std::int32_t columns);
+    template <class A>
+    void loop_before(A& a, std::uint32_t visit, Tensor& residual, const LoopBuffers& buffers, bool prompt);
+    // Whether visit `visit` starts with a loop step (loop_before: the anchor's copy, the entry or a mixer).
+    [[nodiscard]] bool loop_step_at(std::uint32_t visit) const {
+        return parameters_.loop && parameters_.loop->visits.at(visit).acts();
+    }
+    // --loop-prompt-split (LoopConfig::prompt_split): a prompt call runs the prelude, the core's pass 0 and the coda.
+    // After a pass-0 core visit's mixer, split_state gives its layer's later visits that pass's state: an attention
+    // visit writes its K/V and index keys from the same input (its weights are the stored layer's), a Gated DeltaNet
+    // visit copies the convolution and recurrent states of the call's slot. The later passes then hold what the
+    // reference's later prompt passes compute with their bridges off (entered from the anchor, no mixers).
+    template <class A>
+    void split_state(A& a, std::uint32_t visit, const ForwardBatch* batch, const CallShape& shape, const Tensor& xa,
+                     const Tensor* xa_a8);
+    // In such a call a pass-0 core visit's output stands for its stored layer's: the visit the drafter taps and the
+    // hidden-state rows know it by (its layer's last visit), else `visit` itself.
+    [[nodiscard]] std::uint32_t tap_visit(std::uint32_t visit) const noexcept {
+        if (!split_call_) { return visit; }
+        const LoopConfig& loop = *config_.loop;
+        const LoopVisit& v     = loop.visits[visit];
+        return v.layer >= loop.core_begin && v.layer < loop.core_end ? loop.visit_of(v.layer) : visit;
+    }
+    // A loop visit's low-rank updates of its projections (LoopVisitUpdates; Flash-Next's adapters): each target's
+    // update of input x (BF16 [K, T] contiguous) added into its destination (the projection's output, BF16 or the
+    // router's FP32 logits, over x's columns). Targets that share a down share its rank rows. Decode and verification
+    // calls run slices of at most 64 columns (ops/loop.h), so a column's bytes do not depend on its round's width; a
+    // prompt call runs wide slices (the loop's prompt rule, loop_before).
+    struct LowRankTarget {
+        const std::optional<LoopLowRank>* update;
+        Tensor destination;
+    };
+    template <class A>
+    void low_rank(A& a, const Tensor& x, std::span<const LowRankTarget> targets, cudaStream_t s);
     template <class A> void layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
                                        Tensor& residual, const ForwardTap* tap);
     template <class A> void layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
@@ -696,6 +743,7 @@ private:
         const Tensor& slots;
         const Tensor& table_rows;
         std::int32_t batch = 0, width = 0;
+        std::int32_t context_bound = 0; // ForwardBatch::context_bound
     };
     // moe_impl: `route_columns` >= 0: a layer walk's grouped call, whose route log keeps its last that many
     // columns. With inject and residual, the output is injected into the residual streams (and not
@@ -732,6 +780,27 @@ private:
     std::unique_ptr<ActivationScan> scan_;
     std::uint32_t scan_layer_ = 0;
     bool eager_chunk_ = false;
+    // The call runs its loop's core once (LoopConfig::prompt_split on a prompt call): see split_state and tap_visit.
+    bool split_call_ = false;
+    // The low-rank updates of the visit whose mixer and MoE layer_impl runs (LoopVisitParameters::updates), else null:
+    // set around those two calls only, so the MTP block's attention after the last layer never reads them.
+    const LoopVisitUpdates* updates_ = nullptr;
+    // A prompt call's MoE combine left for the next layer's attention mix (ops::hyper_connection_combine_mix), which
+    // folds it into its norm: the residual streams are read and written once. The buffers live for the whole
+    // Forward::run_impl call (beyond a layer's workspace scope) and each layer's MoE writes its outputs into them in
+    // place; `enabled` only inside that call. A layer defers its combine only where the next layer's mix takes it
+    // (combine_mix_takes) and nothing reads the residual between; otherwise it combines at once (moe_combine_inject).
+    struct MoeCarry {
+        bool enabled = false;
+        bool pending = false;
+        Tensor inject;                // FP32 [S, T]: every layer's inject coefficients (the pending ones are read first)
+        Tensor outputs;               // BF16 [H, (top_k + shared job) * T]
+        Tensor weights;               // FP32 [top_k, T]
+        Tensor gate;                  // FP32 [T]
+        Tensor shared;                // BF16 [H, T]: the dense shared expert's output (unused with a shared job)
+        ops::MoeCombinePending moe;   // the deferred combine's operands
+    } carry_;
+    [[nodiscard]] bool combine_mix_takes(const HyperConnectionParameters& p, std::int32_t T) const;
     const std::uint8_t* lane_cut_device_ = nullptr; // set_lane_cut
     const std::uint8_t* lane_cut_host_   = nullptr;
     CutCall cut_call_                    = CutCall::Always;
