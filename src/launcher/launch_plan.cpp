@@ -22,6 +22,7 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
         std::vector<std::string> warnings;
         const std::optional<std::string> alias = flag_value(command.args, "--model-id");
         const std::vector<std::string> removed = strip_managed_flags(command.args, takes);
+        complete_former_switches(command.args); // NInfer's and earlier releases' bare --tolerant-tool-calls meant on
         if (!removed.empty()) {
             std::string list;
             for (const std::string& flag : removed) { list += (list.empty() ? "" : ", ") + flag; }
@@ -280,8 +281,21 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     needs("--ngram-native-sessions", "--ngram-archive-mib", set("--ngram-archive-mib"));
     needs("--request-log-max-mib", "--request-log-jsonl", set("--request-log-jsonl"));
     needs("--request-log-keep", "--request-log-max-mib", set("--request-log-max-mib"));
-    if (flag_value(args, "--dynamic-ablation").value_or("") == "on" && !has_flag(args, "--ablate")) {
-        warnings.push_back("--dynamic-ablation on needs --ablate");
+    if (flag_value(args, "--dynamic-ablation").value_or("") == "on") {
+        if (const std::optional<std::string> sidecar = flag_value(args, "--ablate")) {
+            // A sidecar of the library says whether it carries a gate; one outside it is checked at load.
+            const std::filesystem::path wanted = utf8_path(*sidecar);
+            std::lock_guard lock(library_mutex_);
+            for (const ScannedSidecar& known : library_.sidecars) {
+                std::error_code error;
+                if (!known.gated && std::filesystem::equivalent(known.path, wanted, error)) {
+                    warnings.push_back("--dynamic-ablation on needs a sidecar with a gate: " + known.name +
+                                       " has none (the Ablation page writes one with Include the refusal gate)");
+                }
+            }
+        } else {
+            warnings.push_back("--dynamic-ablation on needs --ablate");
+        }
     }
     if (flag_value(args, "--vision-offload").value_or("") == "on" && !has_flag(args, "--vision")) {
         warnings.push_back("--vision-offload on needs --vision");
@@ -298,8 +312,12 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     if (!model.missing_files.empty()) {
         warnings.push_back("missing or incomplete parts: " + std::to_string(model.missing_files.size()));
     }
-    if (model.native_context != 0 && context_length(args) > model.native_context &&
-        !has_flag(args, "--rope-yarn-factor")) {
+    // infernix-serve serves at most 1,048,576 positions: a native context of that many (Qwen4-35B-A3B) leaves YaRN
+    // nothing to add.
+    if (model.native_context >= 1048576 && context_length(args) > 1048576) {
+        warnings.push_back("--max-context is beyond the 1,048,576 positions infernix-serve serves");
+    } else if (model.native_context != 0 && context_length(args) > model.native_context &&
+               !has_flag(args, "--rope-yarn-factor")) {
         warnings.push_back("--max-context is beyond the model's native " + std::to_string(model.native_context) +
                            " tokens: add --rope-yarn-factor");
     }

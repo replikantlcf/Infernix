@@ -7,6 +7,7 @@
 #include "core/paged_kv_cache.h"
 #include "core/startup.h"
 
+#include "core/vmm_arena.h"
 #include "core/vram_budget.h"
 #include "models/load_options.h"
 #include "models/qwen3_5/execution/vision_tower.h"
@@ -141,16 +142,22 @@ models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options, 
 // pools' chunk slack, and the largest --max-context whose device plan still leaves the expert cache
 // room (the check passes) with the other options as given. An explicit KV capacity equal to
 // --max-context (infernix-serve's default without the prefix cache) follows the context. `adapter` is the device
-// memory beside the dense weights (an --ablate sidecar's direction), counted as a start counts it. Resident experts
-// have no expert cache: the plan reports none (null), as the start sizes none.
+// memory beside the dense weights (an --ablate sidecar's direction, a --loop-adapter's operands), counted as a start
+// counts it. `elastic`: the expert cache's pool is elastic, so the reserve and headroom are an elastic pool's, as the
+// start's check and the Program's frames take them. Resident experts have no expert cache: the plan reports none
+// (null), as the start sizes none.
+std::uint64_t resident_vision_window(const models::qwen4_exp::LoadPlan& plan, std::uint32_t max_context);
+
 void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
-                        const models::qwen4_exp::ProgramOptions& program_options, const models::qwen4_exp::Config& config,
-                        std::uint32_t public_tokens, std::uint64_t dense, std::uint64_t adapter, const VramSnapshot& before,
+                        const models::qwen4_exp::ProgramOptions& program_options, const models::qwen4_exp::LoadPlan& load,
+                        std::uint64_t dense, std::uint64_t adapter, bool elastic, const VramSnapshot& before,
                         const std::string& label) {
+    const models::qwen4_exp::Config& config = load.config();
+    const std::uint32_t public_tokens       = load.public_token_count();
     const auto device_plan = models::qwen4_exp::Program::plan_device(program_options, config, public_tokens);
     const ExpertVramCheck check =
         size_expert_vram(options, label, before, dense + adapter + device_plan.fixed_bytes(),
-                         device_plan.graph_bound, device_plan.expert_frame_bytes, device_plan.max_frames,
+                         device_plan.graph_bound, device_plan.expert_frame_bytes, device_plan.max_frames, elastic,
                          device_contributors(dense, device_plan));
     const std::uint32_t slack = expert_offload::pool_slack_frames(
         config.text.expert_frame_pools, expert_offload::ExpertResidency::kChunkBytes, device_plan.expert_frame_bytes);
@@ -182,9 +189,11 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
         models::qwen4_exp::ProgramOptions trial = program_options;
         trial.max_context                       = context;
         if (kv_follows) { trial.kv_capacity_tokens = context; }
+        // A resident Program's vision window grows with the context below 32,768 tokens, as the start sizes it.
+        if (program_options.resident_experts) { trial.resident_vision_window_bytes = resident_vision_window(load, context); }
         const auto trial_plan = models::qwen4_exp::Program::plan_device(trial, config, public_tokens);
         return size_expert_vram(options, label, before, dense + adapter + trial_plan.fixed_bytes(),
-                                trial_plan.graph_bound, trial_plan.expert_frame_bytes, trial_plan.max_frames, {})
+                                trial_plan.graph_bound, trial_plan.expert_frame_bytes, trial_plan.max_frames, elastic, {})
             .refusal.empty();
     });
 }
@@ -381,11 +390,20 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     if (resident_experts) { plan = models::qwen4_exp::plan_load(reader, qwen4_load(false, true)); }
     // W4A4 prompt calls at Qwen4-35B-A3B's 2,048 x 512 (--expert-a4-activations) have the GPU's routes only: the CPU
     // engine that serves an offloaded bank's misses computes W4A4 at Flash-Next's 2,560 x 640 alone.
-    if (const auto& moe = plan.config().text.moe;
-        !resident_experts && (moe.a4_prompts || (!moe.a16_experts && plan.config().text.hidden_size != 2560))) {
+    if (const auto& moe = plan.config().text.moe; !resident_experts && moe.a4_prompts) {
         throw std::invalid_argument("--expert-a4-activations runs Qwen4-35B-A3B's prompt experts W4A4 on resident banks only: "
                                     "drop the offload option (--expert-csf, --expert-stripe, --expert-ram-mib, "
                                     "--expert-tail-skip) or free the VRAM their 18 GB need");
+    }
+    // Banks W4A4 by their checkpoint (activation scales that are not optional) at a hidden size other than Flash-Next's
+    // need the same resident routes, whatever the options asked.
+    if (const auto& moe = plan.config().text.moe;
+        !resident_experts && !moe.a16_experts && plan.config().text.hidden_size != 2560) {
+        throw std::invalid_argument(
+            "this artifact's routed experts are W4A4 by their checkpoint (activation scales that are not optional), "
+            "which run at Qwen4-35B-A3B's 2,048 x 512 on resident banks only, and they were not made resident: drop the "
+            "offload option (--expert-csf, --expert-stripe, --expert-ram-mib, --expert-tail-skip) or free the VRAM "
+            "the experts need, or run them on 16-bit activations (--a16-activations), which offloaded banks serve");
     }
     // The default prefill chunk (EngineOptions::prefill_chunk 0, by residency). Offloaded experts stream each call's
     // experts over the link, so wide calls pay (16,384; normalize_engine_options records the measurement). Resident
@@ -625,6 +643,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     // Parameters allocate them before the frames).
     const std::uint64_t adapter = (plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0) +
                                   (plan.loop() != nullptr ? plan.loop()->device_bytes() : 0);
+    // An offloaded start's expert cache is elastic on a VMM-capable device with the VRAM monitor on (ExpertResidency's
+    // arena; the Program's expert_frame_demand): its frames take the elastic pool's graph reserve and display headroom,
+    // and the exclusive layout's estimate, the VRAM check and the plan take the same.
+    const bool elastic_frames =
+        !resident_experts && program_options.vram_monitor && VmmArena::supported(device.device);
 
     // ---- The RAM plan: the experts, then the n-gram table, then the prefix cache's Host tier ----
     // --expert-ram-layout full: every expert keeps a RAM copy (full mode) whenever the ledger allows; an explicit
@@ -643,13 +666,17 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         const auto estimate = models::qwen4_exp::Program::plan_device(program_options, plan.config(), plan.public_token_count());
         expert_offload::VramDemand frames_demand;
         frames_demand.headroom    = options.vram_headroom_bytes;
-        frames_demand.elastic     = true;
+        frames_demand.elastic     = elastic_frames;
         frames_demand.graphs      = estimate.graph_bound;
         frames_demand.fixed       = dense + adapter + estimate.fixed_bytes();
         frames_demand.frame_bytes = estimate.expert_frame_bytes;
         frames_demand.max_frames  = estimate.max_frames;
         const auto sizing           = expert_offload::size_expert_frames(vram->query(), frames_demand);
-        const std::uint64_t frames  = sizing.frames;
+        // The Program's frames: the sizing less its pools' chunk slack.
+        const std::uint32_t slack   = expert_offload::pool_slack_frames(plan.config().text.expert_frame_pools,
+                                                                      expert_offload::ExpertResidency::kChunkBytes,
+                                                                      estimate.expert_frame_bytes);
+        const std::uint64_t frames  = sizing.frames > slack ? sizing.frames - slack : 0U;
         const std::uint64_t keys    = static_cast<std::uint64_t>(plan.config().text.stored_layers()) * plan.config().text.moe.experts;
         // A quarter of the frames is the loan; the shadows also cover the copies decode's swaps hold at that moment
         // (a quarter alone left IQ3_S ~570 loan victims a request without a copy: 2026-10-27, x2_iq3_dec8k), so 5/16.
@@ -785,7 +812,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     const ExpertRamPlan ram = plan_expert_ram(options, demand, snapshot);
     if (!plan_only) { reserve_expert_working_set(options, ram.demand); }
     const bool tier         = ram.tier;
-    if (tier) { plan = models::qwen4_exp::plan_load(reader, qwen4_load(true)); }
+    if (tier) {
+        plan = models::qwen4_exp::plan_load(reader, qwen4_load(true));
+        // The gate lived in the replaced plan's sidecar: this plan's holds the same one.
+        if (program_options.ablation_gate != nullptr) { program_options.ablation_gate = &*plan.ablate()->sidecar.gate; }
+    }
     plan.set_host_reserve(options.ram_free_bytes, demand.later_pinned);
     program_options.ngram_in_ram = ngram_in_ram;
     if (!options.expert_stripe_path.empty()) {
@@ -855,7 +886,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
 
     // --max-context auto (resident experts only; design §16 row 2): the largest context whose KV pool, shared by the
     // lanes so one request may fill it, fits beside the weights, the Program's other allocations, the graph reserve and
-    // the headroom, up to the model's positions (more with --rope-yarn-factor) and an explicit --kv-capacity. Offloaded
+    // the headroom, up to the model's positions (context_ceiling) and an explicit --kv-capacity. Offloaded
     // experts size their cache from what the fixed allocations leave, so they keep refusing it.
     if (options.max_context_auto) {
         if (!resident_experts) {
@@ -875,7 +906,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
             trial.resident_vision_window_bytes      = resident_vision_window(plan, context);
             const auto trial_plan = models::qwen4_exp::Program::plan_device(trial, plan.config(), plan.public_token_count());
             return size_expert_vram(options, label, reading, dense + adapter + trial_plan.fixed_bytes(),
-                                    trial_plan.graph_bound, 0, 0, device_contributors(dense, trial_plan))
+                                    trial_plan.graph_bound, 0, 0, false, device_contributors(dense, trial_plan))
                 .refusal.empty();
         };
         const auto found = largest_fitting_context(upper, std::min(options.max_context == 0 ? upper : options.max_context, upper), fits);
@@ -884,13 +915,16 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         program_options.max_context                  = *found;
         program_options.kv_capacity_tokens           = explicit_kv ? options.kv_capacity.explicit_tokens : *found;
         program_options.resident_vision_window_bytes = resident_vision_window(plan, *found);
+        // At the ceiling: the native positions (Qwen4-35B-A3B's 1,048,576 already are the engine's most, which no
+        // YaRN factor raises) or the ones a YaRN factor adds to a shorter native context.
+        const auto& text       = plan.config().text;
+        const auto ceiling     = text.context_ceiling();
+        const char* at_ceiling = text.max_position_embeddings < ceiling ? "the positions --rope-yarn-factor allows"
+                                 : ceiling < 1048576 ? "the model's native context (more needs --rope-yarn-factor)"
+                                                     : "the model's native context";
         report(options, DiagnosticLevel::Info,
                "--max-context auto: " + std::to_string(*found) + " tokens, " +
-                   (*found == plan.config().text.context_ceiling()
-                        ? std::string(options.rope_yarn_factor > 1.0F ? "the positions --rope-yarn-factor allows"
-                                                                      : "the model's native context (more needs "
-                                                                        "--rope-yarn-factor)")
-                        : std::string("the largest context the KV cache holds here")));
+                   std::string(*found == ceiling ? at_ceiling : "the largest context the KV cache holds here"));
     }
     const auto device_plan =
         models::qwen4_exp::Program::plan_device(program_options, plan.config(), plan.public_token_count());
@@ -910,8 +944,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
                                                    : models::qwen4_exp::NgramVolume::cache_bytes(table);
         planned_ram.ngram_residency = ngram_in_ram ? NgramResidency::Ram : NgramResidency::Volume;
         plan_ram_totals(*planned, ram.ledger.planned + ram.ledger.expert_ram);
-        plan_device_memory(*planned, options, program_options, plan.config(), plan.public_token_count(), dense, adapter,
-                           before, label);
+        plan_device_memory(*planned, options, program_options, plan, dense, adapter, elastic_frames, before, label);
         // A start meets the pinned block's check in the load, after the VRAM check.
         if (std::string shortfall = artifact::pinned_shortfall(plan.materialization(), available_host_memory_bytes());
             !shortfall.empty()) {
@@ -927,14 +960,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         // the Program's allocations, the graph reserve and the headroom do not fit.
         if (ExpertVramCheck check = size_expert_vram(options, label, before,
                                                      dense + adapter + device_plan.fixed_bytes(), device_plan.graph_bound,
-                                                     0, 0, device_contributors(dense, device_plan));
+                                                     0, 0, false, device_contributors(dense, device_plan));
             !check.refusal.empty()) {
             throw std::runtime_error(std::move(check.refusal));
         }
     } else {
         (void)check_expert_vram(options, label, before, dense + adapter + device_plan.fixed_bytes(),
                                 device_plan.graph_bound, device_plan.expert_frame_bytes, device_plan.max_frames,
-                                device_contributors(dense, device_plan));
+                                elastic_frames, device_contributors(dense, device_plan));
     }
 
     // The kernel images load beside the weights: the RAM plan above counted them as the process's growth.
@@ -1176,11 +1209,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         if (table.fp8_scale) { signature += ";scale=" + std::to_string(*table.fp8_scale); }
         if (table.nvfp4_scale) { signature += ";multiplier=" + std::to_string(*table.nvfp4_scale); }
         signature += instance->model->config().text.moe.a16_experts ? ";experts=a16" : ";experts=a4";
-        // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B: the BF16 prompt route by default and under
-        // --reproducible, the two-term A4 route under --a8-activations or its --fast-path; its FP8 import's block-FP8
-        // experts on expert-fp8-pair's two MXFP8 terms by default, one under --a8-activations, the exact limbs under
-        // --reproducible; elsewhere --a8-activations' 8-bit tiles; W4A4 under --expert-a4-activations,
-        // MoeConfig::a4_prompts): prompt-computed state differs between them.
+        // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B NVFP4: expert-a4-residual-3's three A4 terms by default,
+        // the BF16 prompt route under --reproducible or --a16-activations, two A4 terms under --a8-activations; its FP8
+        // import's block-FP8 experts on expert-fp8-pair's two MXFP8 terms by default, one under --a8-activations, the
+        // exact limbs under --reproducible; elsewhere --a8-activations' 8-bit tiles; W4A4 under
+        // --expert-a4-activations, MoeConfig::a4_prompts): prompt-computed state differs between them.
         const auto& routes = program_options.fast_paths;
         const bool a4_prompts = instance->model->config().text.moe.a4_prompts;
         signature += a4_prompts                    ? ";prompt_experts=w4a4"

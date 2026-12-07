@@ -551,8 +551,10 @@ void Launcher::scan_loop() {
 Args Launcher::effective_args(const std::string& config_id, const ScannedModel& model, const LibraryScan& scan) const {
     const std::optional<StoredModelConfig> stored = store_.model_config(config_id);
     if (stored && stored->args) {
-        // A saved value for an option this model no longer takes never reaches the command line.
+        // A saved value for an option this model no longer takes never reaches the command line, and a switch saved
+        // bare by an earlier launcher gets the value it meant.
         Args args = *stored->args;
+        complete_former_switches(args);
         strip_unsupported_options(args, model);
         return args;
     }
@@ -608,7 +610,7 @@ std::uint64_t Launcher::advertised_context(const std::string& config_id, const S
             if (resolved.is_number_unsigned() && resolved.get<std::uint64_t>() > 0) { return resolved.get<std::uint64_t>(); }
         }
     }
-    return model.native_context != 0 ? std::min<std::uint64_t>(model.native_context, 262144) : 8192;
+    return model.native_context != 0 ? model.native_context : 8192;
 }
 
 std::string Launcher::effective_alias(const std::string& config_id, const ScannedModel& model,

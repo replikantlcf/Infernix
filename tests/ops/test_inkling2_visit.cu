@@ -32,6 +32,8 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace canon = infernix::ops::canon;
@@ -1098,6 +1100,37 @@ void gate_case(int kinds, bool shared_x, bool rows_too, moe::ExpertFormat format
     for (void* p : frees) { cudaFree(p); }
 }
 
+// The gate's inputs in halves (EntryArgs::gate_m) are written only by the wide kernel: a call of 256 columns that passes them is
+// refused before any launch; one of 257 passes every visit check (the cut overload's own check, left to fail, shows it, and keeps
+// these host-only arguments from reaching a launch).
+void gate_halves_refusal_case() {
+    alignas(16) static std::int32_t ints[16];
+    alignas(16) static float floats[16];
+    alignas(16) static std::uint16_t words[16];
+    for (const int columns : {ik::kNarrowColumns, ik::kNarrowColumns + 1}) {
+        ik::EntryCutArgs a;
+        a.columns            = columns;
+        a.map                = {ints, ints, ints, columns};
+        a.input              = words;
+        a.queries            = floats;
+        a.message_queries    = floats;
+        a.message_sources[0] = words;
+        a.message_sources[1] = words;
+        a.mixed              = floats;
+        a.message            = floats;
+        a.gate_x             = words;
+        a.gate_m             = words;
+        std::string what     = "no refusal";
+        try {
+            ik::visit_entry(a, nullptr);
+        } catch (const std::invalid_argument& e) { what = e.what(); }
+        const char* expected = columns <= ik::kNarrowColumns ? "(gate_m) are for wide calls" : "a cut needs";
+        const bool ok        = what.find(expected) != std::string::npos;
+        std::printf("%-44s T = %4d: %s%s\n", "visit_entry gate_m checks", columns, what.c_str(), ok ? "" : "  FAILED");
+        if (!ok) { ++g_failures; }
+    }
+}
+
 void softcap_case() {
     Rng rng(5);
     constexpr std::int64_t N = 200058 * 3 + 5;
@@ -1159,9 +1192,16 @@ INFERNIX_OP_TEST(inkling2_visit) {
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 from scales, 300 columns", 52, false, false, 300, true);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A16 from scales, 300 columns", 53, true, false, 300, true);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A8 from scales, 300 columns", 54, false, true, 300, true);
+    // Either side of the split: 256 columns is the widest call the narrow forms take, 257 the narrowest wide call.
+    mlp_case({"mlp_entry NVFP4, 2 blocks, 256 columns", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix}, 38, 256);
+    mlp_case({"mlp_entry NVFP4, 2 blocks, 257 columns", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix}, 39, 257);
+    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, 256 columns", 55, false, false, 256);
+    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, 257 columns", 56, false, false, 257);
+    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 from scales, 257 columns", 57, false, false, 257, true);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A16", 45, true);
     mlp_case({"mlp_entry NVFP4 A8, 2 blocks", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix, false, true}, 35);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A8", 46, false, true);
+    gate_halves_refusal_case();
     softcap_case();
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;

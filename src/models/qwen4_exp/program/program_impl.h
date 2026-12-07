@@ -658,6 +658,9 @@ public:
     // options.
     static DeviceLayout plan_device(const ProgramOptions& o, const Config& config, std::int32_t public_tokens) {
         const TextConfig& c = config.text;
+        // TEMPORARY (INFERNIX_TMP_ROWS_MAX_COLUMNS): a malformed value refuses the plan and the start here, before
+        // rows_max_columns() (noexcept, read in the rounds) would fall back to kRowsMaxColumns without a word.
+        (void)temporary_switches::integer("INFERNIX_TMP_ROWS_MAX_COLUMNS", kRowsMaxColumns, 2, kRowsColumnLimit);
         if (o.max_concurrency == 0 || o.max_concurrency > kMaximumConcurrency) {
             throw std::invalid_argument("Qwen4Exp: max_concurrency must be in [1,8]");
         }
@@ -667,7 +670,8 @@ public:
         if (o.max_context > c.context_ceiling()) {
             throw std::invalid_argument("Qwen4Exp: max_context " + std::to_string(o.max_context) + " exceeds the " +
                                         std::to_string(c.context_ceiling()) +
-                                        " positions of the model (native positions x the YaRN factor)");
+                                        " positions of the model (native positions x the YaRN factor, at most "
+                                        "1,048,576)");
         }
         if (o.ngram_draft_tokens > 15 ||
             (o.ngram_draft_tokens > 0 && (o.ngram_min_match < 4 || o.ngram_min_match > 64))) {

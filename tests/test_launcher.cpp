@@ -78,6 +78,15 @@ void test_args() {
     check(contains(args, {"--spec", "auto"}), "set_flag appends an absent flag");
     remove_flag(args, "--preserve-thinking");
     check(!has_flag(args, "--preserve-thinking"), "remove_flag removes a switch");
+    // A bare --tolerant-tool-calls (NInfer's form, and configurations saved before it took on|off) meant on.
+    Args former = {"--tolerant-tool-calls", "--kv-dtype", "int8", "--tolerant-tool-calls"};
+    complete_former_switches(former);
+    check((former == Args{"--tolerant-tool-calls", "on", "--kv-dtype", "int8", "--tolerant-tool-calls", "on"}),
+          "a bare former switch takes the value it meant, before a flag and at the end");
+    Args valued = {"--tolerant-tool-calls", "off", "--tolerant-tool-calls=on"};
+    complete_former_switches(valued);
+    check((valued == Args{"--tolerant-tool-calls", "off", "--tolerant-tool-calls=on"}),
+          "a former switch given a value keeps it");
     remove_flag(args, "--kv-dtype");
     check(!has_flag(args, "--kv-dtype") && std::find(args.begin(), args.end(), "int8") == args.end(),
           "remove_flag removes a flag with its value");
@@ -702,6 +711,10 @@ void test_option_support() {
               supports_option(q4, "--loop-prompt-split") && supports_option(q4_fp8, "--loop-prompt-split"),
           "option support: Qwen4-35B-A3B loop adapter");
     row("--ablate", true, true, true, true, true);
+    // The refusal gate: Inkling 2 and Qwen4-35B-A3B (either artifact), not Flash-Next or the Qwen3.5 models.
+    row("--dynamic-ablation", false, false, false, false, true);
+    check(supports_option(q4, "--dynamic-ablation") && supports_option(q4_fp8, "--dynamic-ablation"),
+          "option support: Qwen4-35B-A3B dynamic ablation");
     row("--q8-weights", false, false, false, false, true);
     row("--kv-window-dtype", false, false, false, false, true);
     row("--expert-state", false, false, true, true, false);
@@ -966,12 +979,31 @@ void test_router() {
 
     auto held = router.acquire("a", nullptr, refusal);
     check(held != nullptr, "the model loads again after a failure");
+    // A switch to x drains held's request; a forced load of d replaces it, and d's switch reports no drain: the
+    // 300 ms was x's.
+    std::shared_ptr<Router::Lease> x;
+    Router::Refusal x_refusal;
+    std::thread wants_x([&] { x = router.acquire("x", nullptr, x_refusal); });
+    check(settle([&] { return router.pending_model() == "x"; }), "a switch drains the running request");
+    std::this_thread::sleep_for(300ms);
     router.request_load("d", true);
     check(settle([&] {
               const std::vector<std::string> forced = snapshot();
               return !forced.empty() && forced.back() == "load:d";
           }),
           "a forced load does not wait for running requests");
+    wants_x.join();
+    check(!x && x_refusal.code == "model_load_failed", "the drained switch gives way to the forced load");
+    {
+        (void)settle([&] {
+            std::lock_guard lock(mutex);
+            return !switches.empty() && switches.back().key == "d";
+        });
+        std::lock_guard lock(mutex);
+        check(!switches.empty() && switches.back().key == "d" && switches.back().forced &&
+                  switches.back().drain_seconds == 0.0,
+              "a forced switch does not report the drain of the switch it replaced");
+    }
     held.reset();
 
     // Restart (unload, then load the same model) loads it again rather than keeping the old instance.
@@ -1173,7 +1205,7 @@ void test_routing() {
 
 void test_launch_scripts() {
     const TakesValue takes = [](std::string_view flag) -> std::optional<bool> {
-        if (flag == "--lm-head-draft" || flag == "--preserve-thinking" || flag == "--tolerant-tool-calls") { return false; }
+        if (flag == "--lm-head-draft" || flag == "--preserve-thinking") { return false; }
         return true;
     };
     // The owner's NInfer launch script, abridged.
@@ -1191,6 +1223,10 @@ void test_launch_scripts() {
         check(contains(command.args, {"--max-context", "220000"}) && contains(command.args, {"--thinking-budget-message", "Time to act:"}) &&
                   has_flag(command.args, "--tolerant-tool-calls"),
               "arguments, quoted and continued");
+        // NInfer's bare --tolerant-tool-calls (last on the line; infernix-serve's takes on|off) imports as on.
+        Args imported = command.args;
+        complete_former_switches(imported);
+        check(contains(imported, {"--tolerant-tool-calls", "on"}), "NInfer's bare --tolerant-tool-calls imports as on");
         check(command.env.size() == 1 && command.env[0].first == "NINFER_CUDA_SYNC" && command.env[0].second == "blocking",
               "set VAR=value");
     }
