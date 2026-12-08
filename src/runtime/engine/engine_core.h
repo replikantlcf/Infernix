@@ -205,7 +205,7 @@ public:
         if (constraint_warm_.joinable()) { constraint_warm_.join(); }
     }
 
-    // The Program resizes resources outside rounds (Qwen4Exp's expert cache, design §19.3.7; the RAM
+    // The Program resizes resources outside rounds (Qwen4's expert cache, design §19.3.7; the RAM
     // tiers under memory pressure, --ram-resize) by asking for maintenance through this waker; the
     // worker runs it under the execution lock, maintain() while idle and maintain_busy() before its
     // next round while requests run.
@@ -1088,6 +1088,11 @@ private:
         finish_engine_phase(completion, EngineHostPhase::CommitOutput);
         result.engine_timing       = request->host_timing.public_snapshot();
         result.first_output_timing = request->first_output_timing;
+        // The snapshot runtime_stats() returns is published before the result: a caller that reads the counters
+        // after its result sees this request's (its ablation gate decision, its last round's tokens). Every
+        // caller is on the worker thread, which owns the state the snapshot reads; the gauges still count this
+        // request as running until the publication after its slot is released.
+        publish_runtime_stats();
         {
             std::lock_guard lock(request->mutex);
             if (request->response_done) { return; }
@@ -1707,7 +1712,7 @@ private:
             publish_prompt_progress(request);
             publish_progress_observation(request);
         }
-        // Between a long prompt's calls (Qwen4Exp: after each layer-walk span) the frames it borrows
+        // Between a long prompt's calls (Qwen4: after each layer-walk span) the frames it borrows
         // can be returned, so a request waiting for KV growth need not wait for the whole prompt
         // (GitHub #24: admitted after the first 65,536-token span instead of expiring in the queue).
         // A snapshot this unit published may be the one a queued request waits for (a sibling's tap where
@@ -1731,7 +1736,7 @@ private:
         phase.finish();
         commit_pending(std::move(*progress.pending), lanes, false, cancelled_at_unit_start);
         progress.pending.reset();
-        // A completed prompt returns what its prefill held (Qwen4Exp lends expert frames to a long
+        // A completed prompt returns what its prefill held (Qwen4 lends expert frames to a long
         // prompt), which a request waiting for KV growth may need.
         request_admission_check();
     }
@@ -2338,7 +2343,7 @@ private:
                     continue;
                 }
                 if (!reservation) {
-                    // A request no state of the Engine admits, with the Program's own error (Qwen4Exp:
+                    // A request no state of the Engine admits, with the Program's own error (Qwen4:
                     // a Vision window its expert cache cannot lend): it fails alone, now.
                     if (reservation.refusal) {
                         trace_admission(*request, decision, "refused by the Program");
