@@ -435,9 +435,12 @@ OffloadedFrames estimate_offloaded_frames(const models::qwen3_5::Model& model, c
     demand.max_frames  = expert_offload::ExpertResidency::max_frames(layout);
     demand.fixed       = not_uploaded + (reservation - sequence.graph_allowance_bytes()) + out.beside;
     const expert_offload::VramSizing sizing = expert_offload::size_expert_frames(snapshot, demand);
-    const std::uint32_t slack = expert_offload::pool_slack_frames(
-        expert_offload::frame_pools(out.strides), expert_offload::ExpertResidency::kChunkBytes, demand.frame_bytes);
-    out.frames      = sizing.frames > slack ? sizing.frames - slack : 0U;
+    const std::vector<std::uint32_t> pools = expert_offload::frame_pool_layers(out.strides);
+    const std::uint32_t slack =
+        expert_offload::pool_slack_frames(pools.size(), expert_offload::ExpertResidency::kChunkBytes, demand.frame_bytes);
+    // As its pools back them (several pools back a multiple of the layers).
+    out.frames      = expert_offload::backed_pool_frames(sizing.frames > slack ? sizing.frames - slack : 0U, pools,
+                                                         static_cast<std::uint32_t>(moe.num_experts));
     out.frame_bytes = demand.frame_bytes;
     out.headroom    = sizing.headroom;
     return out;
@@ -1338,6 +1341,12 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
                            "loop adapter %s: %s; %s; %llu MiB of VRAM", loop->source.string().c_str(),
                            loop->describe().c_str(), instance->model->lora()->describe().c_str(),
                            static_cast<unsigned long long>((instance->parameters.adapter_bytes() + (1U << 20) - 1) >> 20));
+        // A --lora adapter beside it: its modules ride in the loop's binding (the VRAM above counts them).
+        if (loop->user_lora) {
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "LoRA adapter %s: %s; on every visit of its layers, beside the loop's updates",
+                               loop->user_lora->source.string().c_str(), loop->user_lora->describe().c_str());
+        }
     } else if (const auto* lora = instance->model->lora()) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "LoRA adapter %s: %s; %llu MiB of VRAM",
                            lora->source.string().c_str(), lora->describe().c_str(),
@@ -1826,6 +1835,9 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     summary.model_name   = instance->model->info().name;
     if (const auto* loop = instance->model->loop()) {
         summary.loop_adapter = loop->source.string() + ": " + loop->describe();
+        if (loop->user_lora) {
+            summary.lora_adapter = loop->user_lora->source.string() + ": " + loop->user_lora->describe();
+        }
     } else if (const auto* lora = instance->model->lora()) {
         summary.lora_adapter = lora->source.string() + ": " + lora->describe();
     }

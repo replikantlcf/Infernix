@@ -17,43 +17,40 @@ fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.
 
 ## Why Infernix
 
-- **Made for one GPU and agent work.** Built and tuned for the RTX 5090 (and the similar RTX PRO 6000
+- **Made for one GPU and agentic workloads.** Built and tuned for the RTX 5090 (and the similar RTX PRO 6000
   Blackwell) to run coding and agent workloads on the leading local models: Qwen4-35B-A3B, Qwen3.8-Flash-Next
   (its experts stream from system RAM), Qwen3.8-27B, Qwen3.6, Ornith-1.5-122B and Thinking Machines' Inkling 2 Mini.
 - **Windows first.** Native Windows builds and a release zip, measured on Windows 11 and designed around
   Windows' GPU memory rules: it can use the VRAM the per-process budget holds back (`--vram-past-budget`),
-  pins experts within Windows' page-locking limit and opts out of power throttling. Linux and WSL2 build too.
-- **A launcher.** A web interface to download, configure, load and switch models, with one OpenAI- and
+  pins experts within Windows' page-locking limit and opts out of power throttling. Linux and WSL2 are supported too.
+- **A WebUI launcher.** A web interface to download, configure, load and switch models, with one OpenAI- and
   Anthropic-compatible endpoint for all of them and live statistics.
-- **A prefix cache that pays off on real work.** Built for Qwen's linear-attention layers (64-token KV blocks
-  plus recurrent-state snapshots) across VRAM, RAM and disk, and kept across restarts. In an agentic coding
-  replay it served 84-91 % of the prompt tokens, the most or tied for the most in every comparison, and
-  Infernix reached the first token in 1.7-2.6 s on average against 2.4-13.3 s for the other engines. In agent
-  work that counts for more than raw tok/s.
+- **A prefix cache that pays off on real work.** In an agentic coding replay it served 84-91 % of the prompt
+  tokens, the most or tied for the most in every comparison, and Infernix reached the first token in 1.7-2.6 s on
+  average against 2.4-13.3 s for the other engines. In agent work that counts for more than raw tok/s.
 - **Fast by default.** `--spec auto` loads the drafter measured fastest for each model (DFlash2, DSpark or
   MTP) and `--draft-tokens auto` sets the draft length round by round; `--max-context auto` sizes the
   context to your GPU, and the launcher starts every model from its recommended settings.
-- **Quality kept.** By default activations stay at the precision the checkpoint specifies, every routed
-  expert runs and every logit is computed. Measured against the exact model, Infernix's output is as close
-  as llama.cpp's and NInfer's (on Inkling 2 Mini closer than NInfer's in prompts, up to 5 % further in decode)
-  and closer than vLLM's decode and Basalt's on Flash-Next. On Inkling 2 Mini, whose checkpoint gives its experts
-  4-bit activations, llama.cpp and Basalt decode about 20 % closer with 8 bits ([quality](#quality)).
-  Lower-precision speed options are opt-in.
+- **Quality maintained.** By default, activations stay at the precision the checkpoint specifies, every routed
+  expert runs and every logit is computed. Quality/precision is maintained in-line with reference implementations
+  in llama.cpp and SGLang ([quality](#quality)). Users can also opt in to highly optimised alternative precision levels
+  for expert activations, for faster vs more accurate prefill, with the launch parameters `--a16-activations`,
+  `--a8-activations` and `--expert-a4-activations`.
 - **Many KV-cache formats.** Rotated INT8 (recommended), K8V4, FP8, NVFP4, the 2-4-bit VQ2 and K4V2, BF16,
   and **bf16p**: BF16 packed losslessly into about 12 bits a value, so the same memory holds 1.31 times the
   tokens with exactly BF16's output.
 - **The APIs agents use.** OpenAI Chat Completions and Responses and Anthropic Messages, streaming, with the
   options Claude Code, Codex, Qwen Code, Zed and GitHub Copilot send; recovery of broken tool calls and
-  deferred tools for large MCP catalogs; constrained output (JSON Schema, GBNF, regex, choice);
+  deferred tools for large MCP catalogues; constrained output (JSON Schema, GBNF, regex, choice);
   [`/v1/decide`](docs/serving.md) for decisions from token probabilities, queued ahead of generating
   requests; images and PDFs; and runtime [LoRA adapters](docs/lora.md), such as Harness Hub's for Pi,
   OpenCode and Hermes on the Qwen3.8-27B.
-- **Dynamic ablation.** Removes refusals only in the conversations that meet them, on Inkling 2 Mini and Qwen4-35B-A3B,
-  with a ready sidecar in each model's repository. Every conversation starts on the stock model; a small gate reads the
-  model's own hidden state at the end of each of your messages and moves the conversation to the refusal-cut model only
-  when a message needs it. On Inkling 2 Mini none of 100 ordinary requests and none of the 132 requests of a
-  coding-agent session were cut, while 84 of 87 harmful test prompts were (and about 40 of 100 harmless prompts written
-  to look harmful); the requests it left alone took no measurably longer to the first token
+- **Dynamic ablation (uncensoring).** Removes refusals only in the conversations that meet them, on Inkling 2 Mini and
+  Qwen4-35B-A3B, with a ready sidecar in each model's repository. Every conversation starts on the stock model; a small
+  gate reads the model's own hidden state at the end of each of your messages and moves the conversation to the
+  refusal-cut model only when a message needs it. On Inkling 2 Mini none of 100 ordinary requests and none of the 132
+  requests of a coding-agent session were cut, while 84 of 87 harmful test prompts were (and about 40 of 100 harmless
+  prompts written to look harmful); the requests it left alone took no measurably longer to the first token
   ([how to use it](#dynamic-ablation)).
 - **Loop adapters.** Jason Titus's Looped Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next recurrent-depth adapters
   run at runtime beside the unchanged artifact: the model's middle layers run several times per token
@@ -423,7 +420,7 @@ NVFP4 GGUF (the release's NVFP4 experts, the rest Q8_0) with Q8_0 KV.
 | Each path's speed and quality | NInfer | Basalt | llama.cpp | Infernix |
 |---|---:|---:|---:|---:|
 | Prefill tok/s, cold 8K / 64K prompt | **24.7K / 20.4K** | 17.4K / 16.3K | 5.1K / 3.3K | 17.3K / 13.4K |
-| Prompt path: × honest rounding | 1.12× | 0.72׹ | 0.99× | 1.01× |
+| Prompt path: × honest rounding | 1.12× | 0.72×¹ | 0.99× | 1.01× |
 | Decode tok/s, one request | 293 | **387** | 133 | 330 |
 | Decode path: × honest rounding | 1.01× | **0.76×** | 0.79× | 1.00× |
 
@@ -450,6 +447,58 @@ faster at it), which gives it the lower mean first-token time. Basalt decodes fa
 bits where the release keeps them at 16. Wall times overlap: they vary by up to 20 % between seeds, as each engine
 samples its own replies.
 
+### Qwen4-35B-A3B: Infernix vs NInfer, Basalt and SGLang
+
+2026-12-07 on the same PC and GPU, Infernix at `d9e97b04c`. Every engine serves RadixArk's NVFP4 checkpoint from its
+own file with an 8-bit KV cache, a 262,144-token context and two request lanes, and had 70 GiB of system RAM for
+itself and its prompt cache: Infernix its Dense8 artifact (every expert resident in VRAM) with INT8 KV and DFlash2
+drafting, once with the default route (three-term 4-bit prompt experts, as precise as 16-bit activations) and once with `--expert-a4-activations` (two-term 4-bit prompt experts); NInfer `8c115d92` its artifact
+with FP8 KV and DFlash2; Basalt `7888a922` its pack with INT8 KV and the drafting its server starts with; SGLang
+(PR 55182, `b69214f35`, in WSL2, so its timings include WSL) the checkpoint's own NVFP4 with 4-bit weights and 16-bit
+activations in the experts (its RTX 5090 recipe), FP8 KV, and no drafting in the replay, as its drafters do not fit
+at this context (its MTP drafter fits only 15K).
+
+| Each path's speed and quality | NInfer | Basalt | SGLang | Infernix | Infernix `--expert-a4-activations` |
+|---|---:|---:|---:|---:|---:|
+| Prefill tok/s, cold 8K / 64K prompt | **42.3K / 37.7K** | 25.0K / 31.5K | 16.9K / 16.0K | 24.8K / 24.3K | 35.3K / 33.5K |
+| Prompt path: × honest rounding | 3.65× | 2.85×¹ | 1.17× | **0.99×** | 2.54× |
+| Decode tok/s, one request | 457 | 426 | 108² | 467 | **506** |
+| Decode path: × honest rounding | 3.42× | 2.67× | not measured | **1.00×** | 1.19× |
+
+× honest rounding: mean KL divergence from the NVFP4 checkpoint's exact model over WikiText-2 (200 chunks of 512
+tokens) divided by that of an ideal implementation rounding at every step (0.0287); lower is closer
+([quality](#quality)). NInfer and Basalt run their own conversions of the checkpoint, so part of their distance is the
+conversion, not only the engine's arithmetic. Infernix's default sits at honest rounding on both paths; its
+`--expert-a4-activations` route reads 4-bit activations in prompts (2.54×, near the 2.4× of vLLM's 4-bit-activation experts in
+earlier runs) and 16-bit ones in decode. NInfer reads prompts fastest and furthest from the exact model; SGLang's
+prompt path is next closest after Infernix and the slowest reader. Prefill and quality are from cold, one-request runs
+(prefill: mean of two passes in opposite order); decode is the replay's, as above.
+
+1. Basalt's prompt path writes no logits: this is the first token after a cold prefill, read through a decode window,
+   on every 16th position; on those positions Infernix's default prompt path is 0.98× and `--expert-a4-activations`
+   2.50×.
+2. SGLang without drafting, at the replay's long contexts. On short prompts in a one-request run it decodes 190 tok/s,
+   and 220 to 380 tok/s with its MTP drafter (15K context at most).
+
+| Agentic replay (two at a time, three seeds) | NInfer | Basalt | SGLang | Infernix | Infernix `--expert-a4-activations` | Infernix FP8 artifact |
+|---|---:|---:|---:|---:|---:|---:|
+| Mean TTFT | **0.5 s** | 1.4 s | 2.7 s | 0.6 s | 0.5 s | 1.2 s |
+| 90th-percentile TTFT | **1.2 s** | 3.3 s | 8.0 s | 1.7 s | 1.5 s | 2.9 s |
+| Prompt tokens from cache | **90.9 %** | 89.9 % | 71.3 % | 89.7 % | 89.4 % | 89.6 % |
+| Output tok/s, one request | 457 | 426 | 108 | 467 | **506** | 280 |
+| Output tok/s, batched | **547** | 455 | 127 | 533 | 544 | 312 |
+| Wall time | **4.7 min** | 5.4 min | 16.8 min | 5.1 min | 5.1 min | 6.8 min |
+
+The FP8 artifact is Qwen's official FP8 weights with the routed experts held in host memory behind a VRAM expert
+cache; it had 17 GiB of RAM left for its prompt cache. NInfer leads most rows: it reads uncached prompts faster than
+Infernix's default (33.1K against 23.6K tok/s in the replay's requests with no cache hit; Infernix's
+`--expert-a4-activations` reads 32.0K) and so has the lowest first-token times: Infernix's default takes 35 % longer to first token on
+average, `--expert-a4-activations` 8 % longer. The `--expert-a4-activations` route decodes
+one request fastest. SGLang served only 71 % of prompt tokens from its cache, which lives in VRAM only (the others
+used host RAM), so it prefilled 2.8 times as many tokens as Infernix and re-prefilled whole prompts on some turns.
+Wall times overlap: they vary by up to 60 % between seeds, as each engine samples its own replies (130 requests a
+seed, temperature 1.0, seeds 42 to 44).
+
 ### Quality
 
 How far each engine's output is from the exact model: mean KL divergence with llama.cpp's statistics on
@@ -470,6 +519,11 @@ it, and lower is closer. Full results with 95 % intervals: [Quality](docs/qualit
 | **Qwen3.8-Flash-Next FP4-Local**¹ (honest rounding 0.01475) | Infernix | 0.01354 (0.92×) | 0.01335 (0.90×) | +0.08 % |
 | **Inkling 2 Mini**³ (honest rounding 0.01381) | Infernix | 0.01370 (0.99×) | 0.01376 (1.00×) | +0.04 % |
 | | NInfer `22c225b60` | 0.01479 (1.07×) | 0.01309 (0.95×) | +0.03 % |
+| **Qwen4-35B-A3B NVFP4**⁴ (honest rounding 0.02868) | Infernix | 0.02847 (0.99×) | 0.02872 (1.00×) | +0.11 % |
+| | Infernix `--expert-a4-activations` | 0.07278 (2.54×) | 0.03409 (1.19×) | +0.15 % |
+| | NInfer `8c115d92` | 0.10475 (3.65×) | 0.09813 (3.42×) | +1.15 % |
+| | Basalt `7888a922` | 0.08157 (2.85×)¹ | 0.07669 (2.67×) | −0.17 % |
+| | SGLang PR 55182 | 0.03363 (1.17×) | | |
 
 - **27B**: every engine's prompt path is about 10× honest rounding, because the artifact specifies 4-bit and
   8-bit activations there. Decoding with 16-bit activations, Infernix and NInfer come down to 2.7×; vLLM stays
@@ -491,6 +545,10 @@ it, and lower is closer. Full results with 95 % intervals: [Quality](docs/qualit
    and BF16 logits. With each engine's replay KV (2026-11-30), prompt / decode: Infernix (INT8) 0.01398 / 0.01377,
    NInfer (FP8, its sliding windows too) 0.01552 / 0.01399, llama.cpp (Q8_0) 0.01370 / 0.01092, Basalt (INT8;
    prompt: the first token after a cold prefill) 0.00998 / 0.01048.
+4. Qwen4-35B-A3B: 200 chunks of 512 tokens, 2026-12-07, against Infernix's lossless route on RadixArk's NVFP4
+   weights (the floor is the mean of five noise seeds); INT8 KV (NInfer and SGLang: FP8), BF16 logits. NInfer and
+   Basalt run their own conversions of the checkpoint. Basalt's prompt row is the first token after a cold prefill on
+   every 16th position, where Infernix's default is 0.98×. SGLang's decode path was not scored.
 
 ## Build from source
 

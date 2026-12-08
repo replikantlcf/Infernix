@@ -258,7 +258,7 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
     } else {
         // W4A4 at a4_shape (shape_supported): an h block row and an A4(x) row per entry at the bank's geometry.
         o.h_blocks = take(e * static_cast<std::size_t>(shape.h_blocks()) * sizeof(canon::A4Block));
-        o.x_plane  = take(e * static_cast<std::size_t>(with_nmma_geometry(shape, []<class G>() {
+        o.x_plane  = take(e * static_cast<std::size_t>(with_nmma_geometry(shape, [&]<class G>() {
                                   return W4A4Planes<G>::kXRowBytes;
                               })));
         // The entry of each dispatched value, for the per-column A4(x) encode of a wide call (a4_layer_input: Qwen4-35B-A3B).
@@ -733,8 +733,15 @@ int persistent_ctas() {
 
 Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source, std::int32_t top_k,
              std::int32_t max_jobs, std::int32_t pass_jobs, const ExpertsWorkspace& workspace, Tensor& outputs,
-             cudaStream_t stream, bool x_limbs_encoded) {
+             cudaStream_t stream, bool x_limbs_encoded, bool all_jobs) {
     if (pass_jobs <= 0 || max_jobs <= 0) { throw std::invalid_argument("offloaded_sparse_moe wide: empty passes"); }
+    // Every job wide only where every entry's A4(x) is encoded (the a4_layer_input branch below) and the narrow
+    // kernels' bits are the wide route's: W4A4 at Qwen4-35B-A3B's geometry, its experts sharing one input scale.
+    if (all_jobs && (source.activation != ExpertActivation::kA4 || !source.a4_layer_input || !source.a4_shared_input ||
+                     source.shape != kQwen4_35BShape || dispatch.shared_first != 0x7FFFFFFF)) {
+        throw std::logic_error("offloaded_sparse_moe wide: every job takes the wide route only in a Qwen4-35B-A3B W4A4 "
+                               "call with one A4(x) a column and no shared job");
+    }
     const int entries = outputs.ne[1];
     Call call;
     call.dispatch    = dispatch;
@@ -766,8 +773,9 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
         return call;
     }
     plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source.scales, max_jobs, pass_jobs, call.passes, kTileColumns,
-                                                false, workspace.tiles, workspace.pass_tiles);
+                                                all_jobs, workspace.tiles, workspace.pass_tiles);
     check_launch("plan");
+    call.all_jobs = all_jobs;
     if (source.activation == ExpertActivation::kA16 && source.wide_a16 == WideA16::kA8) {
         // W4A16 on 8-bit activations: every token's codes are already in the x region (moe_experts encodes them
         // once per call for the narrow kernels too, a8_x_rows); h is encoded per pass.

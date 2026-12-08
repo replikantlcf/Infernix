@@ -34,7 +34,17 @@ LoRA adapter C:\adapters\my-adapter: 64 attention and 192 MLP projections in 64 
 ```
 
 A recurrent-depth loop adapter (`--loop-adapter`, [Looped Qwen3.8-27B](looped-qwen.md)) uses the same machinery for
-its per-pass updates; the two options cannot be combined.
+its per-pass updates, and the two run together on the Qwen3.8-27B: every visit of a stored layer (each pass of a core
+layer, the prelude and coda) takes that layer's adapter terms, and a projection both adapt runs one term whose rank holds
+the loop's update and then, from the next multiple of 16, the adapter's (its `B` multiplied by its scale over the loop's,
+in FP32 before the factors' BF16 rounding), so the loop's arithmetic stays its own. The two ranks together, the loop's
+padded to 16, must fit 128 (the Looped Qwen3.8-27B's rank 16 leaves 112 for the adapter). The startup log then has a
+line for each, and the loop adapter's VRAM counts both. Each projection's factors are padded to its own rank (16 where
+only the loop adapts it, 16 plus the adapter's where both do), and a visit's `A` is stored once for all passes and
+depth variants. `B` is stored in two parts: the loop's columns once per visit, because each pass gates the loop's update
+differently, and the adapter's columns once per stored layer, shared by every pass and depth variant. With three passes,
+the rank-96 adapter and an ablation sidecar the loop adapter's VRAM is 1,333 MiB (the adapter alone takes 912 MiB); the
+adapter's `A` is still held in each visit's `A`, about 180 MiB of that.
 
 ## What an adapter may adapt
 
@@ -224,6 +234,12 @@ Every adapted kernel has two instances, chosen by the adapter's rank (padded to 
 the narrow one, which holds the term's operands for 64; above, to 128, the wide one, which holds them for 128. They
 compute the same chain (a rank-32 adapter padded with zeros to 128 gives the same bits through either), and the narrow
 instances do not depend on the wide class, so supporting wide adapters costs a narrow adapter nothing.
+
+A projection that both a loop adapter and `--lora` adapt runs a third instance, the two-part one, which reads the
+term's `B` columns below the split from the visit's own part and the rest from the shared part. It runs the same MMA
+chain, so it gives the same bits as one array, and the narrow and wide instances are unchanged by it (an adapter
+without a loop adapter runs exactly the kernels it did). Its extra address arithmetic costs the loop-plus-adapter
+route 0.3–0.7 % of decode on the Qwen3.8-27B (official NVFP4, `--reproducible` served decode, 2026-12-07).
 
 The cost of a rank-32 adapter on all seven projections, against the same artifact without one (RTX 5090,
 `infernix_bench` with INT8 KV, one run of three repetitions each, 2026-11-21; the term's cost depends on the rank and
