@@ -34,6 +34,7 @@
 //
 //   INFERNIX_TEST_ARTIFACT=27b.ninfer infernix_qwen3_5_ablate_real_test dense mtp dflash2
 
+#include "real_family.h"
 #include "artifact/safetensors_writer.h"
 #include "models/resume_cold_probe.h"
 #include "real_test_artifact.h"
@@ -137,10 +138,6 @@ std::filesystem::path write_sidecar_entries(const std::string& name,
         norm += static_cast<double>(v) * v;
     }
     for (float& v : d) { v = static_cast<float>(v / std::sqrt(norm)); }
-    {
-        std::ofstream out(dir / "d.f32.bin", std::ios::binary);
-        out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size() * sizeof(float)));
-    }
     std::string tables[2];
     for (int lane = 0; lane < 2; ++lane) {
         for (std::uint32_t layer = 0; layer < layers; ++layer) {
@@ -149,11 +146,11 @@ std::filesystem::path write_sidecar_entries(const std::string& name,
             tables[lane] += (tables[lane].empty() ? "\"" : ",\"") + std::to_string(layer) + "\":" + value;
         }
     }
-    std::ofstream(dir / "sidecar.json")
-        << "{\"format\":\"ablate-direction-v2\",\"direction_dtype\":\"float32\",\"direction_dim\":" << kind.hidden
-        << ",\"direction_file\":\"d.f32.bin\",\"generation\":{\"source\":\"infernix_qwen3_5_ablate_real_test\"},"
-        << "\"alpha_attn_per_layer\":{" << tables[0] << "},\"alpha_mlp_per_layer\":{" << tables[1] << "}}";
-    return dir / "sidecar.json";
+    const nlohmann::json config = nlohmann::json::parse(
+        "{\"generation\":{\"source\":\"infernix_qwen3_5_ablate_real_test\"},\"alpha_attn_per_layer\":{" + tables[0] +
+        "},\"alpha_mlp_per_layer\":{" + tables[1] + "}}");
+    infernix::test::safetensors_writer::write_ablate_sidecar(dir / "sidecar.safetensors", config, d, kind.hidden);
+    return dir / "sidecar.safetensors";
 }
 
 // A copy of the PEFT adapter at `source` with every lora_B zero: rank 16, its A a fixed pattern, the same modules but
@@ -326,7 +323,7 @@ std::vector<float> forced_logprobs(infernix::Engine& engine, const std::vector<i
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(ablate) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
         if (argc < 2) { throw std::invalid_argument("usage: infernix_qwen3_5_ablate_real_test dense|moe|offloaded [mtp|dflash|dflash2]..."); }
