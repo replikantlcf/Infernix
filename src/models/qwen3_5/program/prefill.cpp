@@ -1080,8 +1080,10 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 // QK-02's pair window: a prompt's last pass cut at its exact tap may run whole, writing the tap's
                 // state inside it (PairWindow).
                 PairWindow pair_window(*this, sequence, schedule_state);
-                // A probing pass stays cut at the tap: a pair window would run it past the ends it probes.
-                if (hybrid_split && split_frontier == hybrid_split && gate_probe_columns_.empty()) {
+                // A pass of an undecided --dynamic-ablation request stays cut at the tap: a pair window would run it
+                // past the ends it probes, or (no end before the tap) over an unread end past the tap, finishing the
+                // prompt before the gate reads it (as the 35B's pair_ready).
+                if (hybrid_split && split_frontier == hybrid_split && !request.ablation.undecided()) {
                     pair_window.plan(*hybrid_lane, staged, *hybrid_split, remaining, final_candidate, split_frontier);
                 }
                 if (offload) {
@@ -1586,6 +1588,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
             RequestControl::Prefill& staged = *requests[lanes[i]].prefill;
             const std::uint32_t pass_begin  = staged.cursor;
             staged.cursor += widths[i];
+            if (requests[lanes[i]].ablation.cut()) { requests[lanes[i]].ablation.cut_tokens += widths[i]; }
             staged.reported        = staged.cursor; // a group's lanes start at their reported position (group_unit)
             sequence.text_kv_valid = staged.cursor;
             if (masked_draft) {
