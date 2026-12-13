@@ -6,22 +6,26 @@ function(infernix_internal_includes target)
     ${PROJECT_SOURCE_DIR}/src)
 endfunction()
 
+# A CUDA archive is compiled without separable compilation: each translation unit's kernels are a complete image of
+# their own, so no relocatable device code rides in the objects and no device link runs (build-system.md, "CUDA
+# compilation boundaries"). A __device__ variable or function is therefore visible only in its own unit.
 function(infernix_cuda_archive target)
-  # The archive's device link (and its archive step) runs alone in the single-slot device-link pool (root
-  # CMakeLists.txt): nvlink needs several GiB for the Ops archive.
-  set_target_properties(${target} PROPERTIES
-    CUDA_SEPARABLE_COMPILATION ON
-    CUDA_RESOLVE_DEVICE_SYMBOLS ON
-    JOB_POOL_LINK infernix_device_link)
-  target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${INFERNIX_CUDA_LINEINFO_FLAG}>)
-endfunction()
-
-function(infernix_cuda_non_rdc_archive target)
   set_target_properties(${target} PROPERTIES
     CUDA_SEPARABLE_COMPILATION OFF
     CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
   target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${INFERNIX_CUDA_LINEINFO_FLAG}>)
 endfunction()
+
+# The few units whose kernels ptxas compiles measurably better as relocatable code (build-system.md, "CUDA
+# compilation boundaries"): separable compilation with the archive's own device link, so they still need no link
+# step of the consumer and their __device__ symbols stay their own.
+function(infernix_cuda_relocatable_archive target)
+  set_target_properties(${target} PROPERTIES
+    CUDA_SEPARABLE_COMPILATION ON
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+  target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${INFERNIX_CUDA_LINEINFO_FLAG}>)
+endfunction()
+
 
 # Runtime DLL staging for the apps and tests.
 #

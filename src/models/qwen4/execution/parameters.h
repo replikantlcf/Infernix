@@ -6,6 +6,7 @@
 
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "models/dflash2/backbone.h"
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/ablate/parameters.h"
 #include "models/qwen4/model.h"
@@ -95,9 +96,10 @@ struct AttentionParameters {
     // [q | gate | k | v, H] here and [index q | index k, H] in index_projection.
     LinearParameters projection;
     std::optional<LinearParameters> index_projection;
-    // A Q8 copy of a BF16 `projection` that the 8-bit dense prompt route reads (Parameters' prompt_q8): prompt calls
-    // under LinearRoutes::Q8Int8 only; every other call reads `projection`.
-    std::optional<LinearParameters> prompt_projection;
+    // A Q8 copy of a BF16 `projection` (Parameters' parent_q8): prompt calls under LinearRoutes::Q8Int8 read it, and
+    // decode and verification calls under ForwardFastPaths::qsa_parent_q8 (--a8-activations); every other call reads
+    // `projection`.
+    std::optional<LinearParameters> q8_projection;
     Tensor query_norm, key_norm, index_query_norm, index_key_norm;
     LinearParameters output;
     // --lora: the stored layer's updates of q_proj, k_proj, v_proj, index_qk_proj and o_proj (Parameters::lora_layers_);
@@ -170,28 +172,6 @@ struct MtpParameters {
     Weight experts_down;    // [E * H, I]
 };
 
-// One DFlash2 layer (docs/maintainer/dflash.md "DFlash2 dynamic convolution").
-struct DFlash2LayerParameters {
-    Tensor input_norm, post_attention_norm; // BF16 [H]
-    Weight query_key_value;                 // Q8 [q | k | v, H] for ops::attn_input_proj
-    LinearParameters context_key, context_value; // [kv, H] (the K/V words, shared)
-    Tensor query_norm, key_norm;                 // BF16 [head_dim]
-    LinearParameters output;                     // [H, q]
-    LinearParameters gate_up, down;              // [2I, H], [H, I]
-    Tensor attention_base, mlp_base;             // BF16 [H, taps, sides]
-    LinearParameters attention_projection, mlp_projection; // BF16 [2 * taps * H / group, H]
-};
-
-// The DFlash2 drafter of a companion artifact (--draft-model).
-struct DFlash2Parameters {
-    ops::PreparedRope rope;              // full-head 1-D, the drafter's theta
-    LinearParameters feature_projection; // [H, taps * H]
-    Tensor context_norm, final_norm;     // BF16 [H]
-    std::vector<DFlash2LayerParameters> layers;
-    LinearParameters selector_hidden;                 // [rank, H]
-    Tensor predecessor_codebook, successor_codebook;  // BF16 [rank, vocab]
-};
-
 // The draft head: the text head, or the proposal head's rows and their token ids.
 struct DraftHeadParameters {
     std::optional<LinearParameters> rows; // the proposal head (q4/q8 [rows, H]); empty = text head
@@ -249,10 +229,11 @@ public:
     // (ops::hyper_connection_repack_q8), so each mix reads half the weight bytes; the MTP drafter keeps its own.
     // Other artifacts keep theirs (the repack was measured faster on a GGUF import only). The Model's views of those matrices are not BF16
     // afterwards: only these Parameters may read them.
-    // prompt_q8 (--a8-activations or --expert-a4-activations, LOSSY, opt-in): on an artifact with Q8 dense
+    // parent_q8 (--a8-activations or --expert-a4-activations, LOSSY, opt-in): on an artifact with Q8 dense
     // projections (Dense8), each attention block's BF16 parent projection also gets a Q8 copy (q8_g32.h) for prompt
-    // calls on the 8-bit dense route (AttentionParameters::prompt_projection); decode keeps the BF16 matrix.
-    explicit Parameters(const Model& model, bool hc_q8 = false, bool prompt_q8 = false);
+    // calls on the 8-bit dense route (AttentionParameters::q8_projection), which --a8-activations' decode and
+    // verification calls read too (qsa_parent_q8); --expert-a4-activations' decode keeps the BF16 matrix.
+    explicit Parameters(const Model& model, bool hc_q8 = false, bool parent_q8 = false);
     ~Parameters();
     Parameters(const Parameters&)            = delete;
     Parameters& operator=(const Parameters&) = delete;
@@ -269,12 +250,12 @@ public:
     HyperConnectionParameters final_mixer;
     std::vector<BlockParameters> layers;
     std::optional<MtpParameters> mtp;
-    std::optional<DFlash2Parameters> dflash2;
+    std::optional<models::dflash2::Operands> dflash2; // the DFlash2 drafter of a companion artifact (--draft-model)
     DraftHeadParameters draft_head;
     std::optional<qwen3_5::execution::VisionParameters> vision; // --vision (shared tower types)
     std::uint32_t hc_q8_repacked = 0; // matrices the hc_q8 repack rewrote
-    std::uint32_t prompt_q8_copies = 0; // attention parents given a prompt_q8 copy
-    std::uint64_t prompt_q8_bytes  = 0; // their device bytes
+    std::uint32_t parent_q8_copies = 0; // attention parents given a parent_q8 copy
+    std::uint64_t parent_q8_bytes  = 0; // their device bytes
     // --ablate (docs/ablate.md): the direction's device copy and each layer's cuts; nullopt without a sidecar.
     std::optional<AblateParameters> ablate;
     // --loop-adapter with two or more passes: the loop's steps per visit (layers above then holds one entry per visit,
@@ -299,7 +280,7 @@ private:
     // A GGUF import's GDN output permutation: input block j of the output projection is value head
     // gdn_value_perm_[j] (ggml's tiled order).
     DeviceBuffer gdn_value_perm_;
-    DeviceBuffer prompt_q8_; // the prompt_q8 copies' codes and scales, one allocation (kPromptQ8Alignment)
+    DeviceBuffer parent_q8_; // the parent_q8 copies' codes and scales, one allocation (kParentQ8Alignment)
     DeviceBuffer loop_storage_; // the loop adapter's FP32 entry, mixer and low-rank operands
     DeviceBuffer loop_shared_;  // LoopAdapter::shared_split_layers' gate and up planes
     // --lora: the adapter's factors (LoraBinding::device_bytes' layout: the sites' BF16 factors, or the lossless route's

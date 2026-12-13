@@ -237,36 +237,46 @@ public:
 
     // The DFlash2 drafter (docs/maintainer/dflash.md): native Q8 projections, the query block's
     // fused Q/K/V parent, BF16 convolution and selector parameters.
-    DFlash2Parameters dflash2(const DFlash2Weights& w, const DFlash2Config& d) const {
-        DFlash2Parameters out;
+    models::dflash2::Operands dflash2(const DFlash2Weights& w, const DFlash2Config& d) const {
+        models::dflash2::Operands out;
         // Full-head 1-D RoPE at absolute positions (no YaRN: the drafter's own unscaled rotation).
-        out.rope               = ops::prepare_rope(static_cast<int>(d.attention.head_dim), d.rope_theta);
-        out.feature_projection = linear({w.feature_projection});
-        out.context_norm       = tensor(w.context_norm);
-        out.final_norm         = tensor(w.final_norm);
+        out.rope = ops::prepare_rope(static_cast<int>(d.attention.head_dim), d.rope_theta);
+        {
+            LinearParameters feature = linear({w.feature_projection});
+            out.feature_projection   = feature.weight;
+            out.feature_policy       = feature.policy;
+        }
+        out.context_norm = tensor(w.context_norm);
+        out.final_norm   = tensor(w.final_norm);
         for (std::size_t i = 0; i < w.layers.size(); ++i) {
             out.layers.push_back(with_context("layers/" + std::to_string(i), [&] {
                 const auto& l = w.layers[i];
-                DFlash2LayerParameters layer;
+                models::dflash2::LayerOperands layer;
                 layer.input_norm           = tensor(l.input_norm);
                 layer.post_attention_norm  = tensor(l.post_attention_norm);
                 layer.query_key_value      = ops::prepare_attn_input_proj_weights(input(l.query), input(l.key),
                                                                                   input(l.value)).weight;
-                layer.context_key          = linear({l.context_key});
-                layer.context_value        = linear({l.context_value});
+                layer.context_key          = linear({l.context_key}).weight;
+                layer.context_value        = linear({l.context_value}).weight;
                 layer.query_norm           = tensor(l.query_norm);
                 layer.key_norm             = tensor(l.key_norm);
-                layer.output               = linear({l.output});
-                layer.gate_up              = linear({l.gate, l.up});
-                layer.down                 = linear({l.down});
+                layer.output               = linear({l.output}).weight;
+                LinearParameters gate_up   = linear({l.gate, l.up});
+                layer.gate_up              = gate_up.weight;
+                layer.gate_up_policy       = gate_up.policy;
+                layer.down                 = linear({l.down}).weight;
                 layer.attention_base       = tensor(l.attention_base);
-                layer.attention_projection = linear({l.attention_projection});
+                layer.attention_projection = linear({l.attention_projection}).weight;
                 layer.mlp_base             = tensor(l.mlp_base);
-                layer.mlp_projection       = linear({l.mlp_projection});
+                layer.mlp_projection       = linear({l.mlp_projection}).weight;
                 return layer;
             }));
         }
-        out.selector_hidden      = linear({w.selector_hidden});
+        {
+            LinearParameters selector = linear({w.selector_hidden});
+            out.selector_hidden       = selector.weight;
+            out.selector_policy       = selector.policy;
+        }
         out.predecessor_codebook = tensor(w.predecessor_codebook);
         out.successor_codebook   = tensor(w.successor_codebook);
         return out;
@@ -311,7 +321,7 @@ std::uint16_t bf16_rn(float value) {
 
 } // namespace
 
-Parameters::Parameters(const Model& source, bool hc_q8, bool prompt_q8) : model(source) {
+Parameters::Parameters(const Model& source, bool hc_q8, bool parent_q8) : model(source) {
     const Prepare prepare(source);
     const auto& w = source.weights();
     const auto& c = source.config().text;
@@ -531,7 +541,7 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool prompt_q8) : model(
             throw std::invalid_argument("Qwen4 vision: the merger's output width differs from the text hidden size");
         }
     }
-    // prompt_q8: on an artifact whose GDN projections are Q8 (Dense8), the attention blocks' BF16 parents get a Q8 copy
+    // parent_q8: on an artifact whose GDN projections are Q8 (Dense8), the attention blocks' BF16 parents get a Q8 copy
     // for the 8-bit dense prompt route, which reads Q8 matrices on int8 tensor cores. Dense8 keeps Qwen4-35B-A3B's QSA
     // parent [9856, 2048] in BF16, the one dense projection that route left on the BF16 tensor cores: 745 us a
     // 4,096-column call against the int8 route's ~540 us at the larger [12288, 2048] (nsys 2026-12-06).
@@ -539,8 +549,8 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool prompt_q8) : model(
         const auto* gdn = std::get_if<GdnParameters>(&block.mixer);
         return gdn != nullptr && gdn->projection.weight.qtype == QType::Q8_G32_FP16;
     });
-    if (prompt_q8 && q8_dense) {
-        // Every copy in one allocation, each at kPromptQ8Alignment (LoadPlan::prompt_q8_bytes counts the same layout).
+    if (parent_q8 && q8_dense) {
+        // Every copy in one allocation, each at kParentQ8Alignment (LoadPlan::parent_q8_bytes counts the same layout).
         std::vector<std::pair<AttentionParameters*, std::size_t>> copies; // each copy's block and offset
         for (auto& block : layers) {
             auto* attention = std::get_if<AttentionParameters>(&block.mixer);
@@ -549,22 +559,22 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool prompt_q8) : model(
                 continue;
             }
             const Weight& bf16        = attention->projection.weight;
-            const std::size_t offset = (prompt_q8_bytes + kPromptQ8Alignment - 1) / kPromptQ8Alignment * kPromptQ8Alignment;
+            const std::size_t offset = (parent_q8_bytes + kParentQ8Alignment - 1) / kParentQ8Alignment * kParentQ8Alignment;
             copies.emplace_back(attention, offset);
-            prompt_q8_bytes = offset + ops::q8_g32_bytes(bf16.n, bf16.k);
+            parent_q8_bytes = offset + ops::q8_g32_bytes(bf16.n, bf16.k);
         }
-        if (!copies.empty()) { prompt_q8_ = DeviceBuffer(prompt_q8_bytes); }
+        if (!copies.empty()) { parent_q8_ = DeviceBuffer(parent_q8_bytes); }
         for (const auto& [attention, offset] : copies) {
             const Weight& bf16 = attention->projection.weight;
-            auto* codes        = static_cast<std::uint8_t*>(prompt_q8_.p) + offset;
+            auto* codes        = static_cast<std::uint8_t*>(parent_q8_.p) + offset;
             auto* scales       = codes + static_cast<std::size_t>(bf16.n) * ops::q8_g32_padded_columns(bf16.k);
-            attention->prompt_projection =
+            attention->q8_projection =
                 LinearParameters{.weight = ops::quantize_bf16_q8_g32(bf16, codes, scales, nullptr),
                                  .policy = attention->projection.policy};
-            ++prompt_q8_copies;
+            ++parent_q8_copies;
         }
-        if (prompt_q8_copies > 0 && cudaStreamSynchronize(nullptr) != cudaSuccess) {
-            throw std::runtime_error("Qwen4: the attention parents' Q8 prompt copies failed");
+        if (parent_q8_copies > 0 && cudaStreamSynchronize(nullptr) != cudaSuccess) {
+            throw std::runtime_error("Qwen4: the attention parents' Q8 copies failed");
         }
     }
     // Only a GGUF import's (its dense projections are ggml blocks) hyper-connection matrices are repacked: the 8-bit

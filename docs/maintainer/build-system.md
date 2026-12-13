@@ -15,9 +15,7 @@ Product commands and prerequisites are in the
 The root `CMakeLists.txt` owns language/toolchain constraints, build options and top-level
 composition. Architecture selection and validation happen before `project()` detects CUDA; the
 toolkit-version check follows it.
-The default configuration is Release. Under Ninja the device links of the two RDC archives run one
-at a time in the `infernix_device_link` pool (nvlink holds several GiB for the Ops archive), and
-host links and archives share the `infernix_link` pool, `INFERNIX_LINK_JOBS` deep (default: one
+The default configuration is Release. Under Ninja host links and archives share the `infernix_link` pool, `INFERNIX_LINK_JOBS` deep (default: one
 per 8 GiB of RAM, 1 to 8; an executable linking the Ops archive peaked at 2.3 GiB). Compilation
 uses the build command's parallelism.
 
@@ -41,9 +39,7 @@ gate: an older CUDA compiler stops the configuration. CUDA 13.2 miscompiles `sm_
 instruction, #48; another engine measured silently wrong output, Strata #4879), the toolkits
 before 13.4 are untested, and a miscompiled build need not announce itself. The startup log prints
 the nvcc version beside the build id (`build <id> (CUDA 13.4.x)`). Later toolkits pass the gate but
-are not validated: CUDA 13.5's release notes name no `sm_120` code-generation change, and a fork
-measured the `infernix_ops` device link at over 46 GB of RAM under its nvlink against 18.6 GB under
-13.4 (with `-lineinfo`; nmorgowicz/Infernix `01a687ae`). Moving to a new toolkit first checks the
+are not validated: CUDA 13.5's release notes name no `sm_120` code-generation change. Moving to a new toolkit first checks the
 kernels' SASS against the 13.4 build (`sass_identity.py`), then the changed kernels against their
 oracles and the `--lossless` reference store bit for bit.
 CMake also discovers FFmpeg without imposing library version floors. Actual language/API support
@@ -145,30 +141,54 @@ dispatch remain in C++; CMake only selects translation units.
 
 ## CUDA compilation boundaries
 
-`infernix_core` and `infernix_ops` enable separable compilation (RDC) and resolve device symbols in
-the static archive build. Keep this device-link boundary explicit.
+`infernix_core` and `infernix_ops` are built without separable compilation (relocatable device code, RDC;
+`infernix_cuda_archive` in `cmake/InfernixTargets.cmake`), since 2026-12-11. Each translation unit's kernels are a
+complete image of their own: no device link runs, and the objects carry no relocatable copy of their code. A
+`__device__` or `__constant__` variable or a non-inline `__device__` function is visible only in its own unit; a
+table several units read is defined `static` in its header (the VQ2 codebook, `vq2_codec.cuh`), and one a host
+setter writes is set by a setter in each unit that reads it (the lossless noise seed, `noise.cuh`).
 
-`infernix_nvfp4_non_rdc` disables separable compilation and device-symbol resolution. It contains
-the warp-specialized Linear, LinearSwiGLU and causal-attention NVFP4 sources that depend on
-`setmaxnreg` register transfer, and the f16-accumulate split-register launches (declared
-`extern template` in `f16acc_mma.cuh`, defined in `f16acc_split_registers.cu`; an RDC translation unit
-that would instantiate one fails to compile). Their
-owning family manifests register these sources into the non-RDC target; host launchers connect them to
-the normal Ops. All three CUDA archive targets
+Do not bring RDC back:
+- ptxas discards `setmaxnreg` register transfer under RDC. The warp-specialized NVFP4 rings and causal attention,
+  the f16-accumulate split-register launches and the q8-dual-int8 GEMM depend on it, and their sources assert
+  `!__CUDACC_RDC__` (under RDC the q8-dual-int8 consumers spilled: Dense8 pp4096 22.8K -> 13.7K tok/s).
+- Until 2026-12-11 the archives used RDC, with these kernels in a separate non-RDC archive. The relocatable copies
+  were 257 MiB of the 393 MiB `infernix-serve.exe`, and the device link of the Ops archive took 87 s and 4.4 GiB
+  (over 46 GB under CUDA 13.5 with `-lineinfo`, nmorgowicz/Infernix `01a687ae`).
+
+One small archive is the exception: `infernix_ops_relocatable` (`infernix_cuda_relocatable_archive`) compiles the
+units whose families list them under it with separable compilation and its own device link, because whole-program
+ptxas compiles their kernels measurably worse from the same PTX (RTX 5090, 2026-12-13): the GDN chunked recurrence
+(IMAD for its address arithmetic, 1-6 % slower), Inkling 2's prompt attention (an accumulator spilled in the main
+loop, 4.6-7 %), the HcMix Q8 prefill GEMM (5.8 %) and QSA's shared-key prompt kernel (2-10 %). Relocatable ptxas gives
+them main's allocation back; the archive adds 7.4 MiB to `infernix-serve.exe` and links in seconds. Its units call
+back into `infernix_ops`, so it names `infernix_ops` as an interface link: GNU ld reads archives in order and needs
+`infernix_ops` again after it. None of its units may use `setmaxnreg`. A unit joins it only on a measured kernel loss that no source change (a launch bound, below)
+recovers.
+
+Whole-program ptxas also allocates fewer registers than relocatable ptxas when a kernel declares no minimum blocks an
+SM; the offloaded MoE pass kernels, the split-K attention merges, the 27B GDN norm-gating, Inkling's gate exit and
+the wide expert quantize declare theirs in `__launch_bounds__` (one block, or two for the GGML gate/up types that fit
+two in 128 registers) and so keep the allocation relocatable compilation gave them.
+
+The f16-accumulate split-register launches are still declared `extern template` in `f16acc_mma.cuh` and defined
+once in `f16acc_split_registers.cu`, so the routes' units do not each compile them. Both CUDA archive targets
 take `-lineinfo` only with `-DINFERNIX_CUDA_LINEINFO=ON` (off by default since 2026-11-15): the line tables and the
 PTX text they embed were 1.5 GiB of the 2.1 GiB Ops kernel image, which the driver reads into RAM (4,596 MiB against
 1,467 MiB without them, and 2.8 s of CUDA initialization against 0.85 s); the kernels' machine code is identical.
 Configure a profiling tree with the option on when Nsight Compute should attribute time to source lines.
 
-Source-list maintenance must preserve language, architecture, RDC mode, device-link ownership
-and numerical compiler options. Splitting a manifest does not reduce kernel instantiation work
+Source-list maintenance must preserve language, architecture and numerical compiler options. Splitting a manifest does not reduce kernel instantiation work
 or justify combining shape translation units or enabling unity builds.
 
 A clean build is bounded by its slowest translation units, so a unit that instantiates a large finite
 set may be split into units that instantiate disjoint parts of it, each part in exactly one unit:
 the causal-attention families' grouped routes compile a head geometry per unit
 (`grouped_<geometry>.cu`), VQ2's prompt route a key codec and head geometry per unit, and FP8 A8
-LinearAdd a K and row-word type per unit. The kernels are the same; a kernel whose type is
+LinearAdd a K and row-word type per unit. The offloaded MoE layer's pass kernels compile in three units
+(`offloaded_sparse_moe/cuda/passes.h`): `moe_layer.cu` keeps routing, dispatch, staging, the CPU and fetch
+channels, the lossless passes and the combine, `nvfp4_pass.cu` the NVFP4 narrow kernels and `tile_pass.cu` the
+GGUF, 8-bit NVFP4 and block-FP8 ones, each family in its own namespace over the shared `pass_common.cuh`. The kernels are the same; a kernel whose type is
 file-local carries its new unit's file name, so its `tools/cuda_stack` list entries move with it.
 
 ## Consumers and verification
@@ -184,8 +204,8 @@ Linear, LinearAdd and LinearSwiGLU reuse compiled test support libraries. Oracle
 to those libraries themselves as well as the test executables. Test variants, skip return codes,
 interop commands and special linker options belong with the affected registrations.
 
-For build-organization changes, compare configured target/source ownership, compile flags,
-device links and CTest commands/properties; check the relevant option combinations, build the
+For build-organization changes, compare configured target/source ownership, compile flags
+and CTest commands/properties; check the relevant option combinations, build the
 affected targets and run their behavioral tests. A shape-source edit should rebuild its own
 translation unit plus necessary downstream links. Build-time or inference-speed claims require
 measurements at that scope.

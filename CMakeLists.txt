@@ -59,6 +59,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+# Each translation unit's fatbin holds its kernels' complete image (no relocatable device code), compressed by nvcc:
+# its default and balance modes left one FP8 attention-input unit at 2.63 MiB, size mode at 0.11 MiB (2026-12-11).
+add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--compress-mode=size>)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)        # clangd / IDE tooling
 if(MSVC)
   add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -77,9 +80,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# Ninja pools: the device links of the two RDC archives (infernix_core, infernix_ops; nvlink held 4.4 GiB for the Ops
-# one, 87 s) run one at a time in infernix_device_link (cmake/InfernixTargets.cmake). Host links and archives share
-# infernix_link: each executable that links the Ops archive writes ~340 MB, and one such link peaked at 2.3 GiB of
+# Ninja pool: host links and archives share infernix_link: each executable that links the Ops archive writes ~340 MB, and one such link peaked at 2.3 GiB of
 # working set (2026-12-07), so the default allows one link per 8 GiB of RAM, at most 8. One at a time, the ~170 test
 # links after the Ops device link took 4 of a clean build's 16.5 minutes.
 if(CMAKE_GENERATOR MATCHES "Ninja")
@@ -91,7 +92,7 @@ if(CMAKE_GENERATOR MATCHES "Ninja")
     set(_infernix_link_jobs 8)
   endif()
   set(INFERNIX_LINK_JOBS ${_infernix_link_jobs} CACHE STRING "Concurrent host links and archives under Ninja")
-  set_property(GLOBAL PROPERTY JOB_POOLS infernix_link=${INFERNIX_LINK_JOBS} infernix_device_link=1)
+  set_property(GLOBAL PROPERTY JOB_POOLS infernix_link=${INFERNIX_LINK_JOBS})
   set(CMAKE_JOB_POOL_LINK infernix_link)
 endif()
 

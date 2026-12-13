@@ -7904,7 +7904,7 @@ measured results are under "Status" at the end of this section.
   at 75.15 GiB in 1.32 GiB chunks, identical for `cudaHostAlloc` mapped and unmapped and for
   `VirtualAlloc` + `cudaHostRegister`, with 5-6 GiB of RAM still free. Many machines report half of
   RAM, which would break full mode on a 96 GB machine as well. `pin room = shared − NON_LOCAL usage −
-  1 GiB` (`kPinRoomMarginBytes`). WSL2 runs on the Windows driver and inherits the limit (FreeToken
+  1 GiB` (`kPageLockMarginBytes`). WSL2 runs on the Windows driver and inherits the limit (FreeToken
   review FT-02, 2026-10-24): when `/dev/dxg` exists `core/dxcore_adapter` reads the same two facts
   through DXCore (`libdxcore.so`: `SharedSystemMemory`, the NON_LOCAL `AdapterMemoryBudget` usage)
   for the CUDA adapter's LUID, else the only hardware NVIDIA adapter. Native Linux has no limit
@@ -9323,6 +9323,13 @@ a 7,792 MiB arena). It is now the forward's own plan:
   the cut chunks and 1.79x on the 48,000-token prompt; they borrow within the lease the heaviest scope sizes. Dense8's mixer planned
   319 MiB above its peak until the hyper-connection mix's workspace query left out the `u` that its up + collapse
   route keeps on chip.
+- A chunk-major call that trims its last layer (YC-01; `ProgramImpl::prompt_call_trims`, which also sets
+  `ForwardBatch::trim_last_layer`) is given the larger of its trimmed and whole plans, as `wide_need` is
+  (2026-12-13, GitHub #115). The trimmed layer's MoE takes none of the call's carried
+  buffers, so it holds its own shared expert output and the whole call's routing; on Qwen4-35B-A3B's FP8 experts,
+  whose routed experts' workspace is small, a 551-column call's trimmed layer outgrew the whole plan by 1.1 MiB, past
+  `kWideSlack`, and failed the Engine. Pair calls and walk MoE groups need no trimmed plan: their whole last MoE
+  carries nothing and holds more than the trimmed one.
 
 | RTX 5090, INT8 KV, chunk 16384, plain decode | Arena or lease (MiB) | pp32768 (tok/s) | tg256 after it | pp4096 | tg256 after it |
 |---|---:|---:|---:|---:|---:|
@@ -11171,7 +11178,7 @@ most eight columns the same two terms per x and h row (`canon::a4r_block_terms`,
 `quantize_nvfp4_terms_k16`'s encoding with the wide route's row scale, `canonical_math.h`) and sums the
 terms' products exactly: S = Σ_t Σ_b P_{t,b} Sw_b Sa_{t,b} in int64 (|S| < 2^56), y = bf16(((fl32(S) ·
 2^-20) · r) · α) (`NarrowA16::kA4Residual`). The GPU narrow kernels (`gate_up_kernel_a4r`,
-`down_kernel_a4r` in moe_layer.cu: the W4A4 kernels' half2 unit products, both terms against one
+`down_kernel_a4r` in nvfp4_pass.cu: the W4A4 kernels' half2 unit products, both terms against one
 converted weight word, one pass per column, two gate/up CTAs per SM at 50.0 KB; h in BF16 through the
 workspace's h rows, encoded by each down CTA since its row scale spans all 640 elements) and the CPU
 engine (`a4r_expert.h`: the W4A4 row sums over two terms per column, four columns per weight pass;

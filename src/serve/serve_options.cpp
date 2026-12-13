@@ -140,6 +140,8 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--no-cuda-graph", false},
     ServeOptionArity{"--no-prefix-reuse", false},
     ServeOptionArity{"--lm-head-draft", false},
+    ServeOptionArity{"--no-lm-head-draft", false},
+    ServeOptionArity{"--no-head-screens", false},
     ServeOptionArity{"--no-thinking", false},
     ServeOptionArity{"--preserve-thinking", false},
     ServeOptionArity{"--tolerant-tool-calls", true},
@@ -677,12 +679,14 @@ std::string serve_usage_text(const char* argv0) {
            "  --ssd-context-dir DIR      existing directory on a local SSD for that file\n"
            "                             (required with --ssd-context-gib)\n"
            "  --ssd-context-gib-per-hour N|unlimited\n"
-           "                             the SSD tier's write budget: at most N GiB written\n"
-           "                             in any hour (default 8). Lower trades cache hits\n"
-           "                             for SSD wear: once half of an hour's budget is\n"
-           "                             spent, only the snapshots most likely to save the\n"
-           "                             most prefill are written. Kept across restarts in\n"
-           "                             --ssd-context-dir; unlimited writes everything\n"
+           "                             the SSD tier's write budget: N GiB written an hour\n"
+           "                             on average (default 8; a full bucket of an hour's\n"
+           "                             bytes can let up to 2N through in one hour). Lower\n"
+           "                             trades cache hits for SSD wear: once half of an\n"
+           "                             hour's budget is spent, only the snapshots most\n"
+           "                             likely to save the most prefill are written. Kept\n"
+           "                             across restarts in --ssd-context-dir; unlimited\n"
+           "                             writes everything\n"
            "  --device-snapshot-slots N  device state snapshot slots (default 1: their VRAM\n"
            "                             is KV cache, and snapshots restore from the host\n"
            "                             tier; concurrency + 2 without a host tier).\n"
@@ -750,7 +754,12 @@ std::string serve_usage_text(const char* argv0) {
            "                             dspark; Qwen3.5/3.6 artifacts bundle theirs; Inkling 2\n"
            "                             then loads no DSpark); dspine: the DSpine drafter\n"
            "                             artifact (required)\n"
-           "  --lm-head-draft            use the optimized proposal head\n"
+           "  --lm-head-draft            draft from the artifact's proposal head\n"
+           "  --no-lm-head-draft         draft from the full head (screened where it is); neither\n"
+           "                             flag: the head measured fastest for the artifact's drafter\n"
+           "  --no-head-screens          compute every head whole: no 2-bit head screen (the\n"
+           "                             Qwen3.8-27B drafter's full head, Qwen4's MTP proposal\n"
+           "                             head and LM head; screened-lm-head is then not run)\n"
            "  --spec-min-p P             mtp (on Qwen3.8-Flash-Next with a fixed\n"
            "                             --draft-tokens N only) and Qwen3.8-Flash-Next dflash2:\n"
            "                             one-request rounds verify drafts only up to the\n"
@@ -1521,8 +1530,15 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.use_cuda_graph = false;
         } else if (arg == "--no-prefix-reuse") {
             options.allow_prefix_reuse = false;
-        } else if (arg == "--lm-head-draft") {
-            options.speculative.proposal_head = ProposalHead::Optimized;
+        } else if (arg == "--lm-head-draft" || arg == "--no-lm-head-draft" || arg == "--no-head-screens") {
+            // One branch for the drafting head's flags and the screens': this else-if chain is at MSVC's nesting
+            // limit (C1061), so a new switch joins a related branch.
+            if (arg == "--no-head-screens") {
+                options.head_screens = false;
+            } else {
+                options.speculative.proposal_head =
+                    arg == "--lm-head-draft" ? ProposalHead::Optimized : ProposalHead::Full;
+            }
         } else if (arg == "--no-thinking") {
             options.enable_thinking = false;
         } else if (arg == "--preserve-thinking") {

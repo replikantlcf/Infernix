@@ -3,6 +3,7 @@
 #include "runtime/prefix_cache/fp32_row_codec.h"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -36,29 +37,36 @@ constexpr std::chrono::seconds kBudgetSaveInterval{60};
 // Staging buffers kept for reuse (a fresh one costs its first-touch page faults on the read path).
 constexpr std::size_t kSpareStaging = 1;
 
+std::atomic<std::uint32_t> g_refused_codec_posts{0}; // testing::refuse_ssd_codec_posts
+
 } // namespace
+
+void testing::refuse_ssd_codec_posts(std::uint32_t count) noexcept { g_refused_codec_posts.store(count); }
 
 // The codec's worker threads: a FIFO of tasks, and a wait for all of them.
 class SsdTier::Workers {
 public:
+    // A thread that fails to start leaves the destructor unrun: the threads already started are stopped and joined
+    // here, while the queue and the condition variables they wait on live.
     explicit Workers(unsigned count) {
-        for (unsigned i = 0; i < count; ++i) {
-            threads_.emplace_back([this] { run(); });
+        try {
+            for (unsigned i = 0; i < count; ++i) {
+                threads_.emplace_back([this] { run(); });
+            }
+        } catch (...) {
+            stop();
+            throw;
         }
     }
-    ~Workers() {
-        {
-            std::lock_guard lock(mutex_);
-            stop_ = true;
-        }
-        wake_.notify_all();
-        for (std::thread& thread : threads_) { thread.join(); }
-    }
+    ~Workers() { stop(); }
     Workers(const Workers&)            = delete;
     Workers& operator=(const Workers&) = delete;
 
     [[nodiscard]] unsigned count() const noexcept { return static_cast<unsigned>(threads_.size()); }
     void post(std::function<void()> task) {
+        for (std::uint32_t left = g_refused_codec_posts.load(); left != 0;) {
+            if (g_refused_codec_posts.compare_exchange_weak(left, left - 1)) { throw std::bad_alloc(); }
+        }
         {
             std::lock_guard lock(mutex_);
             tasks_.push_back(std::move(task));
@@ -91,12 +99,24 @@ private:
         }
     }
 
-    std::vector<std::thread> threads_;
+    void stop() noexcept {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        wake_.notify_all();
+        for (std::thread& thread : threads_) {
+            if (thread.joinable()) { thread.join(); }
+        }
+        threads_.clear();
+    }
+
     std::mutex mutex_;
     std::condition_variable wake_, idle_;
     std::deque<std::function<void()>> tasks_;
     unsigned running_ = 0;
     bool stop_        = false;
+    std::vector<std::thread> threads_; // last: destroyed first, after stop() has joined them
 };
 
 void SsdTier::AlignedFree::operator()(std::byte* p) const noexcept {
@@ -128,7 +148,7 @@ SsdTierStats ssd_tier_stats(const SsdTier* tier, const PrefixIndexStats& index, 
     out.slab_bytes            = slab_bytes;
     if (tier->budget()) {
         out.budget_bytes_per_hour  = tier->budget()->bytes_per_hour();
-        out.budget_available_bytes = tier->budget()->available_bytes();
+        out.budget_available_bytes = tier->budget()->available_bytes(SsdWriteBudget::Clock::now());
     }
     out.declined_snapshots = index.ssd_declined_snapshots;
     out.packed_images      = counters.packed_images;
@@ -390,6 +410,7 @@ void SsdTier::issue_write(PrefixCacheIndex& index, std::uint64_t tag, Job& job) 
     } catch (const std::exception& error) {
         // A transfer the file refuses fails like one the drive fails: the entries stay as they were.
         index.abort_ssd_write(job.job);
+        release_budget(job);
         ++counters_.write_failures;
         note_error(error);
         write_finished(job);
@@ -401,8 +422,17 @@ void SsdTier::issue_write(PrefixCacheIndex& index, std::uint64_t tag, Job& job) 
         return;
     }
     if (budget_) {
-        budget_->charge((job.job.transfers.size() + job.job.image_ssd_slabs.size()) * slab_bytes_);
+        // Settled to the bytes written: a packed image gives back what it saved. As if the written size had been
+        // taken at admission: min(taken, written), since what was taken is the level then when it fell short.
+        const std::uint64_t written = (job.job.transfers.size() + job.job.image_ssd_slabs.size()) * slab_bytes_;
+        budget_->refund(job.budget_taken - std::min(job.budget_taken, written));
+        job.budget_taken = 0;
     }
+}
+
+void SsdTier::release_budget(Job& job) noexcept {
+    if (budget_ && job.budget_taken != 0) { budget_->refund(job.budget_taken); }
+    job.budget_taken = 0;
 }
 
 void SsdTier::apply_codec(PrefixCacheIndex& index) {
@@ -429,6 +459,7 @@ void SsdTier::apply_codec(PrefixCacheIndex& index) {
                 note_error(error);
                 ++counters_.write_failures;
                 index.abort_ssd_write(job.job);
+                release_budget(job);
                 write_finished(job);
                 give_staging(std::move(job.staging));
                 packed_write_busy_ = false;
@@ -526,9 +557,13 @@ std::uint64_t SsdTier::write_back_target(const PrefixCacheIndex& index) const no
     return host - host / 4U;
 }
 
+// Blocked until a snapshot is published or the budget has refilled by the largest image since it blocked (as of
+// now: the level refills with time, not only when an image is offered), or is full: an image larger than the
+// bucket is written from a full one, so the threshold never passes it.
 bool SsdTier::budget_still_blocked(const PrefixCacheIndex& index) const noexcept {
-    return budget_blocked_ && index.snapshot_epoch() == blocked_epoch_ &&
-           budget_->available_bytes() < blocked_available_ + blocked_retry_bytes_;
+    if (!budget_blocked_ || index.snapshot_epoch() != blocked_epoch_) { return false; }
+    const std::uint64_t retry = std::min(blocked_available_ + blocked_retry_bytes_, budget_->bytes_per_hour());
+    return budget_->available_bytes(SsdWriteBudget::Clock::now()) < retry;
 }
 
 bool SsdTier::compute_wanted(const PrefixCacheIndex& index) const noexcept {
@@ -612,7 +647,7 @@ void SsdTier::start_write_backs(PrefixCacheIndex& index) {
                 // published or the budget allows another image.
                 budget_blocked_      = true;
                 blocked_epoch_       = index.snapshot_epoch();
-                blocked_available_   = budget_->available_bytes();
+                blocked_available_   = budget_->available_bytes(SsdWriteBudget::Clock::now());
                 blocked_retry_bytes_ = static_cast<std::uint64_t>(index.ssd_image_slab_count()) * slab_bytes_;
             }
             return;
@@ -626,6 +661,12 @@ void SsdTier::start_write_backs(PrefixCacheIndex& index) {
         write_slabs_in_flight_ += entry->host_slabs;
         ++writes_in_flight_;
         Job& added = *jobs_.emplace(tag, std::move(entry)).first->second;
+        // The budget is taken now, at the raw size: a packed image is charged only when it has been encoded, and a
+        // write admitted meanwhile must not spend the same bytes (issue_write settles to what is written).
+        if (budget_) {
+            added.budget_taken =
+                budget_->charge((added.job.transfers.size() + added.job.image_ssd_slabs.size()) * slab_bytes_);
+        }
         if (workers_ && added.job.image && slack && !packed_write_busy_) {
             if (staging_bytes_ == 0) { staging_bytes_ = (index.ssd_image_slab_count() + 1U) * slab_bytes_; }
             try {
@@ -761,7 +802,10 @@ void SsdTier::abandon() noexcept {
         std::lock_guard lock(codec_mutex_);
         codec_finished_.clear();
     }
-    for (auto& [tag, job] : jobs_) { give_staging(std::move(job->staging)); }
+    for (auto& [tag, job] : jobs_) {
+        give_staging(std::move(job->staging));
+        release_budget(*job); // an image still encoding was never submitted
+    }
     jobs_.clear();
     promotions_in_flight_  = 0;
     writes_in_flight_      = 0;

@@ -34,6 +34,9 @@ endif()
 infernix_add_test(infernix_host_memory_test GPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_memory.cpp"
   LIBRARIES infernix_core)
 set_tests_properties(infernix_host_memory_test PROPERTIES SKIP_RETURN_CODE 77)
+# The process page-locking limit (core/page_lock_limit.h): reservations, holds, a Host buffer refused before CUDA.
+infernix_add_test(infernix_page_lock_limit_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_page_lock_limit.cpp"
+  LIBRARIES infernix_core)
 
 set_tests_properties(infernix_device_test PROPERTIES
   ENVIRONMENT_MODIFICATION "INFERNIX_CUDA_SYNC=unset:")
@@ -184,7 +187,15 @@ if(TARGET infernix-serve)
     COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/cuda_stack/check_cuda_stack.py check
             $<TARGET_FILE:infernix-serve> --cuobjdump "${CUDAToolkit_BIN_DIR}/cuobjdump${CMAKE_EXECUTABLE_SUFFIX}")
   set_property(TEST infernix_cuda_stack_check APPEND PROPERTY LABELS cpu)
+  # The hot kernels' registers (tools/cuda_stack/cuda_register_record*.json; op-development.md, rule 8).
+  add_test(NAME infernix_cuda_register_check
+    COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/cuda_stack/check_cuda_registers.py check
+            $<TARGET_FILE:infernix-serve> --cuobjdump "${CUDAToolkit_BIN_DIR}/cuobjdump${CMAKE_EXECUTABLE_SUFFIX}")
+  set_property(TEST infernix_cuda_register_check APPEND PROPERTY LABELS cpu)
 endif()
+add_test(NAME infernix_cuda_register_tool_test
+  COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/cuda_stack/test_check_cuda_registers.py)
+set_property(TEST infernix_cuda_register_tool_test APPEND PROPERTY LABELS cpu)
 
 add_test(NAME infernix_pdl_wait_tool_test
   COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/cuda_stack/test_check_pdl_wait.py)
@@ -192,9 +203,9 @@ set_property(TEST infernix_pdl_wait_tool_test APPEND PROPERTY LABELS cpu)
 # PDL waits: no kernel may load, before its griddepcontrol.wait, from a parameter that
 # the platform's tools/cuda_stack/pdl_wait_allowlist*.json does not record as reviewed (a producer's output read
 # there is a race, whether the source or the compiler put the load above the wait).
-if(TARGET infernix_ops AND TARGET infernix_core AND TARGET infernix_nvfp4_non_rdc)
+if(TARGET infernix_ops AND TARGET infernix_core)
   file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/pdl_wait_objects_$<CONFIG>.txt"
-       CONTENT "$<JOIN:$<TARGET_OBJECTS:infernix_ops>;$<TARGET_OBJECTS:infernix_core>;$<TARGET_OBJECTS:infernix_nvfp4_non_rdc>,\n>\n")
+       CONTENT "$<JOIN:$<TARGET_OBJECTS:infernix_ops>;$<TARGET_OBJECTS:infernix_ops_relocatable>;$<TARGET_OBJECTS:infernix_core>,\n>\n")
   add_test(NAME infernix_pdl_wait_check
     COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/cuda_stack/check_pdl_wait.py check
             --objects-file "${CMAKE_BINARY_DIR}/pdl_wait_objects_$<CONFIG>.txt"

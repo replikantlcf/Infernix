@@ -437,9 +437,20 @@ struct KvCapacityPolicy {
     }
 };
 
+// The head a drafter ranks its candidates with: the model's full head (Full), screened where a screen applies, or
+// the artifact's proposal head (Optimized, --lm-head-draft: tools.convert --proposal's most frequent tokens, or
+// Inkling 2's shortlist from its stored ranking). Drafts only: verification keeps the output.
 enum class ProposalHead : std::uint8_t {
     Full,
     Optimized,
+    // Startup resolves it, per artifact, to the head measured fastest (Engine::options() then reports Full or
+    // Optimized): Optimized where the artifact carries a proposal head and a drafter that takes it runs, except the
+    // Qwen3.8-27B FP8 and NVFP4 heads under DFlash2 and DSpine, whose screened full head decoded 1.7-1.8 % faster
+    // (docs/maintainer/dflash.md), Qwen3.8-Flash-Next and Inkling 2 under DFlash2 (chat prompts, 2026-12-13: the
+    // proposal head 0.8 % slower on Dense8 and level on FP4-Local and IQ3_S; Inkling's shortlist 1.2 % slower over
+    // eight, 1-5.4 % faster in English but 24 % slower on a translation whose words it mostly lacks), and the
+    // offloaded-expert Qwen3.5 artifacts (the 122B's MTP rounds gained nothing); Full everywhere else.
+    Auto,
 };
 
 // Where the Vision tower's weights live between encodes (--vision-offload).
@@ -488,7 +499,7 @@ struct SpeculativeOptions {
     // then reports false and that length). False: every round drafts and verifies draft_tokens
     // (fewer only near the output limit; draft_min_p defaults to 0).
     bool draft_tokens_auto = false;
-    ProposalHead proposal_head = ProposalHead::Full;
+    ProposalHead proposal_head = ProposalHead::Auto;
     // Qwen3.8-Flash-Next and Inkling 2 DFlash2 (--draft-model): the companion artifact holding the
     // drafter (tools.convert --components dflash2), loaded beside the main artifact (Inkling 2 then
     // loads no DSpark). Qwen3.5/3.6 artifacts bundle their DFlash and DFlash2 drafters and refuse it
@@ -718,8 +729,10 @@ struct ContextCacheOptions {
     // needs the cache and a Host tier. Every model's prefix cache supports it.
     std::uint64_t ssd_capacity_bytes = 0;
     std::filesystem::path ssd_directory;
-    // The SSD tier's write budget: at most this many bytes written in any hour, as a bucket of one hour's
-    // bytes that refills continuously and keeps its level across restarts in ssd_directory. While it is
+    // The SSD tier's write budget: this many bytes written an hour on average, as a bucket of one hour's bytes
+    // that refills continuously at that rate (so a full bucket can pass up to twice it within one hour, and a
+    // snapshot larger than the bucket is written only from full) and keeps its level across restarts in
+    // ssd_directory (saved every minute and at exit). While it is
     // more than half full every snapshot the Host tier gives up is written; below that only those
     // expected to save the most prefill. 0 (the default) resolves to kDefaultSsdWriteBytesPerHour;
     // kSsdWritesUnlimited writes everything.
@@ -952,7 +965,8 @@ struct EngineOptions {
     // the 8-bit route in place of their 4-bit one (the engine warns at launch, as for expert_a16_activations).
     // Qwen4-35B-A3B (prompt calls alone): the NVFP4 experts on two A4 terms, Dense8's wide Q8 dense projections and
     // hyper-connection mixers on one int8 code per value (int8 tensor cores), and FP8 experts' wide jobs on one MXFP8
-    // term. Every other call keeps its route. An artifact with none of these (the Qwen3.6-35B-A3B and the official
+    // term; Dense8's BF16 attention parents through 8-bit copies made at load, which its decode and verification calls
+    // read too (on 16-bit activations). Every other call keeps its route. An artifact with none of these (the Qwen3.6-35B-A3B and the official
     // Qwen3.8-Flash-Next FP8 import), the reproducible route and the lossless route refuse it.
     bool a8_activations                = false;
     // 8-bit weights (--q8-weights; approximate, opt-in, never a default): BF16 projections converted at load to Q8
@@ -966,6 +980,14 @@ struct EngineOptions {
     // gather its rows zero-copy, as artifacts with offloaded experts already do, so its VRAM (1.18 GiB on
     // the 27B) goes to the KV and prefix caches. Same bits; a prefill chunk reads its rows over the link.
     bool embedding_host                = false;
+    // The 2-bit head screens (--no-head-screens: false). With them a head ranks or scores the vocabulary from a 2-bit
+    // copy and computes only the near-best rows exactly: the Qwen3.8-27B drafter's screened full head (FP8, NVFP4 and
+    // row-split Q8 heads under DFlash2 and DSpine, fitted at load), Qwen4's MTP proposal-head screen and its LM head's
+    // (the screened-lm-head fast path, artifacts converted with --screen-heads). False: every head is computed whole.
+    // A drafter's screen never changes the output (verification decides), only its speed; without the LM head's
+    // screen the default route does not select screened-lm-head, and asking for it (--fast-path) is refused.
+    // Inkling 2 has no head screens and refuses false.
+    bool head_screens                  = true;
     // Run every fast path qualified for this configuration (model geometry, activation precision
     // and KV format): routes whose arithmetic differs from the reproducible route but whose measured cost
     // stays within Infernix's numerical acceptance policy (docs/maintainer/model-quality.md
@@ -2243,7 +2265,8 @@ struct ScoreOptions {
     std::uint32_t top_k = 0;
     // The log-probabilities of candidates_per_position given tokens at every scored position, in
     // [0,kMaximumScoreTopTokens]: candidates holds them position-major (scored positions x
-    // candidates_per_position).
+    // candidates_per_position). Every candidate must be a public token: the call is refused otherwise
+    // (std::invalid_argument, before any forward, on every family).
     std::uint32_t candidates_per_position = 0;
     std::vector<TokenId> candidates;
     // Scored positions (0-based within the scored range, strictly ascending, at most
@@ -2614,6 +2637,9 @@ struct RuntimeStats {
     // Units that ran out of device memory, recovered by failing the running and paused requests while the
     // Engine kept serving (cumulative).
     std::uint64_t device_memory_recoveries = 0;
+    // Units whose workspace arena was too small for them (a plan that missed an allocation, ArenaExhausted),
+    // recovered the same way (cumulative). Any is a defect to report.
+    std::uint64_t workspace_overflow_recoveries = 0;
     std::uint64_t preemptions               = 0;
     std::uint64_t snapshot_restores         = 0;
     std::uint64_t replay_restores           = 0;
@@ -2694,6 +2720,8 @@ struct RuntimeStats {
     std::uint64_t hybrid_held_device_evictions   = 0;
     std::uint64_t hybrid_held_snapshot_losses    = 0;
     std::uint64_t hybrid_held_host_refusals      = 0;
+    // Host releases whose move copies could not be posted (each waits before it is planned again).
+    std::uint64_t hybrid_host_move_refusals      = 0;
     // Holds placed after a reply ending in a tool call (HybridPrefixCacheOptions::tool_call_hold).
     std::uint64_t hybrid_tool_call_holds         = 0;
     // The SSD tier (ContextCacheOptions::ssd_capacity_bytes; zero without one): its size and bytes

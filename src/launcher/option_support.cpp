@@ -59,6 +59,9 @@ constexpr std::array kRules = {
     // Numerics and routes.
     Rule{"--rope-yarn-factor", kQwen},      // Inkling has no RoPE and refuses it
     Rule{"--logits-dtype", kQwen | kInkling},
+    // The 2-bit head screens: the 27B drafter's (Qwen35Dense) and Qwen4's (FlashNext); the Qwen3.5 MoE heads (2,048 and
+    // 3,072 wide) have none, and Inkling 2 refuses the option.
+    Rule{"--no-head-screens", kDense | kFlash},
     Rule{"--fast-path", kQwen},             // Inkling registers no selectable fast path
     Rule{"--no-fast-path", kQwen},
     Rule{"--no-cuda-graph", kQwen35 | kInkling}, // Flash-Next does not read it
@@ -178,7 +181,7 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
     // A drafter artifact: what the configure page's drafter field offers (classify_family's accepts_draft_model). A
     // Qwen4-35B-A3B artifact that bundles its DFlash2 drafter takes none.
     if (flag == "--draft-model" && !model.accepts_draft_model) { return false; }
-    if (flag == "--lm-head-draft") {
+    if (flag == "--lm-head-draft" || flag == "--no-lm-head-draft") {
         // On Inkling its proposal/token_rank parameter, and a drafter it shortlists for (DSpark or a DFlash2 companion:
         // the Engine refuses the flag without one).
         return model.has_proposal && (kind != ModelKind::Inkling2 || model.has_dspark || model.has_draft_companion);

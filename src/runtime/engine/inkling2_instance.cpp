@@ -253,7 +253,7 @@ std::vector<std::filesystem::path> inkling2_dflash2_companions_beside(const std:
 }
 
 EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_drafter,
-                                         const std::vector<std::filesystem::path>& dflash2_companions) {
+                                         const std::vector<std::filesystem::path>& dflash2_companions, bool ranking) {
     refuse(options.reference && !options.lossless, "--reference implies --lossless");
     refuse(options.reference && options.kv_cache != KvCacheStorage::BFloat16,
            "the design reference is built for --kv-dtype bf16 only (V stored as FP16); the coded formats are not yet");
@@ -404,6 +404,8 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
                                 (packed ? "; a request with a row that has no packed form fails" : ""));
         }
     }
+    refuse(!options.head_screens, "--no-head-screens does not apply: Inkling 2 has no head screens (its DSpark and "
+                                  "DFlash2 shortlist is --lm-head-draft)");
     refuse(options.rope_yarn_factor != 1.0F, "--rope-yarn does not apply: the model has no RoPE (its relative attention "
                                              "and log-scaled scores reach 1,048,576 positions natively)");
     if (options.embedding_host) {
@@ -599,6 +601,22 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
         refuse(true, "--spec drafts with DSpark (--spec dspark) or a DFlash2 companion (--spec dflash2 --draft-model FILE)");
     } else {
         spec.draft_model.clear();
+    }
+    // Over eight chat prompts (docs/inkling2-mini.md, 2026-12-13) the shortlist took DSpark's decode 2.9 % faster
+    // (-8.4 % on a translation into French, German and Spanish, whose words it mostly lacks), the output unchanged:
+    // ProposalHead::Auto takes it there. Under DFlash2 it was 1-5.4 % faster in English but 24 % slower on that
+    // translation, 1.2 % slower overall: the whole head stays DFlash2's default.
+    if (spec.proposal_head == ProposalHead::Auto) {
+        const bool drafts = spec.backend == SpeculativeBackend::DSpark || spec.backend == SpeculativeBackend::DFlash2;
+        const bool dspark = spec.backend == SpeculativeBackend::DSpark;
+        spec.proposal_head = options.purpose == EnginePurpose::Generation && ranking && dspark ? ProposalHead::Optimized
+                                                                                               : ProposalHead::Full;
+        if (options.purpose == EnginePurpose::Generation && drafts) {
+            report(options, spec.proposal_head == ProposalHead::Optimized
+                                ? "Inkling 2: drafting head: the shortlist (--lm-head-draft), measured fastest"
+                            : !ranking ? "Inkling 2: drafting head: the whole vocabulary (the artifact stores no ranking)"
+                                       : "Inkling 2: drafting head: the whole vocabulary, measured fastest for DFlash2");
+        }
     }
     refuse_option(options.purpose == EnginePurpose::Generation && spec.proposal_head == ProposalHead::Optimized &&
                       spec.backend != SpeculativeBackend::DSpark && spec.backend != SpeculativeBackend::DFlash2,

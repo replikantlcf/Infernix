@@ -412,7 +412,7 @@ Outside Phase A:
     plain decoding on 14 of 16 segments ([Routes](../qwen4-35b-a3b.md#routes-and-precision)). Resident experts with
     DFlash2 and `--draft-tokens auto` take rounds of five and six rows at one draft a row since 2026-12-08
     (`kRowsResidentMaxRows`; 10 and 12 columns, the experts on their exact route: the narrow kernels, then the limb
-    route, the same bits; the dense projections on the Exact route, whose 8-bit fast paths take prompt calls only).
+    route, the same bits; the dense projections on the Exact route, whose 8-bit activation routes take prompt calls only).
     A row count without a measured prior (five to eight rows) leaves every 8th round plain until it has its own plain
     cycles (`rows_propose`), and its gain average restarts then (`RowsCycles::gain_rounds`), so the prior's guess does
     not price drafting for good. Dense8, sampled: five lanes +2.9 %, six level, seven and eight level; rounds of seven
@@ -928,13 +928,24 @@ and battery.
   route in prefill calls (below). **`--lossless`** keeps its own correctly rounded kernels.
 - **Dense8's default prompt class is int8 A8 and two-term FP4 (owner, 2026-12-12).** Dense8's default route takes
   `--a8-activations`' prompt routes (`models::qwen4::resolve_a8_activations`). It reads the stored formats from the
-  first load plan, since config.json does not say them, and the start then replans with the 8-bit prompt copies; the
+  first load plan, since config.json does not say them, and the start then replans with the 8-bit parent copies; the
   resolved options record it. Against the 16-bit class (RTX 5090, INT8 KV, 2026-12-11):
   - **Prompts:** +27.6 % at ~8K tokens, +23.3 % at ~64K.
   - **KL from Qwen's FP8 model:** 0.068791 against 0.066477 (512-token windows) and 0.052546 against 0.049695 (4,096),
     below SGLang's 0.070627 and 0.053554.
   - **Decode:** level, plain and DFlash2, except one prose prompt (−7.6 %, acceptance).
   - **VRAM:** 205 MiB more for the 8-bit parent copies.
+  - **Decode reads the 8-bit parents too (`A8Routes::qsa_parent_q8`, owner, 2026-12-12).** Decode and verification read
+    the QSA parents [9,856, 2,048] through those copies on 16-bit activations (`select_q8_n9856_k2048`: 23.7-26.7 →
+    12.9-15.6 µs at 1-16 columns, level at 64). It is a weight route, so the shared expert keeps its early fork.
+    Against the BF16 parents: plain decode +4.2 to +4.4 % on code, edit, math and prose prompts; one-lane DFlash2 +1.4 /
+    +2.1 / +6.8 % on code, edit and prose but −2.9 % on math, whose text and acceptance changed (403 of 569 drafts
+    accepted against 395 of 523; a verified column 2.7 % cheaper, its rounds 10.6 % longer each; code / edit 2.0 /
+    2.3 % cheaper a column, prose 0.4 % dearer); four lanes level (+1.4 %, inside the 1.8 % between identical runs);
+    64 WikiText-2 segments of 512 + 256 tokens at one lane +1.0 % (three processes an arm, ranges apart: 2.8 % less a
+    round, 1.7 % fewer accepted drafts). KL 0.066850 against 0.066930 (512) and 0.049648 against 0.050128 (4,096).
+    It failed its pre-registered bar (every category faster, plain and drafted) on math alone; the owner adopted it
+    with that prompt's loss, as long as everything else was faster.
 
   `--a16-activations` keeps the 16-bit class on both NVFP4 artifacts: three A4 prompt-expert terms (16-bit's error in
   less time, below), two int8 limbs and 16-bit mixer operands. `--no-fast-path expert-a4-residual-3` beside it gives
@@ -1134,8 +1145,9 @@ and battery.
   - the shared expert, gate/up projected on int8 tensor cores and then SwiGLU from BF16 gate and up (the fused
     BF16-rate call took 123 us a layer at 4,096 columns), and its [2,048, 512] down, since the one-limb kernel admits
     K >= 512 (41.1 against the row-split ring's 57.5 us at 4,096 columns);
-  - the QSA parent through a Q8 copy made at load (`Parameters`' prompt_q8, about 215 MiB): Dense8 stores it in BF16,
-    which decode and verification keep reading (745 us a 4,096-column call on BF16 tensor cores).
+  - the QSA parent through a Q8 copy made at load (`Parameters`' parent_q8, about 215 MiB): Dense8 stores it in BF16,
+    which decode and verification read through the same copy since 2026-12-12 (§9.4's `qsa_parent_q8`; 745 us a
+    4,096-column call on BF16 tensor cores).
   Both changes left the routes' prompt KLD within its interval (WikiText-2, 200 chunks against the lossless NVFP4
   reference: `--expert-a4-activations` 0.0731 -> 0.0736, `--a8-activations` 0.0330 -> 0.0333).
 - **The TMA feeds of the q8-dual-int8 linear (2026-12-06, op bench, the same bits).** At [12,288, 2,048] x 4,096
@@ -1216,6 +1228,12 @@ and battery.
   adopted, its hash and UVA gather become graph nodes.
 - **Rounds.** A round is graph → sampler → drafter graph → verify graph, with the n-gram rows supplied as §7
   describes. Decision lanes, FIFO ingress, preemption and Replay are the Flash-Next Program's.
+- **The DFlash2 commit forks (resident experts, 2026-12-12).** A graphed commit with the drafter's context runs the
+  GDN fold, the QSA tails and the PLE commit on a side branch beside the context's ring writes, which read none of
+  them; the graph joins both. The commit after its gate took 67-85 instead of 80-107 µs at W2-8 (node traces), and
+  DFlash2 decode on Dense8 gained +0.20 / +0.47 / +0.46 / +0.36 % on code / edit / math / prose (six server starts an
+  arm in both orders, the same tokens; every pair's mean +0.37 ± 0.22 %, code's own interval including zero); four
+  lanes were level. The offloaded expert cache's configurations keep the serial commit (not measured).
 
 ## 11. Prefill
 
@@ -1457,7 +1475,9 @@ and battery.
     same with the rounds kept from drafting (924-940) and with the rows shapes left out of the startup capture (84 ->
     59 graphs: 922-923), all with plain decoding's tokens on 16 of 16 segments: within the spread. A temporary switch
     lifting the resident cap to 8 rows (BQ-01's ceiling) gave at six lanes +12.0 / +8.6 % (Dense8) and at eight -0.9 /
-    -1.2 % (Dense8) and +5.2 / +2.8 % (bit-exact), greedy / sampled; it is BQ-01's to land. Greedy tokens against MTP
+    -1.2 % (Dense8) and +5.2 / +2.8 % (bit-exact), greedy / sampled. BQ-01 (`91151d175`, 2026-12-08) landed rounds of
+    five and six rows for DFlash2 with `--draft-tokens auto` (`kRowsResidentMaxRows`; seven and eight rows lost on Dense8,
+    0.977 and 0.938, and decode plain); `mtp-rows` keeps its rounds within 8 columns. Greedy tokens against MTP
     auto (16 segments): Dense8 14 / 14 / 15 equal at C = 2 / 3 / 4, bit-exact 12 / 15 at C = 2 / 4, first apart
     between the 11th and 175th token; MTP auto's own two runs parted on one segment at C = 2, and DFlash2 parted from
     MTP auto at C = 4 on the same segment and token as `mtp-rows`. Qwen3.8-Flash-Next (QAD Dense8, its n-gram table):
@@ -1478,8 +1498,8 @@ and battery.
     faster sampled at one lane on the NVFP4 artifacts (3 % slower on FP8) and 1.5-2.3 times as fast on the CLI's chat
     prompts at one lane (chat prompts at C >= 2 not measured); the cells left are within 2 %. The owner kept one
     drafter on general experience rather than give MTP a lane-count range of its own at C = 3-4.
-  - **Still owed:** the served corpus (B3); C = 5-8 once rounds of five to eight rows draft at resident experts
-    (BQ-01).
+  - **Still owed:** the served corpus (B3); the drafters at C = 5-8, now that DFlash2 drafts rounds of five and six
+    rows at resident experts (BQ-01) and `mtp-rows` does not.
   - **One drafter.** The winner per lane count becomes the registered choice; if the two cross, each lane-count range
     gets its own.
   - **Lengths and companions.** `--draft-tokens auto`, the n-gram copy setting and the head choice come from the same
@@ -2024,6 +2044,7 @@ shared-expert fork and the QSA decode attention's 256-thread launch, §9.2).
 | Router-chain fusion, L2 weight self-prefetch | tried on Flash-Next (its design §19.3.33, §19.3.20c); a PDL boundary ends 0.6-0.9 µs after its producer |
 | QSA decode and verification attention on tensor cores (§9.2's M64N8 mapping) | not built. The SIMT kernel is latency-bound, not issue-bound (ncu: 12.7 µs at one column, 66 CTAs, SM 19 %, occupancy 33 %; 23.2 µs at four, 1.55 waves). The 256-thread launch took the occupancy instead; the estimated remaining gain was ≤ ~1.5 %, drafted at long contexts only |
 | GDN gated RMSNorm folded into the output projection's operand load | not built: the norm's own time is absorbed by the projection's wait (the row above), leaving ≤ ~1 % from one fewer boundary |
+| The router's narrow calls split by column (one or two columns a CTA, the same sums a column) | the op won (1.4-1.6× at 2-8 columns on [257, 2,048], the same bits), but DFlash2 decode moved −0.17 to +0.03 % (2026-12-12): the MoE layer is at its DRAM floor from the router's start, so an earlier expert gate/up start (−1 to −1.7 µs) did not move the layer's end, and the dispatch lost its co-residency beside the router's CTAs. Router + dispatch fusion, aimed at the same earlier start, was dropped on the same evidence |
 
 Open, not built: the GDN verification recurrence as chunk-8 products on tensor cores (the prompt route's chunk math).
 - **Cost:** `record_conv` takes 208 µs of a 4.8 ms short-context DFlash2 round, at occupancy 12.8 % and FMA 9.5 % (ncu).

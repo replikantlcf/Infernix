@@ -128,6 +128,16 @@ int run_tests() {
     failures += check(unspecified.speculative.backend_auto && unspecified.speculative.draft_tokens_auto &&
                           unspecified.speculative.backend == infernix::SpeculativeBackend::None,
                       "the CLI's default speculation is not --spec auto --draft-tokens auto");
+    // The drafting head: automatic without a flag (the Engine resolves it per artifact), else the one named.
+    failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello"}).speculative.proposal_head ==
+                              infernix::ProposalHead::Auto &&
+                          unspecified.speculative.proposal_head == infernix::ProposalHead::Optimized &&
+                          parse({"infernix", "model.ninfer", "--prompt", "hello", "--no-lm-head-draft"})
+                                  .speculative.proposal_head == infernix::ProposalHead::Full,
+                      "the CLI's drafting head is not automatic by default, or a head flag was ignored");
+    failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello"}).head_screens &&
+                          !parse({"infernix", "model.ninfer", "--prompt", "hello", "--no-head-screens"}).head_screens,
+                      "the CLI's head screens are not on by default, or --no-head-screens was ignored");
     const auto off = parse({"infernix", "model.ninfer", "--prompt", "hello", "--spec", "off"});
     failures += check(!off.speculative.backend_auto && !off.speculative.draft_tokens_auto &&
                           off.speculative.backend == infernix::SpeculativeBackend::None,
