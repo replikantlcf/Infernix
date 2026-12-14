@@ -153,9 +153,12 @@ for token.
   be accepted verify more of theirs. How many drafts a round verifies is the number their calibrated
   drafts make fastest on the verify times the rounds measure (a batch size whose drafted rounds turn
   out slower than its plain ones decodes plainly, trying drafts again now and then). Each request's
-  tokens are still its plain decoding's. A request with presence or frequency penalties, a token constraint, forced tokens
-  pending or less than a block of context left decodes plainly, and so does every request beside it
-  in that round; so does a round under `--no-cuda-graph`.
+  tokens are still its plain decoding's. A request with presence or frequency penalties decodes plainly
+  but no longer holds back the requests beside it: under `--draft-tokens auto` they draft and it rides
+  their round with one token (two requests, one penalised: the other's reply 41 % faster, the
+  penalised one's 1 % slower). A request with a token constraint, forced tokens pending or less than
+  a block of context left decodes plainly, and so does every request beside it in that round; so does
+  a round under `--no-cuda-graph`.
 - `--lossless` runs without a drafter.
 
 ### `--lm-head-draft`
@@ -325,7 +328,8 @@ infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtyp
 - Several requests decoding together: a request takes its copy (at most 7 drafts, the round's group of 8 columns) when
   the copy's expected tokens beat its drafter block's, and the round's drafts are shared out as the drafter's are.
   Without a drafter any copy is taken; with a fixed `--draft-tokens K`, copies of at least K.
-- A request with presence or frequency penalties or a token constraint decodes plainly, as with the drafters. A request
+- A request with presence or frequency penalties or a token constraint decodes plainly, as with the drafters (one with
+  penalties rides beside copying requests when copies are the only drafts, as with the drafters). A request
   under a JSON grammar or the reasoning ban copies: each column samples under its own mask.
 - Sources are the request's own prompt and output; there is no archive shared between requests. The index takes about
   36 bytes a token of the context rounded up to a power of two, in RAM, for each lane (18 MiB a lane at 256K), and
@@ -478,7 +482,7 @@ Measured quality per format: [design §7.6](maintainer/inkling2_mini-design.md#7
 - **The prefix cache** is on by default in `infernix-serve` (the `infernix` CLI runs without it). It
   caches only state computed from prompts, so a continuing turn would resume at the previous prompt's
   end and prefill the previous reply again; the server's idle [next-turn prefill](serving.md#next-turn-prefill)
-  (`--cache-next-turn-ms`, 1 s by default, off on `--lossless`) prefills the reply as the next request will
+  (`--cache-next-turn-ms`, 150 ms by default, off on `--lossless`) prefills the reply as the next request will
   render it once nothing else runs, so the next turn resumes at the history's end. Requests arriving together that share a long prefix (one
   document, different questions) prefill it once: the others wait for the first's snapshot where they
   diverge (four questions on a 122K-token document, 7.5K tokens past its last snapshot: 1.4-2.0 s to

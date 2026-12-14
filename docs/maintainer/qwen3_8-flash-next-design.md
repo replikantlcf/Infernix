@@ -2181,7 +2181,11 @@ bigram, 8-15 the trigram; EOS closes windows and pads the start; vision placehol
 and `NgramVolume::read_rows` probes a direct-mapped, pageable 2^20-row cache (~170 MB, alive with
 the Program), reading each distinct missing 4 KiB block once through a 64-deep polled ring (S1).
 Prefill and forced-token calls read their rows before the launch and upload them with the io
-(`upload_pinned`; prefill: the whole layout). Verification rounds (S2), and plain decode rounds
+(`upload_pinned`: everything before the rows, the call's own columns' rows and the MTP and vision words after the
+rows; since 2026-12-14, candidates MR-12, not the whole layout, whose rows are sized for the widest call: on the 35B
+Dense8 with its FP8 volume a 6-token header call took 12.05-12.15 → 11.74-11.90 ms and the two-call continuing
+turns of 16-63 tokens 31.97-32.68 → 31.45-31.85 ms, every run of the new build below every run of the old, ids
+unchanged). Verification rounds (S2), and plain decode rounds
 with a row missing from the host cache (S4b), read them after the launch: the verify graph runs `upload_pinned_when` (Core) before `ple_embed`, which copies the
 rows from the pinned io once the pinned ready word equals the round's io `gate` word. The anchor
 column (committed tokens) and every column of an n-gram copy row are read while the drafter runs;
@@ -7042,8 +7046,8 @@ shipped profile. It published no gain.
 
 - **State.** `expert_cache::SavedState` = every key's LFRU count and the resident keys by score,
   highest first (`ExpertResidency::saved_state`). File `NINFQ4ES` v1 (`expert_cache/expert_state.{h,cpp}`):
-  magic, version, an identity string, key count, counts, ranking, footer; written through `.tmp` and
-  a rename; a load returns the state or the reason it was refused (missing, other identity or key
+  magic, version, an identity string, key count, counts, ranking, footer; written through a new
+  `<file>.<pid>-<n>.tmp` (core/temporary_sibling.h) and a rename; a load returns the state or the reason it was refused (missing, other identity or key
   count, truncated). The identity is the artifact's absolute path, size and modification time: the
   experts and records, not the build. Last-use times and the clock are not saved: the policy's clock
   restarts at 0 and every seeded count is capped at 16 (`kSeedCountCap`), so an expert used heavily
@@ -7065,7 +7069,7 @@ shipped profile. It published no gain.
   CLI and serve: `--expert-state FILE|off`, default `<artifact>.expert-state`.
 - **Tests.** `test_expert_cache.cpp`: seed fills the policy's capacity, skips duplicates, residents
   and out-of-range keys, copies each key into its own frame; the state file round-trips and is
-  refused for another identity, key count, a missing or a truncated file, with no `.tmp` left.
+  refused for another identity, key count, a missing or a truncated file, with no temporary file left.
   Option parsing in the CLI and serve option tests. Model-level check (cold/warm/warm/cold, ids and
   speed): rig `fn/rigs/conc/s4b.bat`.
 - **Measured** (2026-10-05, RTX 5090, recipe B dense8m, INT8 KV, cold CLI code prompt, 400 tokens,
@@ -9769,6 +9773,18 @@ from run to run. The 122B's gated stream takes the same path (`qwen3_5/execution
 logs `prefill copy-ahead:` (debug) with the guess's precision (copied ahead and routed) and recall (heavy experts
 copied ahead).
 
+Since 2026-12-14 (candidates RX-99) Qwen4's guess routes to each expert's column count alone
+(`ops::moe_route_counts`: the route's own top-k selection, counted into 32 striped histograms and merged), not to
+a full routing and dispatch; the host reads E counts instead of E + 1 offsets. The guess and so the copied experts
+are unchanged (Flash-Next Dense8: 6,737 experts ahead, precision 0.999, in every arm). Measured with
+`infernix_bench -p 4096,16384 -n 1 -r 3 --spec off`, two runs an arm, C K E F F E K C, Flash-Next NVIDIA NVFP4
+Dense8 on its volume: pp4096 2,376-2,381 → 2,405-2,411 tok/s (+1.25 % by median), pp16384 8,235-8,236 →
+8,229-8,244 (+0.01 %); a later single run of the committed form gave 2,389 and 8,241. Recording the split's event
+before the guess (RX-100, so the host prices the split while the guess runs) did not resolve: +0.74 % alone, −0.4 %
+beside the counts; not kept. The 35B FP8 run of the same arms gated no call (its experts fit VRAM and RAM at these
+lengths), so its arms ran one path: 5,004-5,126 tok/s at pp4096, the harness's spread, within which the counts' gain
+lies; the guess's work is smaller either way. The 122B (Qwen3.5) keeps the routing-and-dispatch guess (no local artifact to measure it).
+
 The guess input (since 2026-11-09, candidates YH-02, after imp #3052): the call's residual streams as this layer's
 MoE input was mixed from them, each normed with the next layer's own MLP hyper-connection norm weights and averaged
 over the streams without the mixer's gates (`ops::hyper_connection_normed_stream_mean`, one memory-bound kernel that
@@ -12240,6 +12256,11 @@ They are the artifact's last objects; the loader binds a copy only for the path 
   8-bit head's values rather than the source's BF16), 178.8 MB beside the weights, only where
   `screened-lm-head` will run (asked for, or qualified in the configuration). The path is registered there
   since 2026-12-14, measured faster against the exact head on 2026-12-14 (RTX 5090, INT8 KV, `decode_quality_gen` 16 x (512 + 256) greedy, two rounds in reversed order, decode-phase seconds): plain one lane -1.1 % and -0.8 %, DFlash2 one lane -1.7 % and -0.1 %, two lanes -3.6 % and -3.0 %, with the screen's 178.8 MB taken from the expert cache; its greedy ids differ from the exact head's in 4 (plain) to 14 (DFlash2) of 16 segments, as the stored screen's do on NVFP4-QAD Dense8 (5 of 16) and as the exact head's own plain and DFlash2 routes do (15-16 of 16), and judged against the lossless route the mean regret moved 0.053 -> 0.062 plain, 0.087 -> 0.083 and 0.066 -> 0.037 with DFlash2 (NVFP4-QAD Dense8's stored screen: 0.0286 -> 0.0290 plain). The fit's own load time was not measured apart from the start.
+  Its first push judged the fit from config.json, which does not record the dense format the registry is keyed by, so the
+  default route fitted no screen and ran the exact head (9,655 expert frames, the exact arm's) until the fix the same day:
+  the fit and the selection now read the plan's stored formats, the default route holds the screen (9,589 frames, the
+  screened arm's ids token for token), and `--no-fast-path screened-lm-head`, refused until then, leaves the fitted
+  screen out (the qwen4 `head_screen` real case).
 
 **Measured (ABBA, RTX 5090, NVIDIA FP4-Local, INT8 KV, 2026-10-25).** The screened draft head, MTP 3 with
 `--lm-head-draft`: decode +1.6 % (4 of 4 blocks, worst +1.2 %); with automatic draft lengths +6.3 % pooled,

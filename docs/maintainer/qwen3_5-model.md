@@ -154,6 +154,13 @@ y = output(a * sigmoid(gate))
 
 Q and gate have one D-dimensional vector per query head. K and V have one per KV head, with each
 KV head serving a consecutive group of query heads. The gate is neither normalized nor rotated.
+
+Every RoPE rotation but the lossless route's forms its angle as the FP64 position times the pair's FP64 inverse
+frequency (theta 1e7: the correctly rounded table), less its nearest whole turn, then FP32 sine and cosine
+(`ops/common/rope_angle.cuh`): the split Op, the fused norm forms and the QSA rotations share that arithmetic and its
+bits. Before 2026-12-14 an unscaled rotation multiplied FP32 position and frequency; the angle erred by up to about
+0.06 rad near 1M positions, and the Op failed its FP64 criterion from about 218K (candidates RX-94/95). That fix changed
+the default and reproducible routes' bits on every Qwen artifact; the lossless route keeps its own kernels and bits.
 The logical cached values are normalized/rotated K and projected V. Prefill appends a chunk and
 uses causal attention; decode appends one column and attends over the visible prefix.
 
@@ -442,7 +449,11 @@ LMDeploy, mlx-vlm, TGI; vLLM, SGLang and TensorRT-LLM composite over a backgroun
 frames with alpha are composited over white. It then resizes to
 merge-aligned dimensions, normalizes RGB and packs BF16 patch rows. Each row contains
 `3 * 2 * 16 * 16 = 1536` values in the defined channel/temporal/spatial order. Images repeat their
-frame to supply the temporal pair.
+frame to supply the temporal pair: an image's prepared payload keeps each patch's 768 samples
+(channel-major 16 × 16 rows, `frontend/vision_patches.h`) and the tower uploads them into the item's
+residual buffer, where `ops::vision_expand_still_patches` writes both planes' words with the same
+normalization (v / 127.5 − 1, each step correctly rounded in FP32), bit for bit the frontend's former
+rows; a video's payload is its BF16 rows (since 2026-12-14, candidates RX-87).
 
 The official Vision towers have depth 27, hidden width 1152, intermediate width 4304 and 16 heads
 of dimension 72. The learned position table is a 48×48 grid. Patch projection and interpolated

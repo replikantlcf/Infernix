@@ -251,6 +251,13 @@ loop:
     stop
 ```
 
+Q_j's denominator is the represented q_v mass of the untaken candidates, summed as the proposal's draw sums it.
+Until 2026-12-14 the kernel took one minus the taken mass, which FP32 rounding loses when an earlier sibling holds
+nearly all of q_v: a second sibling under a first of q = 1 - 2^-23 was accepted about 79 % of the time where 50 % is
+right, and never once that q rounded to one (candidates RX-107). The fix changes the tokens and accepted lengths of
+sampled tree rounds (Qwen3.5 and Qwen4, DFlash2 and n-gram trees) on the default and reproducible routes; greedy, chain,
+Gumbel and transport rows keep their bits.
+
 Counter keys use the logical position `L + depth + 1` of the emitted token, exactly as the chain
 does (`L` is the old round length). One node per depth is processed in a walk, so no key repeats.
 With m=1 the loop is the chain acceptance, bit for bit. Greedy rows accept the child equal to the
@@ -490,9 +497,11 @@ pages and table rows.
    records of R rows of W columns a layer (within a one-row round's storage): on resident experts as
    its shape's CUDA Graph, on offloaded experts uncaptured (below). Each tree
    column's target is the logits column of the first path holding it, gathered into a [vocab, N]
-   workspace buffer; `speculative_accept_sparse_tree` verifies the tree as above.
+   workspace buffer in one launch (ops::gather_listed_columns; a batch of N device copies ran on a copy engine,
+   60-100 us a round, candidates RX-105); `speculative_accept_sparse_tree` verifies the tree as above.
 3. The row of the first path through the accepted path's last column becomes row 0 of an ordinary
-   one-row round of width W: its GDN records re-laid layer by layer into the one-row view, its PLE
+   one-row round of width W: its GDN records moved into the one-row view (every layer and plane in one launch,
+   core::promote_gdn_replay_row; nothing when the layout is already the commit's), its PLE
    and QSA records, MTP residual columns and DFlash2 features copied into place, and for a side row
    its pages (K/V of every attention layer, MTP cells, pooled keys) copied over the lane's. The
    commit, the MTP catch-up and the DFlash2 context are a one-row round's, unchanged.

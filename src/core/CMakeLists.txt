@@ -28,8 +28,10 @@ add_library(infernix_core STATIC
   link_probe.cu
   power_throttling.cpp
   temporary_switches.cpp
+  temporary_sibling.cpp
   vram_budget.cpp
   gdn_replay_records.cpp
+  gdn_replay_promote.cu
   cyclic_kv_cache.cpp
   host_context_arena.cpp
   host_kv_arena.cpp

@@ -15,13 +15,14 @@
 #include "models/qwen4/program/ngram_tree_testing.h"
 #include "models/qwen4/program/program_impl.h"
 
-#include "core/copy_batch.h"
 #include "core/dtype.h"
+#include "infernix/ops/rows.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/speculative_round.h"
 #include "infernix/ops/speculative_tree.h"
 
 #include <algorithm>
+#include <span>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -131,10 +132,12 @@ bool differ(const std::byte* a, const std::byte* b, std::size_t bytes, DType dty
 }
 
 // The first largest of a column's values over [0, domain) (NaN never largest).
-std::int32_t host_argmax(const std::byte* column, std::int32_t domain, DType dtype) {
+std::int32_t host_argmax(const std::byte* column, std::int32_t domain, DType dtype,
+                         std::span<const std::int32_t> excluded = {}) {
     std::int32_t best = 0;
     double value      = -HUGE_VAL;
     for (std::int32_t v = 0; v < domain; ++v) {
+        if (std::find(excluded.begin(), excluded.end(), v) != excluded.end()) { continue; }
         const double x = host_value(column, static_cast<std::size_t>(v), dtype);
         if (x > value) {
             value = x;
@@ -218,27 +221,9 @@ void ProgramImpl::promote_path_row(std::int32_t row, std::int32_t rows, std::int
     }
     // GDN replay records: the verification recorded `rows` rows of W columns a layer (layer l's row r at outer index
     // l * rows + r, verify_paths); the commit folds the one-row round's view of the storage (l * capacity). Row
-    // `row` of each layer moves to its place, one block (a row of W columns) at a time. With rows >= capacity every
-    // block moves down, onto storage no later layer still reads: increasing layers. With rows < capacity (more record
-    // rows than the tree's paths: rows rounds of more lanes) every block moves up, above every earlier layer's source
-    // (row < rows): decreasing layers.
-    const auto capacity = static_cast<std::size_t>(records_.spec.record_capacity);
-    if (row != 0 || static_cast<std::size_t>(rows) != capacity) {
-        const GdnReplayRecords view = records_.narrowed(W, rows);
-        const auto gdn_layers       = static_cast<std::size_t>(records_.spec.layers);
-        const auto verified         = static_cast<std::size_t>(rows);
-        const bool upward           = capacity > verified;
-        for (const Tensor* plane : {&view.conv, &view.key, &view.value, &view.gate}) {
-            const std::size_t run = plane->bytes() / (verified * gdn_layers);
-            auto* base            = static_cast<std::byte*>(plane->data);
-            for (std::size_t k = 0; k < gdn_layers; ++k) {
-                const std::size_t l  = upward ? gdn_layers - 1U - k : k;
-                std::byte* to        = base + run * l * capacity;
-                const std::byte* src = base + run * (l * verified + static_cast<std::size_t>(row));
-                if (to != src) { CUDA_CHECK(cudaMemcpyAsync(to, src, run, cudaMemcpyDeviceToDevice, s)); }
-            }
-        }
-    }
+    // `row` of each layer moves to its place in one launch (candidates RX-106: a device copy a layer and plane cost the
+    // host ~0.7 ms a tree round).
+    promote_gdn_replay_row(records_, W, rows, row, s);
     if (row == 0) { return; }
     // PLE convolution inputs [width, W, rows]: row `row` onto row 0.
     {
@@ -530,18 +515,13 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
             if (at < 0) { at = r * W + i; }
         }
     }
-    const std::size_t column_bytes = static_cast<std::size_t>(vocab_) * dtype_size(logits.dtype);
-    // The gathered columns live in the workspace until the acceptance has read them.
+    // The gathered columns live in the workspace until the acceptance has read them. One launch gathers them (a batch
+    // of N device copies ran on a copy engine: 60-100 us a round, candidates RX-105).
     auto gather_scope        = work_->scope();
     const Tensor tree_logits = work_->alloc(logits.dtype, {vocab_, N, 1});
     {
-        CopyBatch gather(s);
-        for (std::int32_t c = 0; c < N; ++c) {
-            gather.add(static_cast<std::byte*>(tree_logits.data) + column_bytes * static_cast<std::size_t>(c),
-                       static_cast<const std::byte*>(logits.data) + column_bytes * static_cast<std::size_t>(source[c]),
-                       column_bytes);
-        }
-        gather.flush();
+        Tensor gathered = tree_logits.view({vocab_, N});
+        ops::gather_listed_columns(logits, source, gathered, s);
     }
     const TreeIo& io = plan_.tree_io;
     const auto tree_word = [&](std::size_t offset) { return static_cast<std::int32_t*>(tree_device_.p) + offset; };
@@ -607,17 +587,29 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
         if (row.path_length[r] > A && row.path_columns[r][A] == last) { taken = r; }
     }
     if (taken < 0) { throw std::logic_error("Qwen4: tree acceptance returned a path of no verification row"); }
-    const ops::SamplingConfig& sampling = lane.sampling;
+    // The acceptance's own sampler: the lane's with the reasoning ban applied (configs[0] above).
+    const ops::SamplingConfig& sampling = configs[0];
     if (row_check && sampling.temperature <= 0.0F && sampling.presence_penalty == 0.0F &&
         sampling.frequency_penalty == 0.0F) {
         // A greedy walk of the tree over the call's own logits (each node's from the first row holding it): the
-        // child carrying the node's argmax, until none does; its tokens and drafts must be the acceptance's.
+        // child carrying the node's argmax, until none does; its tokens and drafts must be the acceptance's. Under the
+        // reasoning ban the turn ends and the withheld token take no probability until the walked prefix holds the
+        // close token, as the acceptance applies it (candidates RX-108: an unrestricted maximum flagged a correct
+        // round as a mismatch).
+        std::vector<std::int32_t> banned;
+        if (sampling.reasoning_close >= 0) {
+            for (const std::int32_t id : {sampling.reasoning_ends[0], sampling.reasoning_ends[1], sampling.reasoning_withheld}) {
+                if (id >= 0) { banned.push_back(id); }
+            }
+        }
         std::vector<std::int32_t> walked;
         std::int32_t node_row = 0, depth = 0, accepted = 0;
         for (;;) {
             const std::int32_t node   = row.path_columns[node_row][depth];
             const std::byte* node_logits = tree_host.data() + column_size * static_cast<std::size_t>(source[node]);
-            const std::int32_t target = host_argmax(node_logits, token_domain_, logits_dtype);
+            const bool closed = std::find(walked.begin(), walked.end(), sampling.reasoning_close) != walked.end();
+            const std::int32_t target = host_argmax(node_logits, token_domain_, logits_dtype,
+                                                    closed ? std::span<const std::int32_t>{} : std::span<const std::int32_t>(banned));
             walked.push_back(target);
             std::int32_t next = -1;
             for (std::int32_t r = 0; r < R && next < 0; ++r) {

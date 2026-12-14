@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -222,7 +223,13 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows, QType qtype = QTyp
     Tensor base(base_device.p, DType::BF16, {g_hidden, kTaps, kSides});
     const Weight weight = projection_weight.view();
     int failures        = 0;
-    for (int width = 2; width <= 16; ++width)
+    for (int width = 2; width <= 16; ++width) {
+        // Q8: calls of at most eight columns finish in the projection (candidates RX-104). Each window's result equals
+        // the same window's in a wider call of this width that its own kernel finishes, bit for bit: the widest with
+        // the eight-column tile's K split (eight K warps up to 32 columns, TiledSchedule).
+        std::vector<std::pair<int, std::vector<double>>> fused_results;
+        const bool q8_projection = qtype == QType::Q8_G32_FP16;
+        const int compare_batch  = std::min(8, 32 / width);
         for (int batch_size = 1; batch_size <= 8; ++batch_size) {
             const std::size_t bytes =
                 static_cast<std::size_t>(g_hidden) * width * batch_size * sizeof(std::uint16_t);
@@ -279,6 +286,19 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows, QType qtype = QTyp
                 failures += verify_reduction(
                     label, gather_actual(residual_device.data(), width, batch_size), expected,
                     kCriterion);
+                const std::vector<double> whole = from_device_bf16(
+                    residual_device.data(), static_cast<std::size_t>(g_hidden) * width * batch_size);
+                if (q8_projection && replay == 0 && width * batch_size <= 8) {
+                    fused_results.emplace_back(batch_size, whole);
+                } else if (q8_projection && replay == 0 && batch_size == compare_batch) {
+                    for (const auto& [fused_batch, fused] : fused_results) {
+                        if (!std::equal(fused.begin(), fused.end(), whole.begin())) {
+                            std::cerr << label << ": the " << fused_batch
+                                      << "-lane call's windows differ from this call's\n";
+                            ++failures;
+                        }
+                    }
+                }
                 failures += residual_device.verify_guards(label);
                 failures += scratch.verify_guards(label + " workspace");
                 if (workspace.used() != 0 || workspace.peak_used() != exact) {
@@ -287,6 +307,7 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows, QType qtype = QTyp
                 }
             }
         }
+    }
 
     failures +=
         verify_preserved("linear dynamic grouped conv add x", activation_device, activation_bits);
@@ -294,6 +315,119 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows, QType qtype = QTyp
     failures +=
         verify_preserved("linear dynamic grouped conv add delta", delta_device, finish_delta);
     failures += projection_weight.verify_preserved("linear dynamic grouped conv add weight");
+    return failures;
+}
+
+// Candidates RX-103's witness: rows whose projection is exactly 257/256 (codes 127, 127, 3 at group scale 1/256 over
+// unit activations), the current tap 1, every other base and delta 0, residuals -1, -1/2 and 0. The exact results
+// 1/256, 129/256 and 257/256 (BF16: 1, the tie to even) must come out exactly on both schedules (8, 88, 96 and 128
+// columns); a projection rounded to BF16 first gave 0, 1/2 and 1.
+int exact_finish_case() {
+    constexpr std::int32_t H = 2048, C = 2048;
+    g_hidden = H;
+    g_groups = H / 16;
+    quantized_weight::PackedWeight packed =
+        quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, H, C, 7U, quantized_weight::PatternedWeightOptions{});
+    const std::size_t groups_per_row = C / 32;
+    std::fill(packed.payload.begin(), packed.payload.begin() + static_cast<std::ptrdiff_t>(packed.code_plane_bytes), 0);
+    for (std::int32_t row = 0; row < H; ++row) {
+        std::uint8_t* codes = packed.payload.data() + static_cast<std::size_t>(row) * groups_per_row * 32;
+        codes[0] = 127;
+        codes[1] = 127;
+        codes[2] = 3;
+        for (std::size_t g = 0; g < groups_per_row; ++g) {
+            const std::size_t at = packed.scale_plane_offset + (static_cast<std::size_t>(row) * groups_per_row + g) * 2;
+            packed.payload[at]     = 0x00;
+            packed.payload[at + 1] = 0x1C; // FP16 2^-8
+        }
+    }
+    input_projection::DevicePackedWeight weight_device(std::move(packed));
+    const Weight weight = weight_device.view();
+    const std::vector<std::uint16_t> ones(static_cast<std::size_t>(C) * kMaximumCols, f32_to_bf16(1.0F));
+    std::vector<std::uint16_t> base(static_cast<std::size_t>(H) * kTaps * kSides, f32_to_bf16(0.0F));
+    for (std::int32_t row = 0; row < H; ++row) { base[2 * static_cast<std::size_t>(H) + row] = f32_to_bf16(1.0F); }
+    const std::vector<std::uint16_t> zeros(static_cast<std::size_t>(g_groups) * kTaps * kMaximumCols, f32_to_bf16(0.0F));
+    DeviceBuffer x_device     = to_device(ones);
+    DeviceBuffer base_device  = to_device(base);
+    DeviceBuffer delta_device = to_device(zeros);
+    constexpr std::array<float, 3> kStart{-1.0F, -0.5F, 0.0F};
+    constexpr std::array<float, 3> kExact{1.0F / 256.0F, 129.0F / 256.0F, 1.0F};
+    int failures = 0;
+    for (const auto [width, batch] : std::array<std::pair<int, int>, 4>{{{8, 1}, {11, 8}, {12, 8}, {16, 8}}}) {
+        const std::int32_t cols = width * batch;
+        std::vector<std::uint16_t> residual(static_cast<std::size_t>(H) * cols);
+        for (std::int32_t col = 0; col < cols; ++col)
+            for (std::int32_t row = 0; row < H; ++row)
+                residual[static_cast<std::size_t>(col) * H + row] = f32_to_bf16(kStart[static_cast<std::size_t>((col + row) % 3)]);
+        DeviceBuffer residual_device = to_device(residual);
+        const std::size_t exact = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, C, width, width, batch, batch);
+        GuardedDeviceBuffer scratch(exact);
+        WorkspaceArena workspace(DeviceSpan{scratch.data(), exact});
+        Tensor x(x_device.p, DType::BF16, {C, width, batch});
+        Tensor base_view(base_device.p, DType::BF16, {H, kTaps, kSides});
+        Tensor delta(delta_device.p, DType::BF16, {g_groups, kTaps, width, batch});
+        Tensor out(residual_device.p, DType::BF16, {H, width, batch});
+        ops::linear_dynamic_grouped_conv_add(x, weight, base_view, delta, out, workspace, nullptr);
+        cuda_synchronize();
+        const auto got = from_device<std::uint16_t>(residual_device, residual.size());
+        std::size_t wrong = 0;
+        for (std::int32_t col = 0; col < cols; ++col)
+            for (std::int32_t row = 0; row < H; ++row)
+                if (got[static_cast<std::size_t>(col) * H + row] != f32_to_bf16(kExact[static_cast<std::size_t>((col + row) % 3)])) ++wrong;
+        if (wrong != 0) {
+            std::cerr << "FAIL exact finish W=" << width << " B=" << batch << ": " << wrong << " of " << H * cols
+                      << " outputs differ from the exact result\n";
+            ++failures;
+        }
+        failures += scratch.verify_guards("exact finish workspace");
+    }
+    if (failures == 0) { std::cout << "OK exact finish (RX-103 witness, 8-128 columns)\n"; }
+    return failures;
+}
+
+// The planning contract (candidates RX-101): the capacity query and linear_dynamic_grouped_conv_add_supported agree
+// with the routes the Op runs. A supported (H, C, format) gets its exact capacity; a registered shape in another
+// format (BF16, Q4; the query returned the Q8 capacity for them) and NVFP4 where no NVFP4 parent is registered throw.
+int planning_contract() {
+    struct Shape { int h, c; bool nvfp4; };
+    const std::array<Shape, 10> shapes{{{5120, 4096, false}, {5120, 17408, false}, {2560, 4096, false},
+                                        {2560, 7680, false}, {3072, 4096, false}, {3072, 9216, false},
+                                        {2304, 4096, false}, {2304, 6912, true},  {2048, 2048, false},
+                                        {2048, 6144, true}}};
+    int failures = 0;
+    const auto refused = [](int h, int c, QType q) {
+        try {
+            (void)ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(h, c, 2, 16, 1, 8, q);
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    for (const Shape& s : shapes) {
+        const std::string at = "(" + std::to_string(s.h) + ", " + std::to_string(s.c) + ")";
+        const std::size_t q8 = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(s.h, s.c, 2, 16, 1, 8);
+        if (!ops::linear_dynamic_grouped_conv_add_supported(s.h, s.c, QType::Q8_G32_FP16) ||
+            q8 != static_cast<std::size_t>(s.h) * 16 * 8 * 4) {
+            std::cerr << "FAIL planning: Q8 at " << at << " capacity " << q8 << '\n';
+            ++failures;
+        }
+        for (const QType other : {QType::BF16, QType::Q4_G64_FP16}) {
+            if (ops::linear_dynamic_grouped_conv_add_supported(s.h, s.c, other) || !refused(s.h, s.c, other)) {
+                std::cerr << "FAIL planning: format " << static_cast<int>(other) << " accepted at " << at << '\n';
+                ++failures;
+            }
+        }
+        if (ops::linear_dynamic_grouped_conv_add_supported(s.h, s.c, QType::NVFP4) != s.nvfp4 ||
+            refused(s.h, s.c, QType::NVFP4) == s.nvfp4) {
+            std::cerr << "FAIL planning: NVFP4 support at " << at << '\n';
+            ++failures;
+        }
+    }
+    // An unregistered shape has no route in any format.
+    if (ops::linear_dynamic_grouped_conv_add_supported(4096, 4096, QType::Q8_G32_FP16) ||
+        !refused(4096, 4096, QType::Q8_G32_FP16)) {
+        std::cerr << "FAIL planning: an unregistered (H, C) was accepted\n";
+        ++failures;
+    }
+    if (failures == 0) { std::cout << "OK planning contract (10 shapes, 4 formats)\n"; }
     return failures;
 }
 
@@ -307,7 +441,7 @@ INFERNIX_OP_TEST(linear_dynamic_grouped_conv_add) {
         }
         // Qwen3.8-27B's drafter, Qwen3.8-Flash-Next's, Qwen3.5-122B-A10B's, Inkling 2 Mini's and Qwen4-35B-A3B's (16
         // query heads: C 2048); the last two's MLP down also NVFP4 (the NVFP4 linear's route, then the finish).
-        const int failures = run_profile(5120, 4096) + run_profile(5120, 17408) +
+        const int failures = planning_contract() + exact_finish_case() + run_profile(5120, 4096) + run_profile(5120, 17408) +
                              run_profile(2560, 4096) + run_profile(2560, 7680) +
                              run_profile(3072, 4096) + run_profile(3072, 9216) +
                              run_profile(2304, 4096) + run_profile(2304, 6912) +

@@ -24,6 +24,11 @@ infernix_add_test(infernix_direct_scratch_file_test CPU SOURCES "${CMAKE_CURRENT
 infernix_add_test(infernix_scoped_threads_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_scoped_threads.cpp"
   LIBRARIES infernix_core)
 
+# A save's temporary file beside its target (candidates RX-91): created under a new name, so no other file is touched;
+# a dead process's leftover removed (CPU and disk only).
+infernix_add_test(infernix_temporary_sibling_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_temporary_sibling.cpp"
+  LIBRARIES infernix_core)
+
 # Unbuffered block reads through a ring (CPU and disk only).
 infernix_add_test(infernix_read_only_file_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_read_only_file.cpp"
   LIBRARIES infernix_core)
@@ -133,6 +138,10 @@ infernix_add_test(infernix_gdn_replay_records_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_gdn_replay_records.cpp"
   LIBRARIES infernix_core)
 
+infernix_add_test(infernix_gdn_replay_promote_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_gdn_replay_promote.cpp"
+  LIBRARIES infernix_core)
+
 set_tests_properties(
   infernix_device_test
   infernix_decode_graph_test
@@ -143,6 +152,7 @@ set_tests_properties(
   infernix_kv_cache_test
   infernix_host_context_arena_test
   infernix_state_store_test
+  infernix_gdn_replay_promote_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
 infernix_add_test(infernix_host_timing_test CPU
