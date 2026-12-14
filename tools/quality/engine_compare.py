@@ -181,17 +181,21 @@ def _artifact_files(artifact: str) -> list[Path]:
     return [path.with_name(f"{stem}-{i:05d}-of-{count:05d}{match.group(3)}") for i in range(1, count + 1)]
 
 
-def _named_files(argv: list[str], work: Path | None = None) -> list[dict]:
+def _named_files(argv: list[str], work: Path | None = None, primary: str | None = None) -> list[dict]:
     """The files an argument list names (companions: a draft model, an n-gram volume, an engine's binary and model),
-    outside WORK: the run's own outputs there (the reference base an archived run removes) are bound by their steps."""
+    outside WORK: the run's own outputs there (the reference base an archived run removes) are bound by their steps.
+    Every part of a numbered artifact (RX-142: a replaced later part kept the identity), except PRIMARY's, whose parts
+    the manifest binds: it is named by the file given."""
     inside = Path(work).resolve() if work is not None else None
+    main = Path(primary).resolve() if primary else None
     out = []
     for a in argv:
         if not isinstance(a, str) or len(a) <= 2 or not Path(a).is_file():
             continue
         if inside is not None and Path(a).resolve().is_relative_to(inside):
             continue
-        out.append(_file_identity(a))
+        parts = [Path(a)] if main is not None and Path(a).resolve() == main else _artifact_files(a)
+        out += [_file_identity(p) for p in parts]
     return out
 
 
@@ -225,8 +229,11 @@ def _digest(value) -> str:
 def step_identity(config: dict, step: Step) -> dict:
     """A step's identity: the run's manifest, its own resolved arguments and the files they name."""
     certify = config["certify"]
-    return {"manifest": _digest(manifest(config)), "argv": step.argv,
-            "files": _named_files([a for a in step.argv if a != certify], _work(config)), "engine": step.engine}
+    files = _named_files([a for a in step.argv if a != certify], _work(config), config["artifact"])
+    if step.engine is not None and step.engine.get("kind") == "positions":
+        # An imported arm runs nothing: its rows are the files themselves, read again at report time (RX-142).
+        files += [_file_identity(step.engine["prefix"] + suffix) for suffix in (".positions.csv", ".json")]
+    return {"manifest": _digest(manifest(config)), "argv": step.argv, "files": files, "engine": step.engine}
 
 
 def _identity_path(config: dict, step: Step) -> Path:
@@ -242,7 +249,15 @@ def _payload(config: dict, step: Step) -> bool:
         return False
     if step.role == "engine":
         return True
-    return Path(str(_work(config) / step.id) + ".positions.csv").exists()
+    # An arm's rows, all that its metadata declares (RX-131: a CSV cut short beside success metadata is measured again).
+    path = Path(str(_work(config) / step.id) + ".positions.csv")
+    if not path.exists():
+        return False
+    declared = meta.get("rows")
+    if declared is None:
+        return True
+    with path.open(encoding="utf-8") as f:
+        return sum(1 for line in f if line.strip()) - 1 == int(declared)
 
 
 def _done(config: dict, step: Step) -> bool:
@@ -628,6 +643,14 @@ def _floor(twins: list[dict]) -> dict[str, float]:
             "disagreement": float(np.mean([1 - t["same_top"]["value"] for t in twins]))}
 
 
+def _over_floor(value: float, floor: float) -> float:
+    """A statistic over the noise twin's: +inf above a zero floor, NaN (undefined) for zero over zero (RX-143: a twin
+    with no top-1 flip, or a run too small for any, is a valid floor of 0)."""
+    if floor != 0:
+        return value / floor
+    return float("nan") if value == 0 else float("inf")
+
+
 def verdict(increment: dict, floor: dict[str, float], budget: float, outputs: bool | None,
             statistics: bool) -> dict:
     """The decision rule on a path's paired increment (llama_kld.paired of the path's arm against its base). "no
@@ -758,10 +781,10 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool 
                       "|---|---|---|---|---|"]
             for step in defaults:
                 s = stats[step.id]
-                ratios = {"mean_kld": tuple(s["mean_kld"][k] / floor["mean_kld"] for k in ("value", "low", "high")),
-                          "p999_kld": tuple(s["p999_kld"][k] / floor["p999_kld"] for k in ("value", "low", "high")),
+                ratios = {"mean_kld": tuple(_over_floor(s["mean_kld"][k], floor["mean_kld"]) for k in ("value", "low", "high")),
+                          "p999_kld": tuple(_over_floor(s["p999_kld"][k], floor["p999_kld"]) for k in ("value", "low", "high")),
                           # Disagreement's interval: 1 - agreement's, so its low end is the agreement's high end.
-                          "disagreement": tuple((1 - s["same_top"][k]) / floor["disagreement"]
+                          "disagreement": tuple(_over_floor(1 - s["same_top"][k], floor["disagreement"])
                                                 for k in ("value", "high", "low"))}
                 out.setdefault("default_ratios", {})[step.id] = ratios
                 path = "prompt" if step.protocol == "P" else "decode"

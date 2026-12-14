@@ -326,6 +326,66 @@ def test_a_missing_payload_is_measured_again(tmp_path):
     assert "P-default-int8" not in engine_compare.report(config, resamples=50)["arms"]
 
 
+def test_a_replaced_later_shard_or_imported_rows_change_the_identity(tmp_path):
+    # RX-142: an alternate artifact named by its first part, and an imported positions arm (an empty argv).
+    (tmp_path / "work").mkdir()
+    config = _config(tmp_path, work=str(tmp_path / "work"))  # the models lie outside the work directory
+    models = tmp_path / "models"
+    models.mkdir()
+    for i in (1, 2):
+        (models / f"alt-0000{i}-of-00002.infernix").write_bytes(b"part")
+    alt = engine_compare.Step("E-alt", "engine", "P", ["certify.exe", "prefill", str(models / "alt-00001-of-00002.infernix")],
+                              1, engine={"kind": "certify"})
+    imported = tmp_path / "imported"
+    (tmp_path / "imported.positions.csv").write_text("chunk,kld\n0,0.1\n", encoding="utf-8")
+    (tmp_path / "imported.json").write_text('{"rows": 1}', encoding="utf-8")
+    rows = engine_compare.Step("E-rows", "engine", "D", [], 1, engine={"kind": "positions", "prefix": str(imported)})
+    before = [engine_compare.step_identity(config, s) for s in (alt, rows)]
+    (models / "alt-00002-of-00002.infernix").write_bytes(b"another part")
+    (tmp_path / "imported.positions.csv").write_text("chunk,kld\n0,0.25\n", encoding="utf-8")
+    after = [engine_compare.step_identity(config, s) for s in (alt, rows)]
+    assert before[0] != after[0], "a replaced second shard left the step's identity unchanged"
+    assert before[1] != after[1], "replaced imported rows left the step's identity unchanged"
+    # The primary's parts are the manifest's: a step naming it keeps the identity sealed before RX-142, so an existing
+    # work directory still resumes.
+    for i in (1, 2):
+        (models / f"main-0000{i}-of-00002.infernix").write_bytes(b"main part")
+    primary = models / "main-00001-of-00002.infernix"
+    config = _config(tmp_path, work=str(tmp_path / "work"), artifact=str(primary))
+    arm = engine_compare.Step("P-arm", "default", "P", ["certify.exe", "prefill", str(primary)], 1)
+    sealed_before = [{"path": str(primary.resolve()), "size": primary.stat().st_size,
+                      "mtime_ns": primary.stat().st_mtime_ns}]
+    assert engine_compare.step_identity(config, arm)["files"] == sealed_before
+
+
+def test_a_twin_without_top_flips_leaves_the_other_ratios(tmp_path):
+    # RX-143: the twin flips no top-1 prediction (positive KLD): its disagreement floor is 0. The report finishes, the
+    # disagreement ratio is +inf for an arm that flips and the KLD ratios stay finite.
+    (tmp_path / "model.infernix").write_bytes(b"weights")
+    (tmp_path / "wiki.test.raw").write_text("text", encoding="utf-8")
+    config = _config(tmp_path, artifact=str(tmp_path / "model.infernix"), text=str(tmp_path / "wiki.test.raw"),
+                     twin_seeds=[1], decode=False)
+    _meta(tmp_path, "reference.kld", chunks=40)
+    rng = np.random.default_rng(9)
+    _arm(tmp_path, "P-twin-s1", rng.exponential(2e-3, 800), np.ones(800, dtype=bool))
+    _arm(tmp_path, "P-default-int8", rng.exponential(1e-3, 800), rng.random(800) > 0.01)
+    ratios = engine_compare.report(_sealed(config), resamples=50)["default_ratios"]["P-default-int8"]
+    assert np.isinf(ratios["disagreement"][0]) and np.isfinite(ratios["mean_kld"][0])
+    assert engine_compare._over_floor(0.0, 0.0) != engine_compare._over_floor(0.0, 0.0)  # 0 over 0: NaN
+
+
+def test_a_payload_short_of_its_declared_rows_is_measured_again(tmp_path):
+    # RX-131: a positions CSV cut short beside metadata that declares every row is not a finished step.
+    config = _measured(tmp_path)
+    meta = json.loads((tmp_path / "P-default-int8.json").read_text(encoding="utf-8"))
+    (tmp_path / "P-default-int8.json").write_text(json.dumps(meta | {"rows": 800}), encoding="utf-8")
+    step = next(s for s in engine_compare.plan(config)[0] if s.id == "P-default-int8")
+    assert engine_compare._payload(config, step)
+    path = tmp_path / "P-default-int8.positions.csv"
+    path.write_text("".join(path.read_text(encoding="utf-8").splitlines(keepends=True)[:-1]), encoding="utf-8")
+    assert not engine_compare._payload(config, step)
+
+
 def test_a_run_from_before_run_identities_is_refused(tmp_path):
     config = _measured(tmp_path)
     (tmp_path / "manifest.json").unlink()

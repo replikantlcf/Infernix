@@ -75,6 +75,10 @@ infernix_add_test(infernix_score_schema_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_score_schema.cpp"
   LIBRARIES infernix_serve)
 
+infernix_add_test(infernix_score_queue_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_score_queue.cpp"
+  LIBRARIES infernix_serve)
+
 infernix_add_test(infernix_anthropic_schema_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_anthropic_schema.cpp"
   LIBRARIES infernix_serve)
@@ -143,6 +147,14 @@ infernix_add_test(infernix_launcher_test CPU
 add_test(NAME infernix_launcher_option_coverage_test
   COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_launcher_option_coverage.py")
 set_tests_properties(infernix_launcher_option_coverage_test PROPERTIES TIMEOUT 60 LABELS "cpu;launcher")
+
+# infernix-certify capture refuses arguments that score no position before anything loads (no model needed).
+if(TARGET infernix-certify)
+  add_test(NAME infernix_certify_capture_args_test
+    COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_certify_capture_args.py"
+            $<TARGET_FILE:infernix-certify>)
+  set_tests_properties(infernix_certify_capture_args_test PROPERTIES TIMEOUT 120 LABELS cpu)
+endif()
 
 # A stand-in infernix-serve for the launcher's watchdog and web UI checks (docs/launcher.md).
 add_executable(infernix_launcher_fake_serve "${CMAKE_CURRENT_LIST_DIR}/../launcher_fake_serve.cpp")

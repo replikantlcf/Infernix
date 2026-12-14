@@ -1918,11 +1918,15 @@ private:
             owner->speculative_stats  = std::move(progress.request_speculative);
         }
         if (materializing_) {
-            const auto control  = std::move(*materializing_);
-            const auto& request = control.request;
+            // Copied, not moved: materializing_ keeps the request until it is installed in its slot below, so an
+            // exception on the way (the Restored observation allocates) reaches fail_all_locked with the request still
+            // findable there, and its waiter gets a terminal error rather than waiting on a worker that has exited
+            // (candidates RX-133).
+            const MaterializingRequest control = *materializing_;
+            const auto& request               = control.request;
             if (!progress.published) {
                 // Cleared first: completing the request publishes the runtime stats, which list materializing_'s
-                // request (moved into `control` above).
+                // request.
                 materializing_.reset();
                 complete_detached_cancelled(request);
                 request_admission_check();
@@ -2366,8 +2370,33 @@ private:
             ContextResourceUsage shortage;
             bool deferred = false;
             while (decision.current < decision.sources.size()) {
+                if (!restoring) {
+                    if (const auto hook = testing::fresh_binding_hook().load()) { hook(); }
+                }
                 const SourceCandidate& source = decision.sources[decision.current];
                 const auto binding_started    = Clock::now();
+                // The cycle's expiry sweep sampled the clock before this cycle's other work: a fresh request whose
+                // queue deadline passed since then gets the timeout it was promised rather than a binding (candidates
+                // RX-135). A restore keeps its admitted request's place whatever the initial deadline.
+                if (!restoring && binding_started >= request->deadline) {
+                    trace_admission(*request, decision, "expired before its binding");
+                    admission_decision_.reset();
+                    {
+                        std::lock_guard lock(queue_mutex_);
+                        std::erase(pending_, request);
+                    }
+                    const std::exception_ptr error = std::make_exception_ptr(RequestError(
+                        RequestErrorKind::QueueTimeout, "inference request expired while waiting for admission"));
+                    try {
+                        complete_error(request, error);
+                    } catch (...) {
+                        answer_error(request, error);
+                        throw;
+                    }
+                    request_admission_check();
+                    publish_runtime_stats();
+                    return true;
+                }
                 auto reservation           = instance_.program->start_binding(
                     *request->base_plan, LaneId{*lane}, source,
                     restoring ? &*request->suspended : nullptr,
@@ -3742,6 +3771,7 @@ private:
     std::uint64_t submission_epoch_ = 0;                   // queue_mutex_: requests submitted
     std::optional<NextTurnCandidate> next_turn_candidate_; // queue_mutex_: prepared, not started
     std::uint64_t next_turn_serial_ = 0;                   // queue_mutex_: wakes the idle worker
+    std::uint64_t next_turn_registrations_ = 0;            // queue_mutex_: orders prefill_next_turn's calls
     Clock::time_point worker_busy_at_{};                   // worker: the last cycle that had work
     // worker (watch_progress): since when the Engine has held requests and completed nothing, and whether
     // that was reported.
@@ -3770,6 +3800,7 @@ private:
     std::mutex next_turn_mutex_;
     std::condition_variable next_turn_cv_;
     std::optional<NextTurnInput> next_turn_input_;         // next_turn_mutex_: awaiting preparation
+    std::uint64_t next_turn_newest_ = 0;                   // next_turn_mutex_: the latest registration taken
     bool next_turn_stop_ = false;                          // next_turn_mutex_
     std::thread next_turn_thread_;
 

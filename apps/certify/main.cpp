@@ -701,6 +701,13 @@ int run_verify(Options options) {
 // publisher's model code run in exact arithmetic. PREFIX.json holds the tokens and positions, PREFIX.f32 the
 // logits rows (little-endian binary32, one vocabulary-sized row per position, in order).
 int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t every) {
+    // Before anything loads or any output is created (RX-140): position r predicts token r + 1, so the first scored
+    // position, every - 1, needs tokens > every; with none the vocabulary width below was a division by zero.
+    if (every == 0) { throw std::invalid_argument("--every must be positive"); }
+    if (tokens <= every) {
+        throw std::invalid_argument("--tokens " + std::to_string(tokens) + " scores no position at --every " +
+                                    std::to_string(every) + ": --tokens must exceed --every");
+    }
     if (options.out.empty()) { throw std::invalid_argument("capture needs --out"); }
     refuse_output_collisions(options, {".f32", ".json"});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
@@ -708,6 +715,13 @@ int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t ever
     exact.design                 = false;
     infernix::Engine engine(reference_engine(exact, std::max(tokens, 2U)));
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
+    for (const certify::Window& window : windows) {
+        if (selected(options, window.index) && window.tokens.size() < tokens) {
+            throw std::invalid_argument("window " + std::to_string(window.index) + " holds " +
+                                        std::to_string(window.tokens.size()) + " tokens, fewer than --tokens " +
+                                        std::to_string(tokens));
+        }
+    }
     std::ofstream logits_out(std::filesystem::path(options.out.string() + ".f32"), std::ios::binary | std::ios::trunc);
     if (!logits_out) { throw std::runtime_error("cannot write " + options.out.string() + ".f32"); }
     json sequences = json::array();
@@ -719,12 +733,20 @@ int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t ever
         // Scored position r predicts token r + 1.
         for (std::uint32_t r = every - 1; r + 1 < tokens; r += every) { score.logits_positions.push_back(r); }
         const infernix::ScoreResult scored = engine.score_tokens(input, 1, score);
+        if (scored.logits.empty() || scored.logits.size() % score.logits_positions.size() != 0) {
+            throw std::runtime_error("window " + std::to_string(window.index) + ": " + std::to_string(scored.logits.size()) +
+                                     " logits for " + std::to_string(score.logits_positions.size()) + " positions");
+        }
         vocab = scored.logits.size() / score.logits_positions.size();
         logits_out.write(reinterpret_cast<const char*>(scored.logits.data()),
                          static_cast<std::streamsize>(scored.logits.size() * sizeof(float)));
         sequences.push_back({{"index", window.index}, {"id", window.id}, {"domain", window.domain}, {"tokens", input},
                              {"positions", score.logits_positions}});
     }
+    // The metadata is written last and only over complete logits: certify.py takes the pair as done when the metadata
+    // parses and the logits hold every row it names (RX-138).
+    logits_out.close();
+    if (logits_out.fail()) { throw std::runtime_error("cannot finish " + options.out.string() + ".f32"); }
     json meta          = provenance(options, &corpus);
     meta["route"]      = "lossless";
     meta["vocab"]      = vocab;
@@ -1048,13 +1070,16 @@ infernix::ScoreResult score_llama_chunk(infernix::Engine& engine, const std::spa
 }
 
 // An arm's outputs: PREFIX.positions.csv (written as it goes), PREFIX.summary.txt (llama.cpp's summary, also
-// printed) and PREFIX.json, which records each chunk's output digest (llama::output_digest) and what it digests.
-void finish_llama_arm(const Options& options, json meta, const llama::Summary& summary, const llama::PositionWriter& rows,
+// printed) and PREFIX.json, which records each chunk's output digest (llama::output_digest) and what it digests. The
+// CSV is closed, and the summary written and closed, before the JSON that declares the rows (RX-131).
+void finish_llama_arm(const Options& options, json meta, const llama::Summary& summary, llama::PositionWriter& rows,
                       const std::vector<std::uint64_t>& chunk_digests, std::string_view digest_of) {
+    rows.close();
     const std::string text = summary.text();
     std::ofstream out(std::filesystem::path(options.out.string() + ".summary.txt"), std::ios::binary);
     out << text;
-    if (!out) { throw std::runtime_error("cannot write " + options.out.string() + ".summary.txt"); }
+    out.close();
+    if (out.fail()) { throw std::runtime_error("cannot write " + options.out.string() + ".summary.txt"); }
     std::cout << text;
     meta["rows"]    = rows.rows();
     meta["summary"] = summary.to_json();
@@ -1559,6 +1584,10 @@ int run_llama_rows(const Options& options) {
             const std::span<float> row(logits.data() + k * vocab, vocab);
             if (!std::all_of(row.begin(), row.end(), [](float value) { return std::isfinite(value) || value == -INFINITY; })) {
                 throw std::runtime_error("chunk " + std::to_string(c) + " row " + std::to_string(k) + " holds a NaN or +inf logit");
+            }
+            if (!llama::has_finite_logit(row)) {
+                throw std::runtime_error("chunk " + std::to_string(c) + " row " + std::to_string(k) +
+                                         " holds no finite logit (every token masked)");
             }
             row_digests[k] = llama::output_digest(std::span<const float>(row));
             round_row(options, row);

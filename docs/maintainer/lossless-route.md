@@ -125,9 +125,8 @@ authority is Transformers' `modeling_qwen4_moe.py` at main e5f7ee3 (PR #51678, 2
 configuration from `qwen4_exp` as it stood at that commit (only indexer defaults differ, and the artifact stores those
 fields). Its n-gram rows are FP8 E4M3FN with a per-tensor BF16 scale, decoded as below. `tools/quality/shadow` runs
 each model on its own commit and module. On 2026-12-14 the NVFP4 Dense8 artifact's route (its FP8 volume; certify
-key `q4m`, the IQS-1 main set, windows 0/8/16/24 of 512 tokens, every 16th position) matched it on the first window:
-all 7,697,920 logits at its 31 kept positions bit for bit (15 minutes on the CPU); the other three windows were not
-run.
+key `q4m`, the IQS-1 main set, windows 0/8/16/24 of 512 tokens, every 16th position) matched it on all four windows:
+all 30,791,680 logits at the 124 kept positions bit for bit, top-1 equal at each (62 minutes on the CPU).
 
 **Embedding and streams.** The token's row decoded exactly and rounded to BF16; R = C copies of it.
 Rotary cos and sin as in §2 (the text positions, interleaved MRoPE).
@@ -326,7 +325,15 @@ selects it on Qwen3.5/3.6/3.8 (`Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM`;
 `src/models/qwen3_5/execution/lossless.cpp`): a CausalScoring Engine that scores each window in one pass
 (its prefill chunk covers max_context), no fast path, FP32 logits. Its attention reads the window's own
 keys, so the KV cache plays no part; GDN and the convolution start from zero state. MLP and MoE passes
-split the columns 4,096 at a time (column-independent, so the split changes nothing).
+split the columns 4,096 at a time (column-independent, so the split changes nothing). The log-probabilities it reports
+come from those logits through `ops::target_logprobs` and `ops::top_logprobs`, an FP32 log-sum that is not correctly
+rounded. **A scoring fix, 2026-12-14 (RX-109, under the owner's rule of 2026-12-08 that a fix may change bits):** the
+sum kept the winner's own unit beside terms below half its ulp, so a near-certain token reported 0 for -2.3e-8; it is
+now log1p of the sum without one occurrence of the maximum. Every reported log-probability may change in its last
+bits, and the change is systematic (the old sum dropped tail mass): on the 35B Dense8's default route over a 5K-word
+text at context 2,048, the mean NLL moved 1.96573096 -> 1.96573338 (+1.2e-6 relative). A change like this one raises
+`SCORING` in `tools/quality/certify.py` (2 since this fix), so a certification run makes its stored references, noise
+twins and design references again instead of reading ones scored the old way.
 
 Generation (`infernix --lossless`, `infernix-serve --lossless`; text requests, `--kv-dtype bf16`, no
 speculation; decode rounds as CUDA Graphs) runs the same layers in their cache form
@@ -354,8 +361,11 @@ artifacts, whose templates keep Qwen3.5's framing, keep theirs. **A sampling fix
 the owner's rule of 2026-12-08 that a fix may change bits):** at a positive temperature so low that the top
 candidate's logit over it overflows (1.2e-38 and below for a logit of 16), the capped support's weights were NaN and
 every draw went to the first support entry (the last under the default route's CDF draw); they now come from the differences, so tied best tokens share the draws
-again. Only such temperatures change; at every temperature where that quotient is finite the arithmetic and the bits
-are unchanged. The whole-vocabulary draw (`full_vocabulary`) is not on this route: Inkling 2's lossless requests
+again. Only such temperatures changed then. **A second sampling fix, 2026-12-14 (RX-113, same rule):** a finite
+quotient can be coarse too: tied logits of 19 at T 1e-9 left the rounding of their quotient (-512) in every weight, all
+of them 0, and the draws again went to one end of the support. The weights now come from the differences wherever the
+best candidate's |logit| / T reaches 2^16, so such rows' draws change; below 2^16 (every temperature of 0.001 or more
+with logits within +-65, for instance) the arithmetic and the bits are unchanged. The whole-vocabulary draw (`full_vocabulary`) is not on this route: Inkling 2's lossless requests
 keep the 20-candidate cap (`samples_full_vocabulary`), so its own tiny-temperature fix (RX-09, 2026-12-13: keys centred
 on the row's largest value once the winning key reaches 2^16) changes no lossless bits. **One penalty rule, the owner's call of 2026-12-13 (CU-03):** the Qwen
 families counted forced tokens (a thinking budget's close, inserted control) toward the presence and frequency
