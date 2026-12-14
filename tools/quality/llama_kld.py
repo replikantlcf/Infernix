@@ -46,6 +46,9 @@ class Arm:
     nll: np.ndarray
     nll_base: np.ndarray
     kld_top: np.ndarray  # NaN where the source has no observed form (a full-vocabulary engine tool)
+    # Per chunk in chunk order, a digest of the chunk's outputs as produced (infernix-certify's chunk_digests; what
+    # they digest is the metadata's digest_of), or None where the arm records none.
+    digests: tuple[str, ...] | None = None
 
     @property
     def name(self) -> str:
@@ -63,8 +66,16 @@ def load(prefix: Path) -> Arm:
     data = np.loadtxt(path, delimiter=",", skiprows=1, ndmin=2)
     if data.size == 0:
         raise ValueError(f"{prefix}: no positions")
-    return Arm(prefix, meta, data[:, 0].astype(np.int64), data[:, 1].astype(np.int64), data[:, 2], data[:, 3],
-               data[:, 4].astype(bool), data[:, 5], data[:, 6], data[:, 7])
+    chunk = data[:, 0].astype(np.int64)
+    digests = meta.get("chunk_digests")
+    if digests is not None:
+        chunks = np.unique(chunk)
+        if len(digests) != chunks.size or not np.array_equal(chunks, np.arange(chunks.size)):
+            raise ValueError(f"{prefix}: {len(digests)} chunk digests for chunks {chunks.min()}..{chunks.max()} "
+                             f"({chunks.size} of them)")
+        digests = tuple(str(d) for d in digests)
+    return Arm(prefix, meta, chunk, data[:, 1].astype(np.int64), data[:, 2], data[:, 3],
+               data[:, 4].astype(bool), data[:, 5], data[:, 6], data[:, 7], digests)
 
 
 def write_positions(prefix: Path, chunk, position, kld, p_diff, same_top, nll, nll_base, kld_top=None) -> None:
@@ -93,19 +104,32 @@ def _weights(chunk: np.ndarray, resamples: int, seed: int) -> tuple[np.ndarray, 
     return rng.multinomial(len(units), np.full(len(units), 1.0 / len(units)), size=resamples).astype(np.float64), inverse
 
 
+def _lerp(a: np.ndarray, b: np.ndarray, t: np.ndarray) -> np.ndarray:
+    """NumPy's linear interpolation (numpy.lib._function_base_impl._lerp), so a draw's value is the point estimate's
+    arithmetic on the same neighbours."""
+    diff = b - a
+    return np.where(t >= 0.5, b - diff * (1 - t), a + diff * t)
+
+
 def _weighted_quantiles(values: np.ndarray, inverse: np.ndarray, weights: np.ndarray, q: float,
                         block: int = 256) -> np.ndarray:
-    """Per resample, the q-quantile of the values with each position weighted by its chunk's draw count (the
-    lower value at an exact split, as the median of a duplicated sample takes either middle value)."""
+    """Per resample, the q-quantile the point estimate takes (np.quantile's linear method), of the sample in which
+    each position appears as often as its chunk is drawn: the zero-based rank q (N - 1) of the N values interpolated
+    between its two neighbours (candidates RX-76: the draws took the first value reaching q of the weight, so eight
+    identical chunks gave an interval [0.1, 0.1] around a point of 0.0009)."""
     order = np.argsort(values, kind="stable")
     ordered, owner = values[order], inverse[order]
     out = np.empty(len(weights))
     for start in range(0, len(weights), block):
         w = weights[start:start + block][:, owner]  # resamples x positions, in ascending value order
         cumulative = np.cumsum(w, axis=1)
-        target = q * cumulative[:, -1]
-        index = (cumulative < target[:, None]).sum(axis=1)
-        out[start:start + block] = ordered[np.minimum(index, len(ordered) - 1)]
+        rank = (cumulative[:, -1] - 1) * q
+        low = np.floor(rank)
+
+        def at(k: np.ndarray) -> np.ndarray:  # the k-th (zero-based) value of the expanded sample
+            return ordered[np.minimum((cumulative <= k[:, None]).sum(axis=1), len(ordered) - 1)]
+
+        out[start:start + block] = _lerp(at(low), at(np.ceil(rank)), rank - low)
     return out
 
 
@@ -158,13 +182,25 @@ def restrict(arm: Arm, to: Arm) -> Arm:
     if np.any(index >= keys.size) or not np.array_equal(keys[np.minimum(index, keys.size - 1)], wanted):
         raise ValueError(f"{arm.name} does not hold every position of {to.name}")
     return Arm(arm.prefix, arm.meta, arm.chunk[index], arm.position[index], arm.kld[index], arm.p_diff[index],
-               arm.same_top[index], arm.nll[index], arm.nll_base[index], arm.kld_top[index])
+               arm.same_top[index], arm.nll[index], arm.nll_base[index], arm.kld_top[index], None)
 
 
-def identical(a: Arm, b: Arm) -> bool:
-    """Whether two arms scored every position to the same values (a path that changed nothing there)."""
+def same_statistics(a: Arm, b: Arm) -> bool:
+    """Whether two arms scored every position to the same values. Equal statistics are not the same outputs: two rows
+    that pick different winners the reference weighs alike give one row of values (candidates RX-77)."""
     return same_positions(a, b) and all(np.array_equal(x, y, equal_nan=True) for x, y in
                                         ((a.kld, b.kld), (a.nll, b.nll), (a.same_top, b.same_top), (a.kld_top, b.kld_top)))
+
+
+def same_outputs(a: Arm, b: Arm, prefix: bool = False) -> bool | None:
+    """Whether two arms produced the same outputs, by their chunk digests: every chunk's (with prefix, A's chunks
+    against B's first ones, as a run of fewer chunks is compared with a longer one). None where either arm records no
+    digests or the two digest different outputs (a full row against an observed list)."""
+    if a.digests is None or b.digests is None or a.meta.get("digest_of") != b.meta.get("digest_of"):
+        return None
+    if prefix:
+        return len(a.digests) <= len(b.digests) and a.digests == b.digests[:len(a.digests)]
+    return a.digests == b.digests
 
 
 # ------------------------------------------------------------------------- llama-perplexity's printout

@@ -303,7 +303,8 @@ infernix::OwnedMedia acquire_media(const ContentPart& part, Clock::time_point de
         media.source_name = "inline-data";
         break;
     case infernix::product::media_acquire::SourceKind::Bytes:
-        media.source_name = "inline-bytes";
+        // A source read once for several requests keeps its URL or path (resolve_media_sources).
+        media.source_name = part.source.value.empty() ? std::string("inline-bytes") : part.source.value;
         break;
     }
     media.bytes               = std::move(source_bytes);
@@ -498,11 +499,17 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_ = std::make_unique<infernix::Engine>(
         make_engine_options(options_, std::move(startup_observer), std::move(diagnostic_observer)));
     resolve_model_defaults(options_, engine_->load_summary().architecture);
-    // The bytes, not the validated text: a window starts and ends on a token, so its first and last
-    // character are usually cut, and the tracker replaces those bytes itself. Always kept: the
-    // `req#N done` line names a miss's kind, the request JSONL carries the whole record.
-    prefix_misses_ = std::make_unique<PrefixMissTracker>(
-        [engine = engine_.get()](std::span<const infernix::TokenId> ids) { return engine->detokenize_bytes(ids); });
+    // Always kept: the `req#N done` line names a miss's kind and counts, the request JSONL carries the whole
+    // record. The divergence windows are the JSONL's alone, so without it none is decoded (RX-29). The bytes, not
+    // the validated text: a window starts and ends on a token, so its first and last character are usually cut, and
+    // the tracker replaces those bytes itself.
+    PrefixMissTracker::Detokenize windows;
+    if (!options_.request_log_jsonl.empty()) {
+        windows = [engine = engine_.get()](std::span<const infernix::TokenId> ids) {
+            return engine->detokenize_bytes(ids);
+        };
+    }
+    prefix_misses_ = std::make_unique<PrefixMissTracker>(std::move(windows));
     request_capacity_ = std::make_shared<RequestCapacity>(
         static_cast<std::size_t>(options_.max_concurrency) + options_.decision_lanes +
         options_.max_pending_requests);
@@ -564,6 +571,32 @@ PreparedRequest GenerationService::prepare_continuation(
                         options_.allow_prefix_reuse ? CacheParticipation::ReadWrite
                                                     : CacheParticipation::Disabled,
                         DeadlinePolicy::ClientPendingTimeout, /*admitted=*/true);
+}
+
+void GenerationService::resolve_media_sources(std::vector<ContentPart>& parts,
+                                              std::function<bool()> is_cancelled) const {
+    // Without vision each question's preparation refuses the media (vision_disabled) before reading anything.
+    if (!options_.enable_vision) { return; }
+    const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
+    std::size_t remaining_media_bytes = std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);
+    read_media_sources_once(parts, [&](const infernix::product::media_acquire::Source& source) {
+        return acquire_source_bytes(source, deadline, is_cancelled, remaining_media_bytes,
+                                    queue_retry_after_seconds());
+    });
+}
+
+void read_media_sources_once(
+    std::vector<ContentPart>& parts,
+    const std::function<std::vector<std::uint8_t>(const infernix::product::media_acquire::Source&)>& read) {
+    using infernix::product::media_acquire::SourceKind;
+    for (ContentPart& part : parts) {
+        // A text part's source is the default (an empty path): it names nothing to read.
+        if (part.kind == ContentKind::Text) { continue; }
+        auto& source = part.source;
+        if ((source.kind != SourceKind::Url && source.kind != SourceKind::Path) || source.value.empty()) { continue; }
+        source.bytes = read(source);
+        source.kind  = SourceKind::Bytes;
+    }
 }
 
 PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request,
@@ -669,11 +702,13 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         prepared.thinking_budget            = thinking.controls.budget;
         prepared.reasoning_effort           = thinking.effort;
         prepared.prompt_tokens           = static_cast<int>(prompt.summary().prompt_tokens);
-        // The request log's output-overlap figure (candidates CF-07): the prompt's 4-grams before the
-        // Engine takes the prompt; and its ids for the prefix-miss record (CF-08).
-        if (const auto ids = prompt.token_ids(); !options_.request_log_jsonl.empty()) {
-            prepared.prompt_ids.assign(ids.begin(), ids.end());
-            prepared.prompt_media = prompt.media_items();
+        // The prompt's ids for the prefix-miss diagnosis (CF-08), which the console line reports with or
+        // without the request log (RX-29); and the request log's output-overlap figure (CF-07): the prompt's
+        // 4-grams before the Engine takes the prompt.
+        const auto ids = prompt.token_ids();
+        prepared.prompt_ids.assign(ids.begin(), ids.end());
+        prepared.prompt_media = prompt.media_items();
+        if (!options_.request_log_jsonl.empty()) {
             if (ids.size() >= 4) {
                 prepared.prompt_4grams.reserve(ids.size() - 3);
                 for (std::size_t i = 0; i + 4 <= ids.size(); ++i) {

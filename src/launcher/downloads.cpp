@@ -194,38 +194,51 @@ void remove_partial(const std::filesystem::path& final_path) {
 
 Downloads::Downloads(Hooks hooks) : hooks_(std::move(hooks)) {
     load();
-    worker_   = std::thread([this] { run(); });
-    reporter_ = std::thread([this] {
-        std::uint64_t previous = 0;
-        std::string previous_id;
-        auto last = std::chrono::steady_clock::now();
-        int ticks = 0;
-        std::unique_lock lock(mutex_);
-        while (!stopping_) {
-            cv_.wait_for(lock, std::chrono::seconds(1));
-            if (stopping_) { break; }
-            DownloadJob* job = running_id_.empty() ? nullptr : find_locked(running_id_);
-            if (job == nullptr) {
-                previous_id.clear();
-                continue;
+    worker_ = std::thread([this] { run(); });
+    // A reporter that fails to start leaves this constructor by its exception: the worker is stopped and
+    // joined first (a joinable std::thread destroyed would end the launcher; the class of CU-07 / RX-18).
+    try {
+        reporter_ = std::thread([this] {
+            std::uint64_t previous = 0;
+            std::string previous_id;
+            auto last = std::chrono::steady_clock::now();
+            int ticks = 0;
+            std::unique_lock lock(mutex_);
+            while (!stopping_) {
+                cv_.wait_for(lock, std::chrono::seconds(1));
+                if (stopping_) { break; }
+                DownloadJob* job = running_id_.empty() ? nullptr : find_locked(running_id_);
+                if (job == nullptr) {
+                    previous_id.clear();
+                    continue;
+                }
+                std::uint64_t done = 0;
+                for (const auto& file : job->files) { done += file->done.load(); }
+                const auto now       = std::chrono::steady_clock::now();
+                const double elapsed = std::chrono::duration<double>(now - last).count();
+                last                 = now;
+                if (previous_id == job->id && elapsed > 0.0 && done >= previous) {
+                    const double instant = static_cast<double>(done - previous) / elapsed;
+                    job->speed_bps       = job->speed_bps == 0.0 ? instant : 0.7 * job->speed_bps + 0.3 * instant;
+                }
+                previous    = done;
+                previous_id = job->id;
+                if (++ticks % 10 == 0) { save_locked(); }
+                lock.unlock();
+                notify();
+                lock.lock();
             }
-            std::uint64_t done = 0;
-            for (const auto& file : job->files) { done += file->done.load(); }
-            const auto now       = std::chrono::steady_clock::now();
-            const double elapsed = std::chrono::duration<double>(now - last).count();
-            last                 = now;
-            if (previous_id == job->id && elapsed > 0.0 && done >= previous) {
-                const double instant = static_cast<double>(done - previous) / elapsed;
-                job->speed_bps       = job->speed_bps == 0.0 ? instant : 0.7 * job->speed_bps + 0.3 * instant;
-            }
-            previous    = done;
-            previous_id = job->id;
-            if (++ticks % 10 == 0) { save_locked(); }
-            lock.unlock();
-            notify();
-            lock.lock();
+        });
+    } catch (...) {
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = true;
         }
-    });
+        interrupt_ = true;
+        cv_.notify_all();
+        worker_.join();
+        throw;
+    }
 }
 
 Downloads::~Downloads() { shutdown(); }
@@ -767,7 +780,14 @@ bool Downloads::download_file(DownloadJob& job, DownloadFile& file, const std::f
     for (const char flag : done) { pending += flag == 0 ? 1 : 0; }
     const auto threads = static_cast<std::size_t>(std::min<std::uint64_t>(pending, static_cast<std::uint64_t>(connections)));
     std::vector<std::thread> pool;
-    for (std::size_t i = 0; i < threads; ++i) { pool.emplace_back(worker); }
+    try {
+        pool.reserve(threads);
+        for (std::size_t i = 0; i < threads; ++i) { pool.emplace_back(worker); }
+    } catch (const std::exception& error) {
+        // A thread that fails to start ends the file as a failed chunk does: the started workers see `abort` and
+        // stop, and are joined below. Left to unwind, the vector would destroy joinable threads (std::terminate).
+        fail(std::string("cannot start a download thread: ") + error.what());
+    }
     for (std::thread& thread : pool) { thread.join(); }
     save_meta(true);
     const bool complete = std::all_of(done.begin(), done.end(), [](char flag) { return flag != 0; });

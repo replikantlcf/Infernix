@@ -31,6 +31,16 @@ infernix_add_test(infernix_perplexity_evaluation_test CPU
 target_include_directories(infernix_perplexity_evaluation_test PRIVATE
   ${PROJECT_SOURCE_DIR}/apps/perplexity)
 
+# The quality tools' outputs against their inputs (RX-72): a refused output leaves the reference it named intact.
+infernix_add_test(infernix_quality_outputs_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_quality_outputs.cpp"
+          ${PROJECT_SOURCE_DIR}/apps/perplexity/distribution.cpp
+          ${PROJECT_SOURCE_DIR}/apps/perplexity/output_paths.cpp
+  LIBRARIES infernix_core infernix::json)
+
+target_include_directories(infernix_quality_outputs_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/apps/perplexity)
+
 infernix_add_test(infernix_llama_kld_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_llama_kld.cpp"
           ${PROJECT_SOURCE_DIR}/apps/certify/llama_kld.cpp
@@ -93,6 +103,12 @@ infernix_add_test(infernix_inkling2_options_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_inkling2_options.cpp"
   LIBRARIES infernix_serve infernix_engine infernix_core)
 
+# Every launch option's accept / refuse outcome on every model kind, against its golden (CU-04).
+infernix_add_test(infernix_option_matrix_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_option_matrix.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES infernix_serve infernix_engine infernix_core)
+
 infernix_add_test(infernix_request_log_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_request_log.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
@@ -120,7 +136,7 @@ infernix_add_test(infernix_console_stats_test CPU
 
 infernix_add_test(infernix_launcher_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_launcher.cpp"
-  LIBRARIES infernix_launcher)
+  LIBRARIES infernix_launcher infernix_option_table)
 
 # The launcher's Configure form has a control for every infernix-serve option (it reads the
 # server's option table and the form's option list; nothing is built or run).
@@ -130,7 +146,8 @@ set_tests_properties(infernix_launcher_option_coverage_test PROPERTIES TIMEOUT 6
 
 # A stand-in infernix-serve for the launcher's watchdog and web UI checks (docs/launcher.md).
 add_executable(infernix_launcher_fake_serve "${CMAKE_CURRENT_LIST_DIR}/../launcher_fake_serve.cpp")
-target_link_libraries(infernix_launcher_fake_serve PRIVATE infernix::json infernix::httplib Threads::Threads)
+target_link_libraries(infernix_launcher_fake_serve PRIVATE infernix_option_table infernix::json infernix::httplib
+                      Threads::Threads)
 if(WIN32)
   target_compile_definitions(infernix_launcher_fake_serve PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_link_libraries(infernix_launcher_fake_serve PRIVATE ws2_32)

@@ -1,7 +1,8 @@
 // A stand-in infernix-serve for the launcher's own checks (docs/launcher.md, "Web UI development"):
 // it answers the routes the launcher uses (/health, /metrics?format=json with live progress,
-// labelled request rows and the memory breakdown, the OpenAI and Anthropic generation routes with
-// thinking, prompt progress and llama-server timings, --help, --plan) with plausible, slowly varying
+// labelled request rows and the memory breakdown, /v1/models, the OpenAI and Anthropic generation routes with
+// thinking, prompt progress and llama-server timings, --help, --option-table (infernix-serve's own table), --plan)
+// with plausible, slowly varying
 // figures, logs in the server's record format, and misbehaves on request so the watchdog can be
 // exercised without a GPU:
 //
@@ -24,6 +25,8 @@
 //
 // Everything else on the command line (the artifact, launch parameters) is accepted and ignored,
 // except --host, --port, --model-id, --max-context and --log-level.
+
+#include "infernix/option_table.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -804,6 +807,10 @@ int main(int argc, char** argv) {
             print_help();
             return 0;
         }
+        if (arg == "--option-table") {
+            std::puts(infernix::option_table_json().c_str());
+            return 0;
+        }
         if (arg == "--host") {
             host = value();
         } else if (arg == "--port") {
@@ -867,6 +874,18 @@ int main(int argc, char** argv) {
         std::lock_guard lock(g_state.mutex);
         response.status = g_state.ready ? 200 : 503;
         response.set_content(Json{{"status", g_state.ready ? "ok" : "unavailable"}}.dump(), "application/json");
+    });
+    // The model list as infernix-serve gives it (the launcher reads it when it attaches to a running server).
+    server.Get(R"((?:/v1)?/v1/models)", [](const httplib::Request&, httplib::Response& response) {
+        hang_point();
+        std::lock_guard lock(g_state.mutex);
+        response.set_content(Json{{"object", "list"},
+                                  {"data", Json::array({{{"id", g_state.model},
+                                                         {"object", "model"},
+                                                         {"owned_by", "infernix"},
+                                                         {"context_length", 262144}}})}}
+                                 .dump(),
+                             "application/json");
     });
     server.Get("/metrics", [](const httplib::Request&, httplib::Response& response) {
         hang_point();

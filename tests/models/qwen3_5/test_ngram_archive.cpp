@@ -6,6 +6,8 @@
 #include <atomic>
 #include <barrier>
 #include <iostream>
+#include <new>
+#include <cstdlib>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -14,6 +16,35 @@
 
 using namespace infernix::runtime::speculative;
 using infernix::TokenId;
+
+namespace {
+
+// This binary's operator new keeps each block's requested size in a 16-byte header, so g_live_bytes is the bytes
+// every live allocation asked for (RX-36's measure).
+std::atomic<long long> g_live_bytes{0};
+// When >= 0: the number of allocations to grant before one fails with bad_alloc; the failure disarms it (RX-37).
+std::atomic<long long> g_fail_after{-1};
+
+} // namespace
+
+void* operator new(std::size_t bytes) {
+    if (const long long left = g_fail_after.load(std::memory_order_relaxed); left >= 0) {
+        g_fail_after.store(left - 1, std::memory_order_relaxed);
+        if (left == 0) { throw std::bad_alloc(); }
+    }
+    void* block = std::malloc(bytes + 16);
+    if (block == nullptr) { throw std::bad_alloc(); }
+    *static_cast<std::size_t*>(block) = bytes;
+    g_live_bytes.fetch_add(static_cast<long long>(bytes), std::memory_order_relaxed);
+    return static_cast<char*>(block) + 16;
+}
+void operator delete(void* p) noexcept {
+    if (p == nullptr) { return; }
+    void* block = static_cast<char*>(p) - 16;
+    g_live_bytes.fetch_sub(static_cast<long long>(*static_cast<std::size_t*>(block)), std::memory_order_relaxed);
+    std::free(block);
+}
+void operator delete(void* p, std::size_t) noexcept { operator delete(p); }
 
 namespace {
 
@@ -302,6 +333,87 @@ void pressure() {
     require(oldest && !copied(*oldest->snapshot(), code), "evicted session resurrected source");
 }
 
+// RX-39: eviction passes over entries whose erasure frees nothing (a snapshot's copies keep their sources and
+// charges) and erases nothing when it cannot make the room; released pins make the entries evictable again.
+std::size_t retained_count(infernix::runtime::speculative::NgramArchive& archive, const std::string& key) {
+    auto request = archive.begin(key, {});
+    require(request != nullptr, "a retained-count bind was refused");
+    const std::size_t count = request->snapshot()->source_count();
+    require(archive.publish(std::move(request)), "a retained-count publication was refused");
+    return count;
+}
+
+void pinned_entries_are_not_evicted_for_nothing() {
+    using infernix::runtime::speculative::NgramSourceKind;
+    const infernix::runtime::speculative::NgramArchiveLimits limits{1 << 20, 1 << 20, 4, 256};
+    for (const bool pin : {true, false}) {
+        infernix::runtime::speculative::NgramArchive archive(limits);
+        for (TokenId i = 0; i < 64; ++i) {
+            require(archive.publish(begin(archive, "small", text(32, 1000 + i * 100))), "small source publication");
+        }
+        std::shared_ptr<const infernix::runtime::speculative::NgramSnapshot> pinned;
+        if (pin) {
+            auto request = archive.begin("small", {});
+            pinned       = request->snapshot();
+            require(archive.publish(std::move(request)), "pin publication");
+        }
+        std::vector<TokenId> big = text(16384, 500000);
+        for (int turn = 0; turn < 4; ++turn) {
+            big[0] = static_cast<TokenId>(900000 + turn);
+            auto request = begin(archive, "big", big);
+            if (request) { (void)archive.publish(std::move(request)); }
+            require(archive.bytes() <= limits.total_bytes, "the archive escaped its bound");
+        }
+        const std::size_t small = retained_count(archive, "small");
+        if (pin) {
+            require(small == 64, "entries a pinned snapshot keeps alive were evicted for no room");
+            require(retained_count(archive, "big") >= 1, "the big session kept no source");
+            // Released, the pin's entries free their sources and the next admission may evict them.
+            pinned.reset();
+            big[0] = 999999;
+            require(archive.publish(begin(archive, "big", big)), "a publication after the pin's release");
+            require(archive.bytes() <= limits.total_bytes, "the archive escaped its bound after the release");
+        } else {
+            require(small < 64, "the unpinned control kept every entry under pressure");
+        }
+    }
+    // An admission no eviction can satisfy erases nothing: every entry pinned, a source larger than what is left.
+    infernix::runtime::speculative::NgramArchive archive(limits);
+    for (TokenId i = 0; i < 32; ++i) {
+        require(archive.publish(begin(archive, "small", text(32, 1000 + i * 100))), "small source publication");
+    }
+    require(archive.publish(begin(archive, "big", text(16384, 500000))), "big source publication");
+    auto small_request = archive.begin("small", {});
+    const auto small_pin = small_request->snapshot();
+    require(archive.publish(std::move(small_request)), "small pin publication");
+    auto big_request = archive.begin("big", {});
+    const auto big_pin = big_request->snapshot();
+    require(archive.publish(std::move(big_request)), "big pin publication");
+    for (int turn = 0; turn < 3; ++turn) {
+        std::vector<TokenId> bigger = text(32768, 2000000 + static_cast<TokenId>(turn) * 100000);
+        auto request = begin(archive, "big", bigger);
+        if (request) { (void)archive.publish(std::move(request)); }
+    }
+    require(retained_count(archive, "small") == 32, "a refused admission erased pinned entries");
+    require(copied(*big_pin, text(16384, 500000)), "the pinned snapshot lost its source");
+
+    // A source a fork shares with its parent is freed by evicting both entries: an admission that needs its room
+    // succeeds (each entry alone frees only its ownership charge).
+    infernix::runtime::speculative::NgramArchive shared(limits);
+    require(shared.publish(begin(shared, "parent", text(16384, 500000))), "parent publication");
+    auto fork = shared.begin("fork", {}, {}, "parent", 1);
+    require(fork != nullptr, "fork bind");
+    require(shared.publish(std::move(fork)), "fork publication");
+    require(shared.publish(begin(shared, "other", text(16384, 3000000))), "other publication");
+    std::vector<TokenId> third = text(16384, 4000000);
+    require(shared.publish(begin(shared, "other", third)), "third source publication");
+    third[0] = 1;
+    require(shared.publish(begin(shared, "other", third)), "fourth source publication");
+    auto other = shared.begin("other", {});
+    require(other && copied(*other->snapshot(), third), "an admission the shared source's room allowed was refused");
+    require(shared.bytes() <= limits.total_bytes, "the fork case escaped its bound");
+}
+
 void cursor_handoff() {
     infernix::runtime::speculative::NgramArchive archive;
     for (std::uint32_t available = 0; available <= 65; ++available) {
@@ -367,8 +479,70 @@ void randomized_sources() {
 
 } // namespace
 
+// RX-36: a pinned snapshot's charge covers what the view allocates (its copied entries and its lookup probes): bind an
+// empty request over N published sources, keep its snapshot, drop the request, and compare the live bytes it left
+// with the growth of archive.bytes(). Single-threaded, so the global live count is the view's alone.
+void snapshot_charge_covers_its_allocations() {
+    for (const std::uint32_t n : {16U, 128U, 1024U}) {
+        NgramArchive archive(NgramArchiveLimits{256ULL << 20, 512ULL << 20, 4, 1024});
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const auto source = text(32, static_cast<TokenId>(1000 + 64 * i));
+            require(archive.publish(begin(archive, "s", source)), "seed publication");
+        }
+        const long long live_before    = g_live_bytes.load();
+        const std::size_t charge_before = archive.bytes();
+        auto request = archive.begin("s", {});
+        require(request != nullptr, "the bind was refused");
+        auto snapshot = request->snapshot();
+        request.reset();
+        const long long live      = g_live_bytes.load() - live_before;
+        const long long charged   = static_cast<long long>(archive.bytes()) - static_cast<long long>(charge_before);
+        if (charged < live) {
+            std::cerr << "sources " << n << ": the snapshot holds " << live << " bytes, charged " << charged << "\n";
+        }
+        require(charged >= live, "a pinned snapshot holds more bytes than it is charged");
+        snapshot.reset();
+        require(archive.bytes() == charge_before, "the released snapshot left a charge");
+    }
+}
+
+// RX-37: a fork that fails at any allocation, or whose bound request is dropped before its publication, leaves the
+// destination as if it had never been asked for: the identical fork then binds with all the parent's sources, a second
+// bind of the key is refused while it is active, and only its publication advertises a generation.
+void failed_fork_is_retryable() {
+    NgramArchive archive(NgramArchiveLimits{256ULL << 20, 512ULL << 20, 4, 64});
+    std::vector<std::vector<TokenId>> sources;
+    std::vector<NgramSourceView> views;
+    for (int i = 0; i < 16; ++i) { sources.push_back(text(32, static_cast<TokenId>(1000 + 64 * i))); }
+    for (const auto& source : sources) { views.push_back({source, NgramSourceKind::Tool}); }
+    require(archive.publish(archive.begin("parent", views)), "parent publication");
+    const std::uint64_t parent = archive.stats("parent").generation;
+    bool bound = false;
+    for (long long fail = 0; fail < 1000 && !bound; ++fail) {
+        g_fail_after = fail;
+        auto attempt = archive.begin("child", {}, {}, "parent", parent);
+        g_fail_after = -1;
+        bound        = attempt != nullptr; // the fault came after the bind's last allocation: drop it unpublished
+        attempt.reset();
+        require(archive.stats("child").generation == 0, "an unpublished fork advertised a generation");
+        auto retry = archive.begin("child", {}, {}, "parent", parent);
+        if (!retry) { std::cerr << "fault at allocation " << fail << "\n"; }
+        require(retry != nullptr, "a failed or dropped fork blocked its retry");
+        require(archive.stats("child").sources == sources.size(), "the retried fork lost inherited sources");
+        require(!archive.begin("child", {}, {}, "parent", parent) && !archive.begin("child", {}),
+                "a second bind of an active key was not refused");
+        require(archive.publish(std::move(retry)) && archive.stats("child").generation > parent,
+                "the retried fork's publication did not advertise a generation");
+        require(!archive.begin("child", {}, {}, "parent", parent), "a fork merged into a published destination");
+        archive.clear("child");
+    }
+    require(bound, "no fault position let the fork bind");
+}
+
 int main() {
     try {
+        snapshot_charge_covers_its_allocations();
+        failed_fork_is_retryable();
         lifecycle();
         compaction_and_dedup();
         owner_lifetime();
@@ -377,6 +551,7 @@ int main() {
         maximal_live_match();
         token_boundaries();
         pressure();
+        pinned_entries_are_not_evicted_for_nothing();
         cursor_handoff();
         randomized_sources();
         std::cout << "ngram archive lifecycle, compaction, bounds and lookup passed\n";

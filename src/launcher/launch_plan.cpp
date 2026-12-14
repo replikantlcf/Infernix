@@ -83,11 +83,16 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
         out["summary"]   = "this infernix-serve cannot plan (no --plan); update it";
         return out;
     }
+    if (!serve.options.empty() && serve.option_table.rows.empty()) {
+        out["supported"] = false;
+        out["summary"]   = serve.error.value_or("infernix-serve gave no option table");
+        return out;
+    }
     const TakesValue takes = [&serve](std::string_view flag) { return serve.takes_value(flag); };
     Args argv              = {path_utf8(model.path)};
     Args own               = args;
     strip_managed_flags(own, takes);
-    strip_unsupported_options(own, model, takes); // the plan of what a load would run
+    strip_unsupported_options(serve.option_table, own, model, takes); // the plan of what a load would run
     argv.insert(argv.end(), own.begin(), own.end());
     std::error_code ignored;
     std::filesystem::create_directories(options_.data_dir / "plans", ignored);
@@ -179,18 +184,19 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
 
     if (out["fits"] == false) {
         const std::string error = out["error"].is_string() ? out["error"].get<std::string>() : std::string();
-        std::string kind        = classify_load_failure(error).value_or("");
+        const PlanFigures figures = plan_figures(plan);
+        std::string kind          = figures.kv_required_bytes ? "vram" : classify_load_failure(error).value_or("");
         if (kind.empty()) { kind = bytes(vram, "left_bytes") == 0 && !vram.empty() ? "vram" : "ram"; }
         ResourceFacts facts;
         facts.ram_total     = bytes(ram, "total_bytes");
         facts.ram_available = bytes(ram, "available_bytes");
         facts.vram_total    = bytes(gpu, "total_bytes");
         Json suggestions    = Json::array();
-        for (const LoadSuggestion& suggestion : suggest_load_fixes(kind, model, args, error, facts)) {
+        for (const LoadSuggestion& suggestion : suggest_load_fixes(kind, model, args, figures, facts)) {
             suggestions.push_back(to_json(suggestion));
         }
         // The plan's own largest context comes first when it is smaller than asked, in place of the
-        // estimate from the refusal's figures.
+        // estimate from the shortfall's figures.
         if (!context_auto(args) && out["max_context"].is_number_unsigned() && out["max_context"].get<std::uint64_t>() < context_length(args) &&
             out["max_context"].get<std::uint64_t>() > 0) {
             const std::uint64_t fit_tokens = out["max_context"].get<std::uint64_t>();
@@ -227,7 +233,7 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     // An offload option on a model whose experts would stay resident (Qwen4-35B-A3B's NVFP4 artifacts) keeps them
     // offloaded, which refuses --max-context auto: the strip below drops it, said here as what it is.
     const bool offloaded_auto = context_auto(args) && supports_context_auto(model) && !supports_context_auto(model, args);
-    std::vector<std::string> unsupported = strip_unsupported_options(args, model, takes);
+    std::vector<std::string> unsupported = strip_unsupported_options(serve.option_table, args, model, takes);
     if (offloaded_auto) {
         std::erase(unsupported, std::string("--max-context"));
         warnings.push_back("--max-context auto is left out: the expert offload options (--expert-ram-mib N, --expert-csf, "

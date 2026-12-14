@@ -719,7 +719,7 @@ int test_prompt_object_order() {
                      [](const ChatTurn& turn) { return turn.role == infernix::ChatRole::Assistant; });
     const infernix::PromptInput translated = prompt(request);
     const std::string expected_tool =
-        R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"object","properties":{"yankee":{"type":"integer"},"bravo":{"type":"boolean"}}}}},"strict":false}})";
+        R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"object","properties":{"yankee":{"type":"integer"},"bravo":{"type":"boolean"}}}}}}})";
     int failures = check(assistant != request.messages.end() && assistant->tool_calls.size() == 1 &&
                              assistant->tool_calls.front().arguments_json == original &&
                              translated.options.tool_jsons.size() == 1 &&
@@ -1032,6 +1032,54 @@ int test_non_string_role_and_type() {
     };
     int failures = check(request_error([&] { (void)parse(role); }), "a non-string role was not a request error");
     failures += check(request_error([&] { (void)parse(type); }), "a non-string content block type was not a request error");
+    return failures;
+}
+
+// RX-51: a tool call's input reaches the client as the model wrote it, numbers of any size keeping their digits, in
+// the aggregate response (which a DOM used to round or refuse) and the stream alike; an input that is not one JSON
+// object by syntax fails the response instead of being spliced.
+int test_tool_input_as_written() {
+    const AnthropicResponseIdentity identity = make_anthropic_response_identity("req_numbers", "claude-local");
+    int failures                             = 0;
+    for (const std::string arguments :
+         {std::string(R"({"x":18446744073709551617,"y":"\uD83D\uDE00"})"), std::string(R"({"x":1e400, "nested":{"z":-0.0}})"),
+          std::string("{\"x\":1}")}) {
+        GenerationOutcome outcome;
+        outcome.finish_reason = infernix::FinishReason::StopToken;
+        outcome.constraint    = infernix::ConstraintObservation{
+               .branch = infernix::ConstraintOutputBranch::Tools, .complete = true, .terminated = true};
+        outcome.tool_calls.push_back(infernix::GeneratedToolCall{.name = "probe", .arguments_json = arguments});
+        outcome.tool_calls.push_back(infernix::GeneratedToolCall{.name = "probe", .arguments_json = arguments});
+        const std::string body = make_anthropic_messages_response(identity, outcome);
+        std::size_t found = 0;
+        for (std::size_t at = body.find("\"input\":" + arguments); at != std::string::npos;
+             at = body.find("\"input\":" + arguments, at + 1)) {
+            ++found;
+        }
+        failures += check(found == 2 && body.find("infernix-input") == std::string::npos,
+                          "an aggregate tool input was not the model's text: " + body);
+        AnthropicMessagesStream stream(identity, 10);
+        std::vector<std::string> events{stream.start()};
+        std::vector<std::string> terminal = stream.finish(outcome);
+        std::size_t deltas = 0;
+        for (const std::string& event : terminal) {
+            if (event.find("input_json_delta") != std::string::npos &&
+                event.find(Json(arguments).dump()) != std::string::npos) {
+                ++deltas;
+            }
+        }
+        failures += check(deltas == 2, "a streamed whole tool input was not the model's text: " + arguments);
+    }
+    for (const std::string arguments : {std::string(R"({"x":"\uD800"})"), std::string("[1]"), std::string("{\"x\":01}")}) {
+        GenerationOutcome outcome;
+        outcome.finish_reason = infernix::FinishReason::StopToken;
+        outcome.tool_calls.push_back(infernix::GeneratedToolCall{.name = "probe", .arguments_json = arguments});
+        bool refused = false;
+        try {
+            (void)make_anthropic_messages_response(identity, outcome);
+        } catch (const std::logic_error&) { refused = true; }
+        failures += check(refused, "an input that is not one JSON object was published: " + arguments);
+    }
     return failures;
 }
 
@@ -2808,6 +2856,7 @@ int main() {
     failures += test_multi_round_cache_creation();
     failures += test_tool_search_history_errors();
     failures += test_tool_search_stream();
+    failures += test_tool_input_as_written();
     if (failures != 0) {
         std::cerr << failures << " Anthropic adapter checks failed\n";
         return 1;

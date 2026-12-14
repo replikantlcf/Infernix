@@ -99,16 +99,34 @@ def test_columns_are_checked(tmp_path):
 
 
 def test_weighted_quantile_matches_the_resampled_sample():
+    # Every draw equals np.quantile (linear, the point estimate's method) of its explicitly expanded sample, bit for
+    # bit: ties, chunks drawn zero times, chunks of different lengths, the median and p99.9 (candidates RX-76).
     rng = np.random.default_rng(2)
-    values = rng.random(60)
-    inverse = np.repeat(np.arange(6), 10)
-    weights = rng.multinomial(6, np.full(6, 1 / 6), size=50).astype(float)
-    got = llama_kld._weighted_quantiles(values, inverse, weights, 0.5)
-    for row, w in zip(got, weights):
-        sample = np.concatenate([np.repeat(values[inverse == u], int(c)) for u, c in enumerate(w)])
-        ordered = np.sort(sample)
-        # The lower middle value of an even sample.
-        assert row == ordered[(len(ordered) - 1) // 2]
+    lengths = [10, 3, 17, 10, 1, 25]
+    inverse = np.concatenate([np.full(n, u) for u, n in enumerate(lengths)])
+    values = np.round(rng.random(inverse.size), 1)  # many ties
+    weights = rng.multinomial(6, np.full(6, 1 / 6), size=200).astype(float)
+    weights[:10, 2] = 0.0
+    for q in (0.5, 0.999):
+        got = llama_kld._weighted_quantiles(values, inverse, weights, q, block=64)
+        for row, w in zip(got, weights):
+            sample = np.concatenate([np.repeat(values[inverse == u], int(c)) for u, c in enumerate(w)])
+            assert row == np.quantile(sample, q)
+
+
+def test_identical_chunks_bound_their_own_p999():
+    # Candidates RX-76: eight identical chunks, one KL of 0.1 in each, every draw the same multiset. The interval is
+    # the point (0.0009, 0.0001 and 0 for 999, 1,000 and 1,001 rows a chunk), where the draws took 0.1, 0 and 0.
+    for rows, expected in ((999, 0.0009), (1000, 0.0001), (1001, 0.0)):
+        one = np.zeros(rows)
+        one[0] = 0.1
+        kld = np.tile(one, 8)
+        inverse = np.repeat(np.arange(8), rows)
+        estimate = float(np.quantile(kld, 0.999))
+        assert estimate == pytest.approx(expected, abs=1e-12)
+        weights = np.random.default_rng(rows).multinomial(8, np.full(8, 1 / 8), size=128).astype(float)
+        draws = llama_kld._weighted_quantiles(kld, inverse, weights, 0.999)
+        assert np.all(draws == estimate)
 
 
 def test_intervals_cover_and_paired_differences_cancel(tmp_path):
@@ -124,9 +142,46 @@ def test_intervals_cover_and_paired_differences_cancel(tmp_path):
     assert d["mean_kld"]["low"] > 0 and d["same_top"]["value"] == 0
     same_arm = llama_kld.paired(a, a, resamples=500)
     assert all(v["low"] == v["high"] == 0 for v in same_arm.values())
-    assert llama_kld.identical(a, _arm(tmp_path, "a2", kld, same, 40)) and not llama_kld.identical(a, b)
+    assert llama_kld.same_statistics(a, _arm(tmp_path, "a2", kld, same, 40)) and not llama_kld.same_statistics(a, b)
     with pytest.raises(ValueError):
         llama_kld.paired(a, _arm(tmp_path, "c", kld[:2000], same[:2000], 20))
+
+
+def _digested(tmp_path, name, digests, digest_of="each scored row's FP32 logits", chunks=4):
+    """An arm of the same statistics as every other this makes, with the given chunk digests."""
+    prefix = tmp_path / name
+    n = 8 * chunks
+    llama_kld.write_positions(prefix, np.repeat(np.arange(chunks), 8), np.arange(n), np.full(n, 1e-3), np.zeros(n),
+                              np.ones(n, dtype=bool), np.full(n, 2.0), np.full(n, 2.0), np.full(n, 1e-3))
+    meta = {"arm": "llama_prefill", "route": "default", "digest_of": digest_of}
+    if digests is not None:
+        meta["chunk_digests"] = digests
+    (tmp_path / f"{name}.json").write_text(json.dumps(meta), encoding="utf-8")
+    return llama_kld.load(prefix)
+
+
+def test_outputs_are_compared_by_their_digests_not_their_statistics(tmp_path):
+    # Candidates RX-77: swapped winners give one row of statistics; only the outputs' digests tell them apart.
+    base = _digested(tmp_path, "base", ["a", "b", "c", "d"])
+    replay = _digested(tmp_path, "replay", ["a", "b", "c", "d"])
+    swapped = _digested(tmp_path, "swapped", ["a", "b", "x", "d"])  # one chunk's winners swapped (or one bit changed)
+    assert llama_kld.same_statistics(base, swapped)
+    assert llama_kld.same_outputs(base, replay) is True
+    assert llama_kld.same_outputs(base, swapped) is False
+    # A run of fewer chunks against a longer one: its chunks against the first ones.
+    first = _digested(tmp_path, "first", ["a", "b"], chunks=2)
+    assert llama_kld.same_outputs(first, base, prefix=True) is True
+    assert llama_kld.same_outputs(_digested(tmp_path, "first-x", ["a", "x"], chunks=2), base, prefix=True) is False
+    assert llama_kld.same_outputs(base, first, prefix=True) is False  # the longer one is not a prefix of the shorter
+    # A missing final chunk is not the same outputs.
+    assert llama_kld.same_outputs(_digested(tmp_path, "short", ["a", "b", "c"], chunks=3), base) is False
+    # No digests, or digests of other outputs (a full row against an observed list): not compared.
+    assert llama_kld.same_outputs(_digested(tmp_path, "none", None), base) is None
+    observed = _digested(tmp_path, "observed", ["a", "b", "c", "d"], digest_of="each step's observed ids")
+    assert llama_kld.same_outputs(observed, base) is None
+    # Digests must cover the arm's chunks.
+    with pytest.raises(ValueError, match="chunk digests"):
+        _digested(tmp_path, "bad", ["a", "b", "c"])
 
 
 def test_printout_is_read_line_by_line():

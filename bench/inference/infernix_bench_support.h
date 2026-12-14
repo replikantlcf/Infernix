@@ -140,8 +140,17 @@ struct RepTiming {
     double constraint_draft_wait_exposed_seconds = 0.0;
 };
 
+// The concurrent rows' prompts as built (RX-41): how many differ, and the longest prefix two of them share. Equal
+// starts do not make distinct prompts: the corpus repeats (a decode test's one-token seeds often coincide), so each
+// test reports what its rows share rather than assuming --rows distinct made them differ.
+struct RowDiversity {
+    std::size_t distinct      = 0;
+    std::size_t shared_prefix = 0;
+};
+
 struct TestResult {
     BenchTest test;
+    RowDiversity rows; // the measured repetitions' prompts (the same every repetition)
     // Request samples are repetition-major. Wall times cover all requests in each repetition.
     std::uint32_t concurrency = 1;
     std::vector<RepTiming> reps;
@@ -238,6 +247,13 @@ struct BenchEnvironment {
     std::string corpus_path;
     std::size_t corpus_tokens = 0;
     std::size_t corpus_offset = 0;
+    // RX-40: whether the corpus's ids are what this artifact's tokenizer makes of the text they were baked from
+    // (CorpusTokenizer), and the tokenizer its manifest names.
+    std::string corpus_tokenizer;
+    std::string corpus_tokenizer_model_id;
+    // RX-42: the head screens asked for (BenchOptions::head_screens) and whether a drafter's screen was bound.
+    bool head_screens      = true;
+    bool draft_head_screen = false;
     std::string prompt_ids_path; // the exact prompt (BenchOptions::prompt_ids_path)
     std::optional<float> temperature;
     std::optional<float> top_p;
@@ -270,6 +286,23 @@ std::vector<TokenId> prompt_slice(const std::vector<TokenId>& corpus, int n_prom
 // Where row `row` of `rows` concurrent requests starts in the corpus: its own equal share when distinct
 // (BenchOptions::distinct_rows), else the corpus's start.
 std::size_t row_prompt_start(std::size_t corpus_tokens, std::uint32_t row, std::uint32_t rows, bool distinct);
+// The probe a corpus's manifest (<corpus without .ids>.manifest.json, written by tools/bench/make_bench_corpus.py)
+// carries: a text and the ids its baking tokenizer gave it. Equal ids from the loaded artifact's tokenizer make the
+// corpus's prompts that text; different ids make them synthetic token sequences, which fix a throughput shape but
+// not what a drafter, an acceptance rate or expert locality would see (RX-40).
+struct CorpusProbe {
+    std::string tokenizer_model_id;
+    std::string text;
+    std::vector<TokenId> ids;
+};
+std::string corpus_manifest_path(const std::string& corpus_path);
+// The corpus's probe, or nullopt when it has no manifest or the manifest no probe. Throws on a malformed manifest.
+std::optional<CorpusProbe> load_corpus_probe(const std::string& corpus_path);
+// "matched" (the artifact's tokenizer gives the probe's ids), "mismatched", "unverified" (no probe) or "prompt_ids"
+// (--prompt-ids: the caller's own ids).
+std::string corpus_tokenizer_label(const std::optional<CorpusProbe>& probe,
+                                   const std::optional<std::vector<TokenId>>& artifact_ids, bool prompt_ids);
+RowDiversity row_diversity(const std::vector<std::vector<TokenId>>& rows);
 std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& speculative);
 std::uint32_t decode_graph_prime_output_tokens(const SpeculativeOptions& speculative);
 std::uint32_t decode_graph_prime_required_context(const SpeculativeOptions& speculative);

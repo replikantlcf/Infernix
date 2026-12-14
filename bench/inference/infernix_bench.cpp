@@ -138,10 +138,16 @@ void run_repetition(infernix::Engine& engine, const infernix::bench::BenchEnviro
     prompts.reserve(env.concurrency);
     handles.reserve(env.concurrency);
     generated.reserve(env.concurrency);
+    std::vector<std::vector<infernix::TokenId>> rows;
+    rows.reserve(env.concurrency);
     for (std::uint32_t row = 0; row < env.concurrency; ++row) {
         const std::size_t start = infernix::bench::row_prompt_start(corpus.size(), row, env.concurrency, env.distinct_rows);
-        prompts.push_back(engine.prepare_tokens(infernix::bench::prompt_slice(corpus, prompt_tokens, start), false));
+        rows.push_back(infernix::bench::prompt_slice(corpus, prompt_tokens, start));
     }
+    // RX-41: distinct starts in a repeating corpus can still build identical prompts, which would credit a batch with
+    // the expert diversity it lacks: each test reports what its rows share (TestResult::rows).
+    if (measured != nullptr) { measured->rows = infernix::bench::row_diversity(rows); }
+    for (auto& row : rows) { prompts.push_back(engine.prepare_tokens(std::move(row), false)); }
     const auto started = std::chrono::steady_clock::now();
     for (std::uint32_t row = 0; row < env.concurrency; ++row) {
         const bool constrained =
@@ -391,6 +397,24 @@ int main(int argc, char** argv) {
         fill_cuda_environment(env, options.device);
         env.load   = engine.load_summary();
         env.memory = engine.memory_summary();
+        env.head_screens      = options.head_screens;
+        env.draft_head_screen = env.load.draft_head_screen;
+        {
+            // RX-40: are the corpus's ids this artifact's tokens for the text they were baked from?
+            const std::optional<infernix::bench::CorpusProbe> probe =
+                exact_prompt ? std::nullopt : infernix::bench::load_corpus_probe(options.corpus_path);
+            std::optional<std::vector<infernix::TokenId>> artifact_ids;
+            if (probe) { artifact_ids = engine.tokenize_text(probe->text); }
+            env.corpus_tokenizer          = infernix::bench::corpus_tokenizer_label(probe, artifact_ids, exact_prompt);
+            env.corpus_tokenizer_model_id = probe ? probe->tokenizer_model_id : std::string();
+            if (env.corpus_tokenizer == "mismatched") {
+                std::fprintf(stderr,
+                             "warning: the corpus was baked with %s's tokenizer, and this artifact's tokenizer encodes "
+                             "its probe differently: the prompts are synthetic token sequences (a throughput shape, "
+                             "not what a drafter, acceptance or expert locality would see on text)\n",
+                             env.corpus_tokenizer_model_id.c_str());
+            }
+        }
 
         prime_decode_graph(engine, env, corpus);
 

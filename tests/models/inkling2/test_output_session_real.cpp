@@ -13,6 +13,7 @@
 //   INFERNIX_TEST_INKLING_TOKENIZER_DIR  a directory holding tokenizer.json, tokenizer_config.json and
 //                                        generation_config.json (generate_tokenizer_golden.py writes it)
 
+#include "real_test_env.h"
 #include "models/inkling2/frontend/output_session.h"
 #include "text/tokenizer.h"
 
@@ -332,6 +333,50 @@ void rule_cases(const Harness& h) {
                   session.tool_call_parse_diagnostics().required_arguments_missing == 1,
               "required: a call without a required property was changed or not counted once");
     }
+    { // The envelope's keys as any JSON reader decodes them (RX-50): an escaped "name" or "args" is that key, and of a
+      // repeated one the last (decoded) member counts, so a call is neither demoted to text nor sent to another tool.
+        auto s     = h.settings(nullptr);
+        auto names = std::make_shared<ink::ToolNames>();
+        names->declared = {"write_file", "list_dir"};
+        names->tools    = {ink::DeclaredTool{.name = "write_file"}, ink::DeclaredTool{.name = "list_dir"}};
+        s.tools         = std::move(names);
+        ink::OutputSession session(std::move(s));
+        const auto ids = cat({M, CJ, h.encode(R"({"n\u0061me":"write_file","args":{"path":"a"}})"), E,
+                              M, CJ, h.encode(R"({"name":"list_dir","\u0061rgs":{"depth":1}})"), E,
+                              M, CJ, h.encode(R"({"name":"write_file","n\u0061me":"list_dir","args":{}})"), E, EOS});
+        const Turn turn = Harness::run(session, ids, 3, true);
+        check(turn.calls.size() == 3 && turn.calls[0].name == "write_file" &&
+                  turn.calls[0].arguments_json == R"({"path":"a"})" && turn.calls[1].name == "list_dir" &&
+                  turn.calls[1].arguments_json == R"({"depth":1})" && turn.calls[2].name == "list_dir" &&
+                  turn.content.empty(),
+              "escaped envelope keys: a call was demoted to text or named by an earlier member");
+    }
+    { // RX-51: arguments are published as written, so an escape that is no Unicode scalar value (a lone surrogate)
+      // makes the call malformed: it publishes as text, as any malformed call does.
+        auto s     = h.settings(nullptr);
+        auto names = std::make_shared<ink::ToolNames>();
+        names->declared = {"write_file"};
+        names->tools    = {ink::DeclaredTool{.name = "write_file"}};
+        s.tools         = std::move(names);
+        ink::OutputSession session(std::move(s));
+        const std::string body = R"({"name":"write_file","args":{"path":"\uD800"}})";
+        const Turn turn        = Harness::run(session, cat({M, CJ, h.encode(body), E, EOS}), 3, true);
+        check(turn.calls.empty() && session.tool_call_parse_diagnostics().structured_call_count == 0,
+              "a call whose arguments hold a lone surrogate escape was published as a call");
+    }
+    { // RX-51: a value no DOM holds (1e400) keeps its digits, and a missing required property beside it is counted.
+        auto s     = h.settings(nullptr);
+        auto names = std::make_shared<ink::ToolNames>();
+        names->declared = {"write_file"};
+        names->tools    = {ink::DeclaredTool{.name = "write_file", .required = {"path", "content"}}};
+        s.tools         = std::move(names);
+        ink::OutputSession session(std::move(s));
+        const std::string body = R"({"name":"write_file","args":{"path":"a","n":1e400}})";
+        const Turn turn        = Harness::run(session, cat({M, CJ, h.encode(body), E, EOS}), 3, true);
+        check(turn.calls.size() == 1 && turn.calls.front().arguments_json == R"({"path":"a","n":1e400})" &&
+                  session.tool_call_parse_diagnostics().required_arguments_missing == 1,
+              "a 1e400 argument lost its digits or hid a missing required property");
+    }
     notation_cases(h);
 }
 
@@ -430,12 +475,28 @@ void notation_cases(const Harness& h) {
         }
     }
     std::cout << cases.size() << " notation cases\n";
+    // RX-52: a number is an integer property's value only when its decimals make it an integer (spelling kept); a
+    // fraction stays text, as the guide says of values outside the declared type. 0001 is not a JSON number: text.
+    const std::vector<std::pair<std::string, bool>> numbers = {
+        {"42", true},    {"-2", true},   {"1.0", true},   {"10e-1", true}, {"1e400", true},   {"0", true},
+        {"-0.0", true},  {"0e-5", true}, {"1.50e1", true}, {"2500e-2", true}, {"1.5", false}, {"1e-1", false},
+        {"0.01", false}, {"12.345e2", false}, {"1e-400", false}, {"0001", false}};
+    for (const auto& [value, integral] : numbers) {
+        ink::OutputSession session(settings(true));
+        const std::string invoke =
+            "<invoke name=\"edit_file\">\n<parameter name=\"count\">" + value + "</parameter>\n</invoke>";
+        const Turn turn = Harness::run(session, cat({M, CX, h.encode(invoke), E, EOS}), 3, true);
+        const std::string expected = "{\"count\":" + (integral ? value : Json(value).dump()) + "}";
+        check(turn.calls.size() == 1 && turn.calls.front().arguments_json == expected,
+              "notation: integer property given " + value + ": " +
+                  (turn.calls.empty() ? std::string("no call") : turn.calls.front().arguments_json));
+    }
 }
 
 } // namespace
 
 int main() {
-    const char* directory = std::getenv("INFERNIX_TEST_INKLING_TOKENIZER_DIR");
+    const char* directory = ::infernix::test::test_env("INFERNIX_TEST_INKLING_TOKENIZER_DIR");
     if (directory == nullptr || *directory == '\0') {
         std::cout << "skip: INFERNIX_TEST_INKLING_TOKENIZER_DIR is not set\n";
         return 77;

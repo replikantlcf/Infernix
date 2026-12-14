@@ -146,15 +146,70 @@ def resampling_units(window: np.ndarray, position: np.ndarray, policy: Policy) -
     return window * ((int(position.max()) - 1) // policy.block + 2) + (position - 1) // policy.block
 
 
+ROW_HEADER = "window,segment,position,kl,top_mass,flip,dnll"
+
+
+def check_rows(rows_path: Path, meta: dict, data: np.ndarray) -> None:
+    """A part's rows are the run its metadata describes, complete (candidates RX-75: a missing final row, or a copy of
+    the row before it in its place, turned a synthetic failure into a pass). The metadata is written only after the
+    rows (infernix-certify), so its row count is the run's; every row's (window, segment, position) is an integer
+    key, no key repeats, and each window's segment holds consecutive positions (a prefill window from position 1)."""
+    declared = meta.get("rows")
+    if not isinstance(declared, int) or declared != data.shape[0]:
+        raise Unusable(f"{rows_path} holds {data.shape[0]} rows, its metadata declares {declared}")
+    keys = data[:, :3]
+    if not np.all(np.isfinite(keys)) or not np.array_equal(keys, np.round(keys)):
+        raise Unusable(f"{rows_path}: a window, segment or position is not an integer")
+    keys = keys.astype(np.int64)
+    order = np.lexsort((keys[:, 2], keys[:, 1], keys[:, 0]))
+    ordered = keys[order]
+    same_group = np.all(ordered[1:, :2] == ordered[:-1, :2], axis=1)
+    step = ordered[1:, 2] - ordered[:-1, 2]
+    repeated = same_group & (step == 0)
+    if repeated.any():
+        w, s, p = ordered[1:][repeated][0]
+        raise Unusable(f"{rows_path}: window {w} segment {s} position {p} appears twice")
+    gap = same_group & (step != 1)
+    if gap.any():
+        w, s, p = ordered[1:][gap][0]
+        raise Unusable(f"{rows_path}: window {w} segment {s} lacks the positions before {p}")
+    starts = ordered[np.concatenate(([True], ~same_group))]
+    prefill_late = starts[(starts[:, 1] < 0) & (starts[:, 2] != 1)]
+    if prefill_late.size:
+        raise Unusable(f"{rows_path}: prefill window {prefill_late[0][0]} starts at position {prefill_late[0][2]}, not 1")
+    tokens = meta.get("decode_tokens")
+    if isinstance(tokens, int):
+        counts = np.diff(np.concatenate((np.nonzero(np.concatenate(([True], ~same_group)))[0], [len(ordered)])))
+        short = (starts[:, 1] >= 0) & (counts != tokens)
+        if short.any():
+            at = np.nonzero(short)[0][0]
+            raise Unusable(f"{rows_path}: window {starts[at][0]} segment {starts[at][1]} holds {counts[at]} positions, "
+                           f"not the run's {tokens}")
+
+
 def load_part(prefix: Path) -> tuple[dict, np.ndarray]:
     meta_path = Path(str(prefix) + ".json")
     rows_path = Path(str(prefix) + ".positions.csv")
     if not meta_path.is_file() or not rows_path.is_file():
         raise Unusable(f"missing arm {prefix} (.json and .positions.csv)")
-    data = np.loadtxt(rows_path, delimiter=",", skiprows=1, ndmin=2)
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise Unusable(f"{meta_path} is not whole: {error}") from error
+    with rows_path.open(encoding="utf-8") as rows:
+        header = rows.readline().strip()
+    if header != ROW_HEADER:
+        raise Unusable(f"{rows_path}: header {header!r}, expected {ROW_HEADER!r}")
+    try:
+        data = np.loadtxt(rows_path, delimiter=",", skiprows=1, ndmin=2)
+    except ValueError as error:
+        raise Unusable(f"{rows_path}: {error}") from error
     if data.size == 0:
         raise Unusable(f"{rows_path} holds no positions")
-    return json.loads(meta_path.read_text(encoding="utf-8")), data
+    if data.shape[1] != len(ROW_HEADER.split(",")):
+        raise Unusable(f"{rows_path}: {data.shape[1]} columns, expected {len(ROW_HEADER.split(','))}")
+    check_rows(rows_path, meta, data)
+    return meta, data
 
 
 def load_arm(prefix: Path | Sequence[Path], scored: Path | None = None, policy: Policy = POLICY) -> Arm:
@@ -194,8 +249,11 @@ def load_arm(prefix: Path | Sequence[Path], scored: Path | None = None, policy: 
                 raise Unusable(f"{scored} lists no window {int(w)}")
             at = window == w
             table = flags[int(w)]
-            inside = position[at] < len(table)
-            keep[np.nonzero(at)[0][inside]] = table[position[at][inside]]
+            if position[at].max() >= len(table):
+                # A position past the window's scored list is a run of other windows, not unscored text.
+                raise Unusable(f"{prefix}: window {int(w)} has position {int(position[at].max())}, past the "
+                               f"{len(table) - 1} positions {scored} lists for it")
+            keep[np.nonzero(at)[0]] = table[position[at]]
         if not keep.any():
             raise Unusable(f"{prefix}: no scored position")
         arm.unscored = point(arm.kl[~keep], arm.flip[~keep], arm.dnll[~keep]) if (~keep).any() else None
@@ -243,10 +301,13 @@ def bootstrap_bounds(arm: Arm, policy: Policy) -> dict[str, float]:
 
 def weighted_upper_quantile(values: np.ndarray, window: np.ndarray, weights: np.ndarray, total: np.ndarray,
                             q: float, chunk: int = 1000) -> np.ndarray:
-    """Per resample (a row of window weights), the smallest value whose cumulative weight in ascending order
-    reaches q of the total: equivalently the value at the deepest descending rank j whose top-j weight is at most
-    (1 - q) of the total. The top 1 % of values is enough unless a resample weights them nearly out; those
-    resamples take the whole column."""
+    """Per resample (a row of window weights), the q-quantile the point estimate takes (np.quantile's "higher"
+    method) of the sample in which each position appears as often as its window is drawn: the value at the
+    zero-based ascending rank ceil(q (N - 1)) of the N values, which counted from the top is the entry
+    N - 1 - ceil(q (N - 1)), held by the deepest descending position j whose top-j weight is at most that entry
+    (candidates RX-76: the draws took the first value reaching q of the weight, so eight identical windows of 1,000
+    positions bounded a p99.9 of 0.1 at 0). The top 1 % of values is enough unless a resample weights them nearly
+    out; those resamples take the whole column."""
     order = np.argsort(-values, kind="stable")
     descending, owner = values[order], window[order]
     n_windows = weights.shape[1]
@@ -255,7 +316,7 @@ def weighted_upper_quantile(values: np.ndarray, window: np.ndarray, weights: np.
     head[np.arange(1, m + 1), owner[:m]] = 1.0
     head = np.cumsum(head, axis=0)  # head[j, w]: positions of window w among the top j
     out = np.empty(len(weights))
-    limit = (1.0 - q) * total
+    limit = (total - 1) - np.ceil((total - 1) * q)
     for start in range(0, len(weights), chunk):
         block = slice(start, start + chunk)
         tails = weights[block] @ head.T

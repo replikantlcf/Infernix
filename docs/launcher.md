@@ -163,6 +163,30 @@ One page, top to bottom:
 - **Console**, at the bottom: the server's log, live, in a resizable box with level filters, search,
   follow and download (the last server's log stays after it stops). **Logs** shows it full height.
 
+### Attach to a running server
+
+An `infernix-serve` you started yourself (from a script, say) can be shown here without the launcher
+running it: **Attach…** (with no model loaded) asks for its port on 127.0.0.1 and, optionally, its log
+file (start it with `--log-file`; without one its log stays in its own console). The launcher checks
+that an `infernix-serve` answers there (`/health` and `/metrics?format=json`), takes its model id from its
+`/v1/models`, and then:
+
+- shows its status, gauges, memory, statistics and requests, as for a model it runs, and follows its log
+  file from its last 256 KiB (the server process's memory and CPU are not shown: the launcher has no handle
+  on the process);
+- routes requests that name its model, or none, to it, as do model routes to the loaded model and the
+  pin, and lists it first in `/v1/models`;
+- refuses everything that would load another model while it is attached (requests that name another
+  model, with `409 model_attached`, which coding tools do not retry; Load, the llama.cpp `/models/load`,
+  an Ablation run): the attached server keeps its GPU memory, and the launcher never stops or restarts
+  it. Restart is refused, the idle unload does not apply, and the watchdog's restarts do not either.
+
+**Detach** (the Unload button) ends the attachment; the server keeps running. A server that stops
+answering for the watchdog's hang timeout (Settings) is detached the same way, with an incident on the
+dashboard (**The attached infernix-serve stopped answering**), and not restarted. Attaching is refused
+on the launcher's own port, while a model of its own is loaded or loading, and while an ablation run has
+the GPU.
+
 ## Model folders and detection
 
 Add folders under **Settings → Model folders** (or **Models → Add folder**). Each is scanned two
@@ -224,12 +248,15 @@ cannot be deleted.
 Each model's page edits its launch parameters, the `infernix-serve` options after the artifact
 path. The form and the **Launch parameters** text are two views of the same list: a control changes
 its option in the text, an edit to the text moves the controls, and options without a control are
-kept. The form shows only what the model takes: one table in the launcher (`src/launcher/option_support.cpp`) says
-which options each model type (Qwen3.5 dense, Qwen3.5-MoE with resident or offloaded experts, Qwen3.8-Flash-Next,
-Inkling 2) accepts, from what the engine accepts and reads for it, and which `--spec` values and whether
-`--max-context auto` apply. The same table builds the default arguments and filters every launch, preview and
-**Will it fit?** plan: a saved value for an option the model does not take is left out of the command line, and the
-preview names it. A model type the launcher does not know is not restricted. Inkling 2's defaults are
+kept. The form shows only what the model takes. Which options each model kind (Qwen3.5 dense, Qwen3.5-MoE with
+resident or offloaded experts, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2) takes is the Engine's one option table
+(`include/infernix/option_table.h`), which the launcher reads from the `infernix-serve` it runs (`--option-table`);
+what the artifact holds (vision, a proposal head, a drafter, its expert formats), which `--spec` values and whether
+`--max-context auto` apply are the launcher's own (`src/launcher/option_support.cpp`). Together they build the default
+arguments and filter every launch, preview and **Will it fit?** plan: a saved value for an option the model does not
+take is left out of the command line, and the preview names it. A model type the launcher does not know is not
+restricted: `infernix-serve` says what it refuses. An `infernix-serve` that gives no option table (one older than the
+launcher) is reported as the server's error, and the launcher loads no model with it. Inkling 2's defaults are
 `--max-context auto` and `--spec auto --draft-tokens auto` (DSpark when the artifact bundles it). The form offers **Sliding-window KV format**
 (`--kv-window-dtype`) beside **KV cache format** for Inkling 2 only. The **DFlash2 drafter** and **N-gram volume**
 pickers (Qwen3.8-Flash-Next) list the compatible
@@ -802,7 +829,7 @@ instead, so the form shows every control.
 [`tools/launcher/launcher_check.py`](../tools/launcher/launcher_check.py) runs a launcher against it
 and checks the features (configurations, model ids, environment, the memory breakdown, script export
 and import, the fit plan, keep-alive streams, routes and the pin, prompt progress, usage, API keys
-and sign-in, chats, idle unload) and the watchdog, the event log and the request log, and, on Windows, that a launcher
+and sign-in, chats, idle unload), attaching to a server it did not start (`attach`) and the watchdog, the event log and the request log, and, on Windows, that a launcher
 started on a console without a window still stops its server in order. Its `ablation` group runs the
 [Ablation](#ablation) page's backend with `tools/launcher/ablate_stub.py` in place of the fitter (Set up installs a
 local wheel, so no network): the GPU taken from a loaded model and given back, a refused configuration, another

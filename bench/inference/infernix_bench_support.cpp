@@ -6,6 +6,8 @@
 #include "product/loop_options.h"
 #include "product/rope_yarn_options.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -1014,6 +1016,56 @@ std::size_t row_prompt_start(std::size_t corpus_tokens, std::uint32_t row, std::
     return distinct && rows > 1 ? static_cast<std::size_t>(row) * (corpus_tokens / rows) : 0;
 }
 
+std::string corpus_manifest_path(const std::string& corpus_path) {
+    std::filesystem::path path(corpus_path);
+    if (path.extension() == ".ids") { path.replace_extension(); }
+    path += ".manifest.json";
+    return path.string();
+}
+
+std::optional<CorpusProbe> load_corpus_probe(const std::string& corpus_path) {
+    const std::string manifest_path = corpus_manifest_path(corpus_path);
+    std::ifstream input(existing_read_path(manifest_path));
+    if (!input) { return std::nullopt; }
+    const nlohmann::json manifest = nlohmann::json::parse(input, nullptr, false);
+    if (manifest.is_discarded() || !manifest.is_object()) {
+        throw std::invalid_argument("corpus manifest is not a JSON object: " + manifest_path);
+    }
+    const auto probe = manifest.find("probe");
+    if (probe == manifest.end()) { return std::nullopt; }
+    try {
+        CorpusProbe out;
+        out.tokenizer_model_id = manifest.value("tokenizer_model_id", std::string());
+        out.text               = probe->at("text").get<std::string>();
+        out.ids                = probe->at("ids").get<std::vector<TokenId>>();
+        if (out.text.empty() || out.ids.empty()) { throw std::invalid_argument("an empty probe"); }
+        return out;
+    } catch (const std::exception& e) {
+        throw std::invalid_argument("corpus manifest " + manifest_path + ": malformed probe (" + e.what() + ")");
+    }
+}
+
+std::string corpus_tokenizer_label(const std::optional<CorpusProbe>& probe,
+                                   const std::optional<std::vector<TokenId>>& artifact_ids, bool prompt_ids) {
+    if (prompt_ids) { return "prompt_ids"; }
+    if (!probe || !artifact_ids) { return "unverified"; }
+    return *artifact_ids == probe->ids ? "matched" : "mismatched";
+}
+
+RowDiversity row_diversity(const std::vector<std::vector<TokenId>>& rows) {
+    RowDiversity out;
+    for (std::size_t a = 0; a < rows.size(); ++a) {
+        bool repeated = false;
+        for (std::size_t b = 0; b < a; ++b) {
+            const auto [x, y] = std::mismatch(rows[a].begin(), rows[a].end(), rows[b].begin(), rows[b].end());
+            out.shared_prefix = std::max(out.shared_prefix, static_cast<std::size_t>(x - rows[a].begin()));
+            repeated          = repeated || (x == rows[a].end() && y == rows[b].end());
+        }
+        out.distinct += repeated ? 0 : 1;
+    }
+    return out;
+}
+
 std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& speculative) {
     const std::string execution = use_cuda_graph ? "cuda_graph" : "eager";
     return speculative.backend == SpeculativeBackend::None
@@ -1151,7 +1203,11 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " (within workspace), graph allowance "
         << format_bytes(env.memory.cuda_graph_allowance_bytes) << ", KV payload "
         << format_bytes(env.memory.kv_payload_bytes) << '\n'
-        << "  corpus:     " << env.corpus_path << " (" << env.corpus_tokens << " tokens)\n"
+        << "  corpus:     " << env.corpus_path << " (" << env.corpus_tokens << " tokens, tokenizer "
+        << env.corpus_tokenizer
+        << (env.corpus_tokenizer_model_id.empty() ? std::string() : " vs " + env.corpus_tokenizer_model_id) << ")\n"
+        << "  screens:    head_screens=" << (env.head_screens ? "on" : "off")
+        << " draft_head_screen=" << (env.draft_head_screen ? "bound" : "none") << '\n'
         << "  config:     max_context=" << env.max_context << " prefill_chunk=" << env.prefill_chunk
         << " concurrency=" << env.concurrency << " rows=" << (env.distinct_rows ? "distinct" : "same")
         << " constraint=" << constraint_name(env.constraint)
@@ -1381,6 +1437,10 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"corpus_path\": \"" << json_escape(env.corpus_path) << "\",\n"
         << "    \"corpus_tokens\": " << env.corpus_tokens << ",\n"
         << "    \"corpus_offset\": " << env.corpus_offset << ",\n"
+        << "    \"corpus_tokenizer\": \"" << json_escape(env.corpus_tokenizer) << "\",\n"
+        << "    \"corpus_tokenizer_model_id\": \"" << json_escape(env.corpus_tokenizer_model_id) << "\",\n"
+        << "    \"head_screens\": " << (env.head_screens ? "true" : "false") << ",\n"
+        << "    \"draft_head_screen\": " << (env.draft_head_screen ? "true" : "false") << ",\n"
         << "    \"prompt_ids_path\": "
         << (env.prompt_ids_path.empty() ? std::string("null") : "\"" + json_escape(env.prompt_ids_path) + "\"") << ",\n"
         << "    \"sampling\": {\"temperature\": " << (env.temperature ? number(*env.temperature) : "0")
@@ -1401,8 +1461,9 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
             << "      \"kind\": \"" << kind_string(result.test.kind) << "\",\n"
             << "      \"n_prompt\": " << result.test.n_prompt << ",\n"
             << "      \"n_gen\": " << result.test.n_gen << ",\n"
-            << "      \"requested_output_tokens\": " << result.test.requested_output_tokens()
-            << ",\n";
+            << "      \"requested_output_tokens\": " << result.test.requested_output_tokens() << ",\n"
+            << "      \"rows_distinct\": " << result.rows.distinct << ",\n"
+            << "      \"rows_shared_prefix\": " << result.rows.shared_prefix << ",\n";
         append_stat(out, "prefill_tok_s", prefill_tok_s_series(result), "      ");
         out << ",\n";
         append_stat(out, "decode_output_tok_s", decode_output_tok_s_series(result), "      ");

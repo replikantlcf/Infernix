@@ -6,9 +6,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -70,6 +72,44 @@ public:
     }
 };
 
+// RX-57: a decision reads its evidence once. The backend's resolution turns each URL into bytes that differ per
+// call (a URL whose response changes); every question must then carry the bytes of the one call.
+class EvidenceBackend final : public LoopbackBackend {
+public:
+    EvidenceBackend() : LoopbackBackend(kModel) {}
+
+    std::vector<infernix::TokenId> tokenize_text(std::string_view text) const override {
+        return {static_cast<infernix::TokenId>(std::hash<std::string_view>{}(text) % 100000)};
+    }
+
+    // The service's own selection (read_media_sources_once) over a read that refuses an empty source as
+    // media_acquire::acquire_bytes does.
+    void resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()>) const override {
+        ++resolutions;
+        read_media_sources_once(parts, [this](const infernix::product::media_acquire::Source& source) {
+            if (source.value.empty()) { throw std::invalid_argument("media source is empty"); }
+            const std::string body = "image read " + std::to_string(resolutions);
+            return std::vector<std::uint8_t>(body.begin(), body.end());
+        });
+    }
+
+    PreparedRequest prepare(const GenerationRequest& request, GenerationConsumerMode mode,
+                            infernix::GenerationObservationOptions observation,
+                            std::function<bool()> cancelled) const override {
+        for (const ChatTurn& turn : request.messages) {
+            for (const ContentPart& part : turn.content) {
+                if (part.kind == ContentKind::Image) { images.push_back(part.source); }
+            }
+        }
+        return LoopbackBackend::prepare(request, mode, std::move(observation), std::move(cancelled));
+    }
+
+    GenerationOutcome run(PreparedRequest&, const StreamSink*, std::function<bool()>) override { return {}; }
+
+    mutable int resolutions = 0;
+    mutable std::vector<infernix::product::media_acquire::Source> images;
+};
+
 Json chat_body() {
     return Json{{"model", kModel}, {"max_tokens", 4}, {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})}};
 }
@@ -129,6 +169,75 @@ void test_scoring_server() {
           "/v1/score refuses an unknown field before scoring");
 }
 
+void test_decide_reads_evidence_once() {
+    EvidenceBackend backend;
+    const LoopbackServer server(backend);
+    Json body;
+    body["model"] = kModel;
+    body["state"] = Json::array({Json{{"type", "image_url"}, {"image_url", {{"url", "http://127.0.0.1:9/image.png"}}}},
+                                 Json{{"type", "text"}, {"text", "the evidence"}}});
+    for (const char* id : {"a", "b", "c"}) {
+        body["questions"][id]["type"]         = "choice";
+        body["questions"][id]["instructions"] = std::string("Pick one for ") + id;
+        body["questions"][id]["criteria"]     = Json{{"left", nullptr}, {"right", nullptr}};
+    }
+    const httplib::Result result = server.post("/v1/decide", body);
+    // The fake backend generates nothing, so the questions answer errors; what matters is what each was given.
+    check(static_cast<bool>(result), "a decision over an image URL got no response");
+    check(backend.resolutions == 1, "the decision's evidence was not read exactly once");
+    bool same = backend.images.size() == 3;
+    for (const auto& source : backend.images) {
+        same = same && source.kind == infernix::product::media_acquire::SourceKind::Bytes &&
+               std::string(source.bytes.begin(), source.bytes.end()) == "image read 1" &&
+               source.value == "http://127.0.0.1:9/image.png";
+    }
+    check(same, "the questions did not all carry the one read of the image URL");
+}
+
+// RX-57's selection: the media parts whose sources name something are read, once each; a text part (whose source is
+// the default, an empty path) and a document with no source are not. The first version took every part whose source
+// was a URL or a path, so a decision over an image and text failed with "media source is empty" once the image read.
+void test_media_sources_read_once() {
+    using infernix::product::media_acquire::SourceKind;
+    const auto media = [](ContentKind kind, SourceKind source_kind, std::string value) {
+        ContentPart part;
+        part.kind         = kind;
+        part.source.kind  = source_kind;
+        part.source.value = std::move(value);
+        return part;
+    };
+    ContentPart text;
+    text.kind = ContentKind::Text;
+    text.text = "the evidence";
+    std::vector<ContentPart> parts = {media(ContentKind::Image, SourceKind::Url, "https://example.com/a.png"), text,
+                                      media(ContentKind::Image, SourceKind::Path, "evidence/b.png"),
+                                      media(ContentKind::Document, SourceKind::Path, ""),
+                                      media(ContentKind::Video, SourceKind::Url, "https://example.com/c.mp4")};
+    std::vector<std::string> read;
+    try {
+        read_media_sources_once(parts, [&read](const infernix::product::media_acquire::Source& source) {
+            if (source.value.empty()) { throw std::invalid_argument("media source is empty"); }
+            read.push_back(source.value);
+            return std::vector<std::uint8_t>{1, 2, 3};
+        });
+    } catch (const std::exception& exception) {
+        check(false, (std::string("reading a decision's media failed: ") + exception.what()).c_str());
+        return;
+    }
+    check(read == std::vector<std::string>{"https://example.com/a.png", "evidence/b.png", "https://example.com/c.mp4"},
+          "the media sources read were not exactly the three that name something, in order");
+    const auto bytes_of = [](const ContentPart& part) {
+        return part.source.kind == SourceKind::Bytes && part.source.bytes == std::vector<std::uint8_t>{1, 2, 3};
+    };
+    check(bytes_of(parts[0]) && bytes_of(parts[2]) && bytes_of(parts[4]) &&
+              parts[0].source.value == "https://example.com/a.png",
+          "a read part does not carry its bytes and keep its URL or path");
+    check(parts[1].source.kind == SourceKind::Path && parts[1].source.bytes.empty() && parts[1].text == "the evidence",
+          "the text part was changed");
+    check(parts[3].source.kind == SourceKind::Path && parts[3].source.bytes.empty(),
+          "the document with no source was changed");
+}
+
 void test_generation_server() {
     GeneratingBackend backend;
     const LoopbackServer server(backend);
@@ -146,6 +255,8 @@ int main() {
     try {
         test_scoring_server();
         test_generation_server();
+        test_decide_reads_evidence_once();
+        test_media_sources_read_once();
     } catch (const std::exception& exception) {
         std::cerr << "FAIL: " << exception.what() << '\n';
         return 1;

@@ -319,6 +319,11 @@ infernix_add_family_op_test(infernix_vq_attention_test FAMILY attention
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vq_attention.cu"
   LIBRARIES infernix_ops)
 
+# The shared FP8 / FP4 decodes (ops/common/fp_codec.cuh, CU-05): every code and pair against the exact field oracle.
+infernix_add_family_op_test(infernix_fp_codec_test FAMILY elementwise
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fp_codec.cu"
+  LIBRARIES infernix_ops)
+
 infernix_add_family_op_test(infernix_rmsnorm_rope_test FAMILY elementwise
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rmsnorm_rope.cpp"
   LIBRARIES infernix_ops)
@@ -635,6 +640,13 @@ infernix_add_family_op_test(infernix_offloaded_moe_layer_test FAMILY offloaded_m
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_layer.cu"
   LIBRARIES infernix_ops
   ARGS --no-idle)
+
+# The grouped causal-cache planners (FP8, INT8, K8V4, NVFP4) pinned to their plans and workspaces (CU-06): host
+# planning only, no GPU.
+infernix_add_test(infernix_causal_cache_plans_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_causal_cache_plans.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES infernix_ops)
 
 # The fused route's CPU plan at Qwen3.5-122B-A10B's and
 # Qwen3.8-Flash-Next's routing against a host oracle of the plan, byte for byte.

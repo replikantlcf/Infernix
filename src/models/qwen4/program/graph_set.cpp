@@ -77,10 +77,10 @@ void ProgramImpl::capture_graph_set() {
     if (c_.lossless || options_.causal_scoring) { return; }
     const auto began = std::chrono::steady_clock::now();
     device_.synchronize();
-    // The budget source's free memory: past the OS budget (--vram-past-budget) cudaMemGetInfo stops at the budget
-    // and read 0 MiB for 116 MiB of executables.
-    const auto free_now = [&] { return static_cast<std::size_t>(vram_->query().device_free); };
-    const std::size_t free_before = free_now();
+    // The budget source's readings (past the OS budget, --vram-past-budget, cudaMemGetInfo stops at the budget and
+    // read 0 MiB for 116 MiB of executables), judged by core/vram_budget.h graph_memory (CU-01): this process's own
+    // device memory, not the device-wide drop in free memory another program's allocation moves.
+    const VramSnapshot before = vram_->query();
 
     const std::int32_t lanes = plan_.lanes;
     // The rounds that verify, by rows, with their widest verification (decode()): one row up to max_width_
@@ -196,13 +196,25 @@ void ProgramImpl::capture_graph_set() {
             if (mtp_ && dflash2_) { ++graph_set_.first_use; }
         }
     }
-    const std::size_t free_after = free_now();
-    graph_set_.bytes = static_cast<std::int64_t>(free_before) - static_cast<std::int64_t>(free_after);
+    const VramSnapshot after          = vram_->query();
+    const GraphMemoryReading reading  = graph_memory(before, after, options_.resident_experts);
+    graph_set_.bytes                  = static_cast<std::int64_t>(reading.bytes);
+    if (reading.spilled != 0) {
+        // Every replay of a spilled executable reads it over the link. The start has no smaller retry here: say so.
+        char warning[256];
+        std::snprintf(warning, sizeof(warning),
+                      "CUDA graphs: %.0f MiB of the startup executables were placed in shared system memory by the "
+                      "driver's sysmem fallback; free VRAM or start with a smaller KV capacity",
+                      static_cast<double>(reading.spilled) / (1 << 20));
+        diagnostic(warning, DiagnosticLevel::Warning);
+    }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
-    char line[256];
+    char line[320];
     std::snprintf(line, sizeof(line),
-                  "CUDA graphs: captured %u at startup in %.2f s, %.0f MiB of device memory; %u left to their first use",
-                  graph_set_.captured, seconds, static_cast<double>(graph_set_.bytes) / (1 << 20), graph_set_.first_use);
+                  "CUDA graphs: captured %u at startup in %.2f s, %.0f MiB of device memory (shared system memory +%.0f "
+                  "MiB); %u left to their first use",
+                  graph_set_.captured, seconds, static_cast<double>(graph_set_.bytes) / (1 << 20),
+                  static_cast<double>(reading.shared_rise) / (1 << 20), graph_set_.first_use);
     diagnostic(line, DiagnosticLevel::Debug);
 }
 
@@ -291,7 +303,7 @@ void ProgramImpl::prepare_graph(DecodeGraph& graph, const std::function<void()>&
         ++graph_set_.captured;
     } else {
         graph.executable.launch(s);
-        round_captured_ = true; // the cycle that holds it is not a round's (observe_round)
+        interrupt_round(); // the cycle that holds it is not a round's (observe_round)
         if (graph_set_.at_startup) {
             diagnostic("CUDA graph " + graph_label(graph) +
                            " captured at its first use: the startup capture did not "

@@ -100,7 +100,12 @@ under test with the same corpus, mode, context and stride:
 
 The run scores the reference's tokens at every position and reports KL(reference ‖ this run)
 over those tokens plus one bucket for all other tokens. Merging the other tokens can only lower the
-divergence, so the result is a lower bound of the full KL divergence; `mean_reference_top_mass`
+divergence, so the result is a lower bound of the full KL divergence, up to rounding: each bucket's
+probability is one minus the sum of its side's top probabilities, from FP32 log-probabilities, so on a
+near-certain row (the top tokens within about 1e-7 of all the mass) the rounding of that sum decides the
+bucket, and a row's value can come out a few times 1e-8 below zero, or up to about 4e-7 where the full
+divergence is near 1e-12 (candidates RX-73, a controlled test on rows of that shape). That is far below any
+budget the quality tools decide on, so the approximation is kept; `mean_reference_top_mass`
 shows how much probability they cover (95 % for 32 tokens on Qwen3.8-27B; references written
 before 2026-10-12 hold 32). It also reports top-1 agreement (the same most probable token: the two
 runs' top token ids are equal, an exact tie in either broken by token id, as llama-perplexity's "Same top p"
@@ -111,7 +116,12 @@ the number of tokens before the predicted one, in buckets `[0,1K)`, `[1K,2K)`, `
 Each stream and each window carries its own `kl_divergence` (a window's has the overall statistics
 without quantiles or buckets), so stream- and window-level paired comparisons are possible. The
 evaluator refuses a reference recorded for a different corpus, mode, context or stride, or whose
-windows hold different tokens.
+windows hold different tokens. It reads `--kl-reference` before it creates `--save-top-tokens`, and
+refuses, before the model loads, an output (`--save-top-tokens`, `--save-tokens`) that is the same file
+as an input or as the other output (another spelling of the path or a link included), so such a
+command leaves the reference as it was. `infernix-certify` checks its `--out` files the same way
+against `--reference`'s parts and the other inputs, and its `reference --design --reference` reads
+the parts before it writes.
 
 `--save-tokens FILE` writes each scored window's input tokens, targets and fingerprint as JSON, so an
 external evaluator can write a `--kl-reference` file for the same windows

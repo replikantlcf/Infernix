@@ -7,6 +7,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -214,11 +215,86 @@ struct Session {
     }
 };
 
+// Runs `undo` when the scope ends unless disarmed.
+template <typename Undo> struct Rollback {
+    Undo undo;
+    bool armed = true;
+    ~Rollback() {
+        if (armed) { undo(); }
+    }
+};
+
 auto weakest(std::vector<Entry>& entries) {
     return std::min_element(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
         if (a.kind != b.kind) { return a.kind < b.kind; }
         return a.seen < b.seen;
     });
+}
+
+// What erasing `entry` from its session releases (RX-39). A snapshot or a staged refresh holding a copy of the entry
+// keeps its ownership charge and its source; another session's entry (a fork's) keeps the source. Erasing an entry
+// that releases nothing loses retention and frees no room, so eviction passes over it. use_count may lag a reader's
+// release on another thread: such an entry is passed over once more and is eligible at the next eviction.
+std::size_t local_yield(const Entry& entry) noexcept {
+    return entry.ownership.use_count() == 1 ? entry.ownership->logical : 0;
+}
+
+std::size_t global_yield(const Entry& entry) noexcept {
+    std::size_t bytes = entry.ownership.use_count() == 1 ? entry.ownership->physical : 0;
+    if (entry.source.use_count() == 1) { bytes += entry.source->charge.physical; }
+    return bytes;
+}
+
+// The weakest entry of `entries` (kind, then age) whose erasure releases bytes by `yield` and whose kind is at most
+// `priority`, or end().
+template <typename Yield>
+auto weakest_yielding(std::vector<Entry>& entries, NgramSourceKind priority, Yield yield) {
+    auto best = entries.end();
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->kind > priority || yield(*it) == 0) { continue; }
+        if (best == entries.end() || it->kind < best->kind || (it->kind == best->kind && it->seen < best->seen)) {
+            best = it;
+        }
+    }
+    return best;
+}
+
+// Whether releasing `releasable` bytes of `budget` makes room for `bytes`.
+bool fits_after(const std::shared_ptr<Budget>& budget, std::size_t releasable, std::size_t bytes) {
+    const std::size_t used  = budget->used.load();
+    const std::size_t after = used > releasable ? used - releasable : 0;
+    return after <= budget->capacity && bytes <= budget->capacity - after;
+}
+
+// What erasing every entry of `session` eligible under `priority` releases of its own budget.
+std::size_t local_releasable(const Session& session, NgramSourceKind priority) {
+    std::size_t bytes = 0;
+    for (const Entry& entry : session.entries) {
+        if (entry.kind <= priority) { bytes += local_yield(entry); }
+    }
+    return bytes;
+}
+
+// What erasing every entry of `sessions` eligible under `priority` releases of the Engine's budget: each unshared
+// ownership charge, and each source whose every reference is such an entry (a fork's and its parent's entries free
+// a shared source together; a snapshot's or a higher kind's reference keeps it).
+template <typename Sessions>
+std::size_t global_releasable(const Sessions& sessions, NgramSourceKind priority) {
+    std::size_t bytes = 0;
+    std::unordered_map<const Source*, std::pair<long, long>> holders; // eligible references, use_count
+    for (const auto& session : sessions) {
+        for (const Entry& entry : session->entries) {
+            if (entry.kind > priority) { continue; }
+            if (entry.ownership.use_count() == 1) { bytes += entry.ownership->physical; }
+            auto& [eligible, uses] = holders[entry.source.get()];
+            ++eligible;
+            uses = entry.source.use_count();
+        }
+    }
+    for (const auto& [source, count] : holders) {
+        if (count.first == count.second) { bytes += source->charge.physical; }
+    }
+    return bytes;
 }
 
 } // namespace
@@ -392,26 +468,41 @@ struct NgramArchive::Impl {
         return {};
     }
 
+    // Makes room for `physical` bytes of the Engine's budget and `logical` of `owner`'s by erasing the weakest
+    // entries (kind, then age; the owner's own for its budget, the least recently used session's for the Engine's) of
+    // at most `priority`, passing over entries whose erasure releases nothing (RX-39). Erases nothing and returns
+    // false when even every eligible entry would not make the room.
     bool room(const std::shared_ptr<Session>& owner, std::size_t physical, std::size_t logical,
               NgramSourceKind priority = NgramSourceKind::Tool) {
-        while (owner && !Charge::fits(owner->budget, logical) && !owner->entries.empty()) {
-            const auto entry = weakest(owner->entries);
-            if (entry->kind > priority) { break; }
-            owner->entries.erase(entry);
+        if (owner && !Charge::fits(owner->budget, logical)) {
+            if (!fits_after(owner->budget, local_releasable(*owner, priority), logical)) { return false; }
+            while (!Charge::fits(owner->budget, logical)) {
+                const auto entry = weakest_yielding(owner->entries, priority, local_yield);
+                if (entry == owner->entries.end()) { return false; }
+                owner->entries.erase(entry);
+            }
         }
-        if (owner && !Charge::fits(owner->budget, logical)) { return false; }
+        if (Charge::fits(budget, physical)) { return true; }
+        if (!fits_after(budget, global_releasable(sessions, priority), physical)) { return false; }
         while (!Charge::fits(budget, physical)) {
             std::shared_ptr<Session> victim;
             for (const auto& session : sessions) {
-                if (session->entries.empty() || weakest(session->entries)->kind > priority) {
-                    continue;
-                }
+                if (weakest_yielding(session->entries, priority, global_yield) == session->entries.end()) { continue; }
                 if (!victim || session->seen < victim->seen) { victim = session; }
             }
             if (!victim) { return false; }
-            victim->entries.erase(weakest(victim->entries));
+            victim->entries.erase(weakest_yielding(victim->entries, priority, global_yield));
         }
         return true;
+    }
+
+    // Removes a session as clear() does: its views and requests are revoked (the epoch) and its entries released.
+    void drop(const std::shared_ptr<Session>& session) noexcept {
+        const auto it = std::find(sessions.begin(), sessions.end(), session);
+        if (it == sessions.end()) { return; }
+        ++session->epoch;
+        session->entries.clear();
+        sessions.erase(it);
     }
 
     std::shared_ptr<Session> create(std::string_view key) {
@@ -532,13 +623,26 @@ std::unique_ptr<NgramArchive::Request> NgramArchive::begin(std::string_view key,
     }
     try {
         auto session = impl_->find(key);
+        // Inheritance commits at publication (RX-37): a session no request has published (a fork that failed or was
+        // dropped before its publication, or a plain bind dropped the same way) holds nothing committed, so it is
+        // removed here, on the worker, and the key binds as new; its inherited references never outlive the fork.
+        if (session && !session->active && session->generation == 0) {
+            impl_->drop(session);
+            session.reset();
+        }
         if (session && (session->active || !parent.empty())) { return {}; }
         auto ancestor = impl_->find(parent);
         if (!parent.empty() && (!ancestor || ancestor->generation != parent_generation)) {
             return {};
         }
-        if (!session) { session = impl_->create(key); }
+        const bool created = !session;
+        if (created) { session = impl_->create(key); }
         if (!session) { return {}; }
+        // A session this call created leaves again unless the call returns its request: a failed bind (a refusal or
+        // an allocation) leaves the key as it found it, so the same fork can be retried.
+        Rollback undo{[&]() noexcept {
+            if (created) { impl_->drop(session); }
+        }};
         if (ancestor) {
             // A fixed copy of references is sufficient: sources themselves are immutable.
             const auto temporary_bytes =
@@ -565,13 +669,18 @@ std::unique_ptr<NgramArchive::Request> NgramArchive::begin(std::string_view key,
         session->active = true;
         session->seen   = ++impl_->clock;
         impl_->stage(*request->impl_, input);
+        // The view's five allocations (the snapshot, its Impl, the shared_ptr's control block and its two arrays) and
+        // both arrays: a copied Entry and a lookup Probe a source (RX-36: the probes went uncharged, about 40 bytes a
+        // source on top of the entry's 48).
         const auto view_bytes = sizeof(NgramSnapshot) + sizeof(NgramSnapshot::Impl) +
-                                session->entries.size() * sizeof(Entry) + 4 * allocation_overhead;
+                                session->entries.size() * (sizeof(Entry) + sizeof(NgramSnapshot::Impl::Probe)) +
+                                5 * allocation_overhead;
         if (!impl_->room(session, view_bytes, view_bytes)) { return {}; }
         auto view_charge = Charge::acquire(impl_->budget, session->budget, view_bytes, view_bytes);
         if (!view_charge) { return {}; }
         request->impl_->snapshot = std::shared_ptr<const NgramSnapshot>(new NgramSnapshot(
             std::make_unique<NgramSnapshot::Impl>(std::move(*view_charge), session)));
+        undo.armed = false;
         return request;
     } catch (const std::bad_alloc&) { return {}; }
 }

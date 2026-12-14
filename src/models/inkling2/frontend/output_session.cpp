@@ -3,6 +3,7 @@
 #include "models/output_text.h"
 #include "runtime/contract/execution.h"
 #include "text/grammar.h"
+#include "text/json_input.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"
 
@@ -237,8 +238,8 @@ public:
                 const std::size_t value_at = i_;
                 if (!value(0)) { return false; }
                 const std::string_view text = s_.substr(value_at, i_ - value_at);
-                if (key_token == "\"name\"") { name = text; }
-                if (key_token == "\"args\"") { args = text; }
+                if (key_is(key_token, "name")) { name = text; }
+                if (key_is(key_token, "args")) { args = text; }
                 ws();
                 if (take(',')) { continue; }
                 if (take('}')) { break; }
@@ -258,6 +259,18 @@ public:
     }
 
 private:
+    // Whether a member's key string token decodes to `word`: an escaped spelling ("n\u0061me") is the same key, as any
+    // JSON reader decodes it (RX-50: matching the raw token demoted such a call, or kept an earlier "name" than the
+    // decoded last one). A token nlohmann rejects (a lone surrogate's escape) is no key of the envelope.
+    static bool key_is(std::string_view token, std::string_view word) {
+        if (token.find('\\') == std::string_view::npos) {
+            return token.size() == word.size() + 2 && token.substr(1, word.size()) == word;
+        }
+        try {
+            return nlohmann::json::parse(token).get<std::string>() == word;
+        } catch (const nlohmann::json::exception&) { return false; }
+    }
+
     static constexpr int kMaximumDepth = 256;
 
     bool take(char c) {
@@ -378,11 +391,45 @@ std::string value_type(std::string_view text) {
     return "number";
 }
 
+// Whether a JSON number token (CallJson-accepted, no surrounding space) is a mathematical integer, read from its
+// decimals (RX-52: 1.5, 1e-1 and 0.01 are not; 42, 1.0, 10e-1 and 1e400 are): its significand's digits times
+// 10^(exponent - fraction digits) is an integer exactly when the significand is zero or its trailing zeros cover the
+// fraction digits the exponent leaves. The exponent saturates past the token's length (never an overflow).
+bool integral_number(std::string_view token) {
+    std::size_t at = token.starts_with('-') ? 1 : 0;
+    std::string digits; // the significand's digits, integer part then fraction
+    std::int64_t fraction = 0;
+    while (at < token.size() && std::isdigit(static_cast<unsigned char>(token[at]))) { digits.push_back(token[at++]); }
+    if (at < token.size() && token[at] == '.') {
+        ++at;
+        while (at < token.size() && std::isdigit(static_cast<unsigned char>(token[at]))) {
+            digits.push_back(token[at++]);
+            ++fraction;
+        }
+    }
+    std::int64_t exponent = 0;
+    if (at < token.size() && (token[at] == 'e' || token[at] == 'E')) {
+        ++at;
+        const bool negative = at < token.size() && token[at] == '-';
+        if (at < token.size() && (token[at] == '+' || token[at] == '-')) { ++at; }
+        const auto bound = static_cast<std::int64_t>(token.size()) + 1;
+        while (at < token.size() && std::isdigit(static_cast<unsigned char>(token[at]))) {
+            exponent = std::min(exponent * 10 + (token[at++] - '0'), bound);
+        }
+        if (negative) { exponent = -exponent; }
+    }
+    const std::size_t nonzero = digits.find_last_not_of('0');
+    if (nonzero == std::string::npos) { return true; } // zero
+    const auto trailing = static_cast<std::int64_t>(digits.size() - 1 - nonzero);
+    return fraction - exponent <= trailing;
+}
+
 // A notation call's arguments as JSON text: a value marked string="true" is its text; one marked string="false" is
 // the JSON it holds (its text when it holds none); otherwise the value is the JSON it holds when that is a type its
 // property declares (any type when it declares none, a string never: a string value is its text) and its text
-// otherwise. JSON values keep their text as written (CallJson), so a number keeps its digits. No entity is decoded:
-// the value is the model's text. False when a value is not valid UTF-8 text.
+// otherwise. A number is an integer property's value only when it is integral (integral_number); a fraction there is
+// text, as for any type its property does not declare. JSON values keep their text as written (CallJson), so a number
+// keeps its digits. No entity is decoded: the value is the model's text. False when a value is not valid UTF-8 text.
 bool notation_arguments(const NotationInvoke& call, const DeclaredTool& tool, std::string& out) {
     const nlohmann::ordered_json schema = nlohmann::ordered_json::parse(tool.parameters, nullptr, false);
     out = "{";
@@ -395,16 +442,18 @@ bool notation_arguments(const NotationInvoke& call, const DeclaredTool& tool, st
             const std::vector<std::string> types =
                 p.string_flag.empty() ? declared_types(schema, p.name) : std::vector<std::string>{};
             const std::string type = json ? value_type(p.value) : std::string();
-            const bool admitted    = json && (type != "string" || p.string_flag == "false") &&
+            const std::size_t first = skip_space(p.value, 0);
+            std::size_t last        = p.value.size();
+            while (last > first && std::string_view(" \t\n\r").find(p.value[last - 1]) != std::string_view::npos) {
+                --last;
+            }
+            const std::string_view token(p.value.data() + first, last - first);
+            const bool admitted = json && (type != "string" || p.string_flag == "false") &&
                                   (types.empty() || std::find(types.begin(), types.end(), type) != types.end() ||
-                                   (type == "number" && std::find(types.begin(), types.end(), "integer") != types.end()));
+                                   (type == "number" && std::find(types.begin(), types.end(), "integer") != types.end() &&
+                                    integral_number(token)));
             if (admitted) {
-                const std::size_t first = skip_space(p.value, 0);
-                std::size_t last        = p.value.size();
-                while (last > first && std::string_view(" \t\n\r").find(p.value[last - 1]) != std::string_view::npos) {
-                    --last;
-                }
-                out.append(p.value, first, last - first);
+                out.append(token);
             } else {
                 out += nlohmann::json(p.value).dump();
             }
@@ -502,8 +551,10 @@ public:
                 return true;
             } catch (const std::exception&) { return false; }
         }();
+        // The arguments are published as written, so they must be one JSON object whose escapes are scalar values
+        // (RX-51: a lone surrogate's escape, which CallJson's syntax allows, is a malformed call).
         if (!utf8 || !CallJson(body).members(name_token, args) || args.empty() || args.front() != '{' ||
-            name_token.empty()) {
+            name_token.empty() || !text::json_object_text(args)) {
             fall_back(state, std::move(body), ToolCallParseFallbackReason::MalformedStructure, emitted);
             return;
         }

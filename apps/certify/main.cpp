@@ -51,6 +51,7 @@
 
 #include "infernix_build_id.h"
 #include "distribution.h"
+#include "output_paths.h"
 #include "iqs_corpus.h"
 #include "llama_kld.h"
 #include "infernix/engine.h"
@@ -60,6 +61,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -370,6 +372,31 @@ json read_json(const std::filesystem::path& path) {
     return json::parse(in);
 }
 
+// The files a command writes from --out, by suffix ("" is --out itself), checked against every input and against each
+// other before the command creates any (RX-72: reference --out naming a --reference part truncated it on opening).
+void refuse_output_collisions(const Options& options, std::initializer_list<const char*> suffixes) {
+    std::vector<perplexity::NamedPath> outputs;
+    for (const char* suffix : suffixes) {
+        outputs.push_back({std::string("--out") + (*suffix != '\0' ? std::string(" (") + suffix + ")" : std::string()),
+                           options.out.empty() ? std::filesystem::path{}
+                                               : std::filesystem::path(options.out.string() + suffix)});
+    }
+    std::vector<perplexity::NamedPath> inputs{{"the artifact", std::filesystem::path(options.artifact)},
+                                              {"--corpus", options.corpus},
+                                              {"--text", options.text},
+                                              {"--tokens-from", options.tokens_from},
+                                              {"--llama-base", options.llama_base},
+                                              {"--logits", options.logits_file},
+                                              {"--rows", options.rows_file == "-" ? std::filesystem::path{} : options.rows_file},
+                                              {"--draft-model", std::filesystem::path(options.speculative.draft_model)},
+                                              {"--ngram-volume", std::filesystem::path(options.ngram_volume)}};
+    for (const std::filesystem::path& part : options.references) {
+        inputs.push_back({"--reference", part});
+        inputs.push_back({"--reference's metadata", std::filesystem::path(part.string() + ".json")});
+    }
+    perplexity::refuse_output_collisions(outputs, inputs);
+}
+
 json load_json(const infernix::Engine& engine) {
     const infernix::LoadSummary load = engine.load_summary();
     return json{{"architecture", load.architecture},
@@ -520,11 +547,17 @@ bool selected(const Options& options, std::uint32_t window) {
            std::find(options.windows.begin(), options.windows.end(), window) != options.windows.end();
 }
 
-// One row per compared position: the arm's per-position output tools/quality/iqs.py reads.
+// One row per compared position: the arm's per-position output tools/quality/iqs.py reads. The arm's metadata (its
+// row count) is written only after finish() has the rows on disk, and a stale one is removed when the rows start: a
+// write that fails or a rerun cut short leaves rows without metadata, which iqs.py refuses (candidates RX-75: the
+// metadata could be written beside rows still buffered, or an old run's beside a new run's partial rows).
 struct RowWriter {
+    std::filesystem::path path;
     std::ofstream out;
     std::uint64_t rows = 0, nonfinite = 0;
-    explicit RowWriter(const std::filesystem::path& path) : out(path) {
+    RowWriter(const std::filesystem::path& rows_path, const std::filesystem::path& metadata_path) : path(rows_path) {
+        std::filesystem::remove(metadata_path);
+        out.open(rows_path);
         if (!out) { throw std::runtime_error("cannot write " + path.string()); }
         out << "window,segment,position,kl,top_mass,flip,dnll\n" << std::setprecision(9);
     }
@@ -534,6 +567,12 @@ struct RowWriter {
             << (d.top1_match ? 0 : 1) << ',' << d.delta_nll << '\n';
         ++rows;
     }
+    void finish() {
+        out.flush();
+        const bool written = static_cast<bool>(out);
+        out.close();
+        if (!written || out.fail()) { throw std::runtime_error("cannot write " + path.string()); }
+    }
 };
 
 int run_reference(const Options& options) {
@@ -541,23 +580,28 @@ int run_reference(const Options& options) {
     if (!options.design && options.kv != "bf16") {
         throw std::invalid_argument("the lossless reference uses bf16 KV; a KV format's codec needs --design");
     }
+    if (!options.references.empty() && !options.design) {
+        throw std::invalid_argument("reference --reference compares a design reference: add --design");
+    }
+    refuse_output_collisions(options, {"", ".json", ".compare.json", ".compare.positions.csv"});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
     const auto started           = std::chrono::steady_clock::now();
     infernix::Engine engine(reference_engine(options, corpus.set.window_tokens));
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
+    // --reference REF (with --design): the same pass also measures the design against REF (the lossless
+    // reference), its design error, written as an arm (OUT.compare.*), so disclosure costs no second pass. REF is
+    // read before any output is created, so a part that fails leaves every file as it was.
+    std::vector<perplexity::ReferenceWindow> compared;
+    if (!options.references.empty()) { compared = read_reference(options, corpus, windows); }
     perplexity::ReferenceWriter writer(options.out, perplexity::ReferenceHeader{.corpus_id = corpus.corpus_id,
                                                                                 .mode      = corpus.set.name,
                                                                                 .context   = corpus.set.window_tokens,
                                                                                 .stride    = corpus.set.window_tokens,
                                                                                 .top_k     = kTop});
-    // --reference REF (with --design): the same pass also measures the design against REF (the lossless
-    // reference), its design error, written as an arm (OUT.compare.*), so disclosure costs no second pass.
-    std::vector<perplexity::ReferenceWindow> compared;
     std::optional<RowWriter> compare_rows;
     if (!options.references.empty()) {
-        if (!options.design) { throw std::invalid_argument("reference --reference compares a design reference: add --design"); }
-        compared = read_reference(options, corpus, windows);
-        compare_rows.emplace(std::filesystem::path(options.out.string() + ".compare.positions.csv"));
+        compare_rows.emplace(std::filesystem::path(options.out.string() + ".compare.positions.csv"),
+                             std::filesystem::path(options.out.string() + ".compare.json"));
     }
     json window_list = json::array();
     for (std::size_t w = 0; w < windows.size(); ++w) {
@@ -594,6 +638,7 @@ int run_reference(const Options& options) {
     }
     writer.finish();
     if (compare_rows) {
+        compare_rows->finish();
         json compare         = provenance(options, &corpus);
         compare["arm"]       = "design_error";
         compare["route"]     = "design";
@@ -657,6 +702,7 @@ int run_verify(Options options) {
 // logits rows (little-endian binary32, one vocabulary-sized row per position, in order).
 int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t every) {
     if (options.out.empty()) { throw std::invalid_argument("capture needs --out"); }
+    refuse_output_collisions(options, {".f32", ".json"});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
     Options exact                = options;
     exact.design                 = false;
@@ -694,6 +740,7 @@ int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t ever
 // compute every position.
 int run_mask(const Options& options) {
     if (options.out.empty()) { throw std::invalid_argument("mask needs --out"); }
+    refuse_output_collisions(options, {""});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
     Options exact                = options;
     exact.design                 = false;
@@ -725,6 +772,7 @@ int run_mask(const Options& options) {
 
 int run_prefill(const Options& options) {
     if (options.out.empty() || options.references.empty()) { throw std::invalid_argument("prefill needs --reference and --out"); }
+    refuse_output_collisions(options, {".positions.csv", ".json"});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
     const auto started           = std::chrono::steady_clock::now();
     infernix::EngineOptions engine_options;
@@ -744,7 +792,8 @@ int run_prefill(const Options& options) {
     infernix::Engine engine(engine_options);
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
     const std::vector<perplexity::ReferenceWindow> references = read_reference(options, corpus, windows);
-    RowWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"));
+    RowWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"),
+                   std::filesystem::path(options.out.string() + ".json"));
     for (std::size_t w = 0; w < windows.size(); ++w) {
         if (!selected(options, windows[w].index)) { continue; }
         const perplexity::ReferenceWindow& ref = references[w];
@@ -762,6 +811,7 @@ int run_prefill(const Options& options) {
         }
         std::cerr << "prefill window " << w + 1 << "/" << windows.size() << '\n';
     }
+    rows.finish();
     json meta                = provenance(options, &corpus);
     meta["arm"]              = "prefill";
     meta["route"]            = options.lossless ? (options.noise_seed != 0 ? "noise_twin" : (options.design ? "design" : "lossless"))
@@ -790,6 +840,7 @@ struct Segment {
 
 int run_decode(const Options& options) {
     if (options.out.empty() || options.references.empty()) { throw std::invalid_argument("decode needs --reference and --out"); }
+    refuse_output_collisions(options, {".positions.csv", ".json"});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
     const std::uint32_t forced   = corpus.set.decode_tokens;
     if (forced > infernix::kMaximumConstraintSteps) { throw std::runtime_error("decode_tokens exceeds the constraint step limit"); }
@@ -894,7 +945,8 @@ int run_decode(const Options& options) {
         }
     }
 
-    RowWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"));
+    RowWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"),
+                   std::filesystem::path(options.out.string() + ".json"));
     std::uint64_t reused = 0, underflows = 0;
     double prefill_seconds = 0, decode_seconds = 0;
     for (std::size_t s = 0; s < segments.size(); ++s) {
@@ -921,6 +973,7 @@ int run_decode(const Options& options) {
                                                      static_cast<float>(std::log(std::max(static_cast<double>(draw.mass), 1.0e-37)))));
         }
     }
+    rows.finish();
     const infernix::RuntimeStats stats = engine.runtime_stats();
     json meta                    = provenance(options, &corpus);
     meta["arm"]                  = "decode";
@@ -995,8 +1048,9 @@ infernix::ScoreResult score_llama_chunk(infernix::Engine& engine, const std::spa
 }
 
 // An arm's outputs: PREFIX.positions.csv (written as it goes), PREFIX.summary.txt (llama.cpp's summary, also
-// printed) and PREFIX.json.
-void finish_llama_arm(const Options& options, json meta, const llama::Summary& summary, const llama::PositionWriter& rows) {
+// printed) and PREFIX.json, which records each chunk's output digest (llama::output_digest) and what it digests.
+void finish_llama_arm(const Options& options, json meta, const llama::Summary& summary, const llama::PositionWriter& rows,
+                      const std::vector<std::uint64_t>& chunk_digests, std::string_view digest_of) {
     const std::string text = summary.text();
     std::ofstream out(std::filesystem::path(options.out.string() + ".summary.txt"), std::ios::binary);
     out << text;
@@ -1004,6 +1058,9 @@ void finish_llama_arm(const Options& options, json meta, const llama::Summary& s
     std::cout << text;
     meta["rows"]    = rows.rows();
     meta["summary"] = summary.to_json();
+    meta["digest_of"]     = digest_of;
+    meta["chunk_digests"] = json::array();
+    for (const std::uint64_t digest : chunk_digests) { meta["chunk_digests"].push_back(llama::digest_hex(digest)); }
     write_json(std::filesystem::path(options.out.string() + ".json"), meta);
 }
 
@@ -1024,6 +1081,7 @@ std::int32_t arm_chunks(const Options& options, const llama::BaseHeader& header)
 
 int run_llama_reference(const Options& options) {
     if (options.out.empty()) { throw std::invalid_argument("reference needs --out"); }
+    refuse_output_collisions(options, {"", ".json"});
     if (options.text.empty() == options.tokens_from.empty()) {
         throw std::invalid_argument("reference --format llama-kld takes exactly one of --text and --tokens-from");
     }
@@ -1118,6 +1176,7 @@ void parallel_for(std::size_t count, std::uint32_t threads, const Body& body) {
 
 int run_llama_prefill(const Options& options) {
     if (options.out.empty()) { throw std::invalid_argument("prefill needs --out"); }
+    refuse_output_collisions(options, {".positions.csv", ".summary.txt", ".json"});
     llama::BaseReader base(options.llama_base);
     const llama::BaseHeader& header = base.header();
     const auto started              = std::chrono::steady_clock::now();
@@ -1139,6 +1198,7 @@ int run_llama_prefill(const Options& options) {
     llama::Summary summary;
     llama::PositionWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"));
     const std::int32_t chunks = arm_chunks(options, header);
+    std::vector<std::uint64_t> chunk_digests;
     for (std::int32_t c = 0; c < chunks; ++c) {
         const std::vector<std::uint16_t> base_rows = base.next_chunk();
         const std::span<const TokenId> chunk       = header.chunk(static_cast<std::size_t>(c));
@@ -1148,8 +1208,10 @@ int run_llama_prefill(const Options& options) {
         }
         const auto vocab = static_cast<std::size_t>(header.vocab);
         std::vector<llama::Position> scored_rows(positions.size());
+        std::vector<std::uint64_t> row_digests(positions.size());
         parallel_for(positions.size(), options.threads, [&](std::size_t k) {
             const std::span<float> row(scored.logits.data() + k * vocab, vocab);
+            row_digests[k] = llama::output_digest(std::span<const float>(row));
             round_row(options, row);
             scored_rows[k] = llama::compare_logits(row,
                                                    std::span<const std::uint16_t>(base_rows.data() + k * words, words),
@@ -1159,6 +1221,7 @@ int run_llama_prefill(const Options& options) {
             summary.add(scored_rows[k]);
             rows.add(static_cast<std::uint32_t>(c), positions[k], scored_rows[k]);
         }
+        chunk_digests.push_back(llama::output_digest(std::span<const std::uint64_t>(row_digests)));
         if ((c + 1) % 20 == 0 || c + 1 == chunks) { std::cerr << "llama-kld prefill chunk " << c + 1 << "/" << chunks << '\n'; }
     }
     if (chunks == header.chunks) { base.finish(); }
@@ -1180,7 +1243,7 @@ int run_llama_prefill(const Options& options) {
     llama_base_json(meta, options, header);
     meta["load"]    = load_json(engine);
     meta["seconds"] = seconds_since(started);
-    finish_llama_arm(options, std::move(meta), summary, rows);
+    finish_llama_arm(options, std::move(meta), summary, rows, chunk_digests, "each scored row's FP32 logits");
     return 0;
 }
 
@@ -1195,6 +1258,7 @@ int run_llama_prefill(const Options& options) {
 // two forms on one route check that graphs change nothing. --concurrency N runs N chunks at once.
 int run_llama_decode(const Options& options) {
     if (options.out.empty()) { throw std::invalid_argument("decode needs --out"); }
+    refuse_output_collisions(options, {".positions.csv", ".summary.txt", ".json"});
     if (options.prefix_reuse) {
         throw std::invalid_argument("the llama-kld decode arm forces each chunk in one request: no --prefix-reuse");
     }
@@ -1233,6 +1297,7 @@ int run_llama_decode(const Options& options) {
     struct ChunkResult {
         std::vector<llama::Position> positions;
         double prefill_seconds = 0, decode_seconds = 0;
+        std::uint64_t digest   = 0; // llama::output_digest over its steps' outputs
     };
     std::vector<ChunkResult> results(static_cast<std::size_t>(arm_chunks(options, header)));
     // Each lane reads its chunk's rows in blocks and selects their observed tokens on its share of the threads.
@@ -1288,6 +1353,7 @@ int run_llama_decode(const Options& options) {
                     }
                     ChunkResult& out = results[c];
                     out.positions.resize(rows_per_chunk);
+                    std::vector<std::uint64_t> step_digests(rows_per_chunk);
                     if (!options.observed_only) {
                         // Each step's captured row against its base row (step k + 1 forces token half + 1 + k: row k).
                         parallel_for(rows_per_chunk, lane_threads, [&](std::size_t k) {
@@ -1296,6 +1362,7 @@ int run_llama_decode(const Options& options) {
                                 throw std::runtime_error("a decode step captured " + std::to_string(row.size()) +
                                                          " logits; the base has " + std::to_string(header.vocab));
                             }
+                            step_digests[k] = llama::output_digest(std::span<const float>(row));
                             round_row(options, row);
                             out.positions[k] = llama::compare_logits(
                                 row, std::span<const std::uint16_t>(base_rows.data() + k * words, words), chunk[half + 1 + k]);
@@ -1312,7 +1379,15 @@ int run_llama_decode(const Options& options) {
                         if (row.tokens[top] != row.top) { throw std::logic_error("the observed tokens do not lead with the base's top"); }
                         const bool same_top = std::memcmp(&draw.observed_logprobs[top], &draw.top_logprob, sizeof(float)) == 0;
                         out.positions[k]    = llama::compare_bucket(row, draw.observed_logprobs, same_top);
+                        // The step's observed ids, their log-probabilities' bits and its top log-probability's: the
+                        // winner's id is not reported, its log-probability is.
+                        const std::array<std::uint64_t, 3> parts{
+                            llama::output_digest(std::span<const TokenId>(row.tokens)),
+                            llama::output_digest(std::span<const float>(draw.observed_logprobs)),
+                            llama::output_digest(&draw.top_logprob, sizeof(float))};
+                        step_digests[k] = llama::output_digest(std::span<const std::uint64_t>(parts));
                     }
+                    out.digest          = llama::output_digest(std::span<const std::uint64_t>(step_digests));
                     out.prefill_seconds = result.timings.prefill_seconds;
                     out.decode_seconds  = result.timings.decode_share_seconds;
                     const std::size_t total = ++finished;
@@ -1333,7 +1408,9 @@ int run_llama_decode(const Options& options) {
     llama::Summary summary;
     llama::PositionWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"));
     double prefill_seconds = 0, decode_seconds = 0;
+    std::vector<std::uint64_t> chunk_digests;
     for (std::size_t c = 0; c < results.size(); ++c) {
+        chunk_digests.push_back(results[c].digest);
         for (std::uint32_t k = 0; k < rows_per_chunk; ++k) {
             summary.add(results[c].positions[k]);
             rows.add(static_cast<std::uint32_t>(c), half + k, results[c].positions[k]);
@@ -1365,7 +1442,9 @@ int run_llama_decode(const Options& options) {
     llama_base_json(meta, options, header);
     meta["load"]    = load_json(engine);
     meta["seconds"] = seconds_since(started);
-    finish_llama_arm(options, std::move(meta), summary, rows);
+    finish_llama_arm(options, std::move(meta), summary, rows, chunk_digests,
+                     options.observed_only ? "each step's observed ids, their log-probabilities' bits and the step's top log-probability's"
+                                           : "each step's captured FP32 logits");
     return 0;
 }
 
@@ -1376,6 +1455,7 @@ int run_llama_compare(const Options& options) {
     if (options.out.empty() || options.llama_base.empty() || options.logits_file.empty()) {
         throw std::invalid_argument("llama-compare needs --llama-base, --logits and --out");
     }
+    refuse_output_collisions(options, {".positions.csv", ".summary.txt", ".json"});
     llama::BaseReader base(options.llama_base);
     llama::BaseReader other(options.logits_file);
     const llama::BaseHeader& header = base.header();
@@ -1392,6 +1472,7 @@ int run_llama_compare(const Options& options) {
     const std::size_t words = header.row_words();
     llama::Summary summary;
     llama::PositionWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"));
+    std::vector<std::uint64_t> chunk_digests;
     for (std::int32_t c = 0; c < header.chunks; ++c) {
         const std::vector<std::uint16_t> base_rows  = base.next_chunk();
         const std::vector<std::uint16_t> other_rows = other.next_chunk();
@@ -1412,6 +1493,11 @@ int run_llama_compare(const Options& options) {
             summary.add(positions[k]);
             rows.add(static_cast<std::uint32_t>(c), header.first_row() + k, positions[k]);
         }
+        std::vector<std::uint64_t> row_digests(header.rows_per_chunk());
+        for (std::uint32_t k = 0; k < header.rows_per_chunk(); ++k) {
+            row_digests[k] = llama::output_digest(std::span<const std::uint16_t>(other_rows.data() + k * words, words));
+        }
+        chunk_digests.push_back(llama::output_digest(std::span<const std::uint64_t>(row_digests)));
     }
     base.finish();
     other.finish();
@@ -1420,7 +1506,7 @@ int run_llama_compare(const Options& options) {
     meta["logits"] = std::filesystem::absolute(options.logits_file).string();
     llama_base_json(meta, options, header);
     meta["seconds"] = seconds_since(started);
-    finish_llama_arm(options, std::move(meta), summary, rows);
+    finish_llama_arm(options, std::move(meta), summary, rows, chunk_digests, "each row's 16-bit codes in the other base file");
     return 0;
 }
 
@@ -1431,6 +1517,7 @@ int run_llama_rows(const Options& options) {
     if (options.out.empty() || options.llama_base.empty() || options.rows_file.empty()) {
         throw std::invalid_argument("llama-rows needs --llama-base, --rows and --out");
     }
+    refuse_output_collisions(options, {".positions.csv", ".summary.txt", ".json"});
     llama::BaseReader base(options.llama_base);
     const llama::BaseHeader& header = base.header();
     const std::int32_t chunks       = arm_chunks(options, header);
@@ -1460,17 +1547,20 @@ int run_llama_rows(const Options& options) {
     llama::Summary summary;
     llama::PositionWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"));
     std::vector<float> logits(positions.size() * vocab);
+    std::vector<std::uint64_t> chunk_digests;
     for (std::int32_t c = 0; c < chunks; ++c) {
         const std::vector<std::uint16_t> base_rows = base.next_chunk();
         const std::span<const TokenId> chunk       = header.chunk(static_cast<std::size_t>(c));
         in->read(reinterpret_cast<char*>(logits.data()), static_cast<std::streamsize>(logits.size() * sizeof(float)));
         if (!*in) { throw std::runtime_error("the rows end in chunk " + std::to_string(c) + " of " + std::to_string(chunks)); }
         std::vector<llama::Position> scored(positions.size());
+        std::vector<std::uint64_t> row_digests(positions.size());
         parallel_for(positions.size(), options.threads, [&](std::size_t k) {
             const std::span<float> row(logits.data() + k * vocab, vocab);
             if (!std::all_of(row.begin(), row.end(), [](float value) { return std::isfinite(value) || value == -INFINITY; })) {
                 throw std::runtime_error("chunk " + std::to_string(c) + " row " + std::to_string(k) + " holds a NaN or +inf logit");
             }
+            row_digests[k] = llama::output_digest(std::span<const float>(row));
             round_row(options, row);
             scored[k] = llama::compare_logits(
                 row, std::span<const std::uint16_t>(base_rows.data() + base_index[k] * words, words),
@@ -1480,6 +1570,7 @@ int run_llama_rows(const Options& options) {
             summary.add(scored[k]);
             rows.add(static_cast<std::uint32_t>(c), positions[k], scored[k]);
         }
+        chunk_digests.push_back(llama::output_digest(std::span<const std::uint64_t>(row_digests)));
     }
     if (in->peek() != std::char_traits<char>::eof()) { throw std::runtime_error("the rows hold more than the base's chunks"); }
     if (chunks == header.chunks) { base.finish(); }
@@ -1493,7 +1584,7 @@ int run_llama_rows(const Options& options) {
     meta["stride"]        = options.stride;
     llama_base_json(meta, options, header);
     meta["seconds"] = seconds_since(started);
-    finish_llama_arm(options, std::move(meta), summary, rows);
+    finish_llama_arm(options, std::move(meta), summary, rows, chunk_digests, "each row's FP32 logits as the rows file holds them");
     return 0;
 }
 

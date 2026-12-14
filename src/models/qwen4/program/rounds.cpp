@@ -535,11 +535,12 @@ runtime::ExecutionTiming ProgramImpl::append_forced(std::span<const SequenceHand
         const auto forced = tokens.subspan(row * stride, stride);
         // The model reads the pending input token and every forced token but the last, which
         // becomes the next decode input.
+        const auto forced_at = static_cast<std::uint32_t>(lane.history.size());
         lane.history.insert(lane.history.end(), forced.begin(), forced.end());
+        for (std::uint32_t i = 0; i < stride; ++i) { lane.forced.push_back(forced_at + i); } // never counted
         if (lane.proposer) {
             for (const auto token : forced) { lane.proposer->append(token); }
         }
-        count_forced_tokens(lane, forced);
         const auto begin = static_cast<std::int32_t>(lane.state_tokens);
         stage_sequence(index, begin, static_cast<std::int32_t>(stride), lane.history);
         const auto chunk = stage_mtp_chunk(lane, index, begin, static_cast<std::int32_t>(stride));
@@ -647,7 +648,7 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending, std::span<const runtime
     charge_commit(rows, start, plain_round_);
     for (std::size_t row = 0; row < rows.size(); ++row) {
         if (decisions[row].cancelled || decisions[row].failed) {
-            out.rows[row].timings = timings(lanes_[ContractAccess::lane(rows[row])]);
+            out.rows[row].timings = final_timings(lanes_[ContractAccess::lane(rows[row])]);
             release(ContractAccess::lane(rows[row]));
         }
     }
@@ -701,7 +702,7 @@ FinishResult ProgramImpl::finish_lane(SequenceHandle sequence, bool release_lane
         if (!mtp_settled(lanes_[index])) {
             diagnostic("Qwen4: a finished request's MTP cells are out of step with its state", DiagnosticLevel::Warning);
         }
-        out.timings           = timings(lanes_[index]);
+        out.timings           = final_timings(lanes_[index]);
         out.speculative       = lanes_[index].speculative;
         out.ablation_gate     = ablation_decision(lanes_[index]);
         out.constrained_draws = std::move(lanes_[index].constraint_trace);
@@ -759,7 +760,7 @@ AbortResult ProgramImpl::abort(SequenceHandle sequence) noexcept {
     AbortResult out;
     try {
         const auto index = lane_of(sequence);
-        out.timings      = timings(lanes_[index]);
+        out.timings      = final_timings(lanes_[index]);
         out.speculative  = lanes_[index].speculative;
         out.ablation_gate = ablation_decision(lanes_[index]);
         // A consistent abort (no unit in flight) leaves an endpoint a resend resumes from; inside

@@ -194,11 +194,30 @@ struct PreparedRequest {
                                                           StartupObserver startup_observer      = {},
                                                           DiagnosticObserver diagnostic_observer = {});
 
+// The media of `parts` read once, in place (GenerationBackend::resolve_media_sources): each image, video or document
+// part whose source names a URL or a path is read by `read` and carries those bytes from then on (kind Bytes, its URL
+// or path kept as the name). Text parts, and media whose source names nothing, are left as they are, for each
+// question's own preparation to read or refuse as before.
+void read_media_sources_once(
+    std::vector<ContentPart>& parts,
+    const std::function<std::vector<std::uint8_t>(const infernix::product::media_acquire::Source&)>& read);
+
 // What the HTTP routes ask of generation. GenerationService answers it over the Engine; a test of
 // the routes answers it with its own.
 class GenerationBackend {
 public:
     virtual ~GenerationBackend() = default;
+
+    // Reads each URL and file source of `parts` once, in place: its bytes become the source (kind Bytes, its URL or
+    // path kept as the name), under the preparation deadline, `is_cancelled` and one request's media budget, throwing
+    // ApiException as a question's preparation would. A /v1/decide request resolves its evidence so before its
+    // questions are prepared, so every question sees the same image and a later question cannot fail a read the first
+    // one passed (RX-57); nothing is kept across HTTP requests. The default (a backend that acquires no media) leaves
+    // the parts as they are.
+    virtual void resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()> is_cancelled) const {
+        (void)parts;
+        (void)is_cancelled;
+    }
 
     // Engine owns the once-normalized startup configuration. Serving diagnostics must use this
     // value instead of reinterpreting optional defaults from ServeOptions.
@@ -332,6 +351,8 @@ public:
                          std::function<bool()> is_cancelled = {}) const override;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const override;
+
+    void resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()> is_cancelled) const override;
 
     GenerationOutcome run(PreparedRequest& prepared, const StreamSink* sink,
                           std::function<bool()> is_cancelled = {}) override;

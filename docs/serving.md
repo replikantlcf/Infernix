@@ -112,7 +112,8 @@ GPU, `gpu.free_bytes` is far below `gpu.total_bytes`.
  "vram": {"weights_bytes": 20826889216, "kv_bytes": 9703640064, "kv_tokens": 276544,
           "minimum_reservation_bytes": 9513152768, "bytes_per_page_group": 2245632, "page_group_tokens": 64,
           "workspace_bytes": 201055232, "graph_allowance_bytes": 83886080, "expert_cache_bytes": null,
-          "expert_frames": null, "headroom_bytes": 1073741824, "planned_bytes": 31622297856, "left_bytes": 1705728},
+          "expert_frames": null, "headroom_bytes": 1073741824, "planned_bytes": 31622297856, "left_bytes": 1705728,
+          "shortfall": null},
  "ram": {"total_bytes": 102827114496, "available_bytes": 78017282048, "ram_free_bytes": 8589934592,
          "experts_bytes": null, "pinned_bytes": null, "host_context_bytes": 8589934592, "ngram_bytes": null,
          "ngram_residency": null, "tier": null, "expert_ram_layout": null, "planned_bytes": 8589934592,
@@ -144,6 +145,7 @@ chunks and its RAM layout and n-gram residency options.
 | `vram.workspace_bytes`, `graph_allowance_bytes` | the Program workspace and the CUDA Graph allowance (Qwen3.8-Flash-Next: the expert cache's reserve for graph executables) |
 | `vram.expert_frames`, `expert_cache_bytes` | offloaded experts: the VRAM expert cache's frames and bytes |
 | `vram.draft_screen_bytes`, `adapter_bytes` | Beside the weights' arena: the Qwen3.5 family's DFlash2 proposal-head screen, and a LoRA adapter's factors (`--lora`, Qwen3.5 dense, Qwen4-35B-A3B and Inkling 2), a loop adapter's factors, entry and mixers (`--loop-adapter`) and an ablation sidecar's direction (`--ablate`; their per-call workspace is in `workspace_bytes`); `null` when the start has none |
+| `vram.shortfall` | when the KV reservation beside the weights does not fit (the Qwen3.5 family's sizing), its figures: `required_bytes` (the smallest reservation of an automatic capacity, the requested one of an explicit capacity), `headroom_bytes` (the automatic headroom) and `available_bytes` (free VRAM after the weights); `null` otherwise. The launcher's suggestions read them |
 | `vram.headroom_bytes` | VRAM left free for the display and other programs (`--vram-headroom-mib` or the automatic headroom) |
 | `vram.planned_bytes`, `left_bytes` | everything planned on the device (the weights, the draft screen and the adapter, the Program's reservation, the expert cache), and what free VRAM leaves beside it, the headroom and the expert cache's reserve |
 | `ram.total_bytes`, `available_bytes`, `ram_free_bytes` | physical RAM, what is available now, and the reserve (`--ram-free-mib`) |
@@ -898,7 +900,10 @@ explicitly disabled (top-level or `chat_template_kwargs` `enable_thinking`, or
 `reasoning_effort: "none"`) is refused with `invalid_prompt`.
 
 Prompt-bearing JSON objects retain their received member order through request parsing and prompt
-rendering, including tool schemas and historical tool inputs. Canonical model-origin tool arguments
+rendering, including tool schemas and historical tool inputs. A Chat Completions function tool reaches the
+model's chat template exactly as the client sent it (every member, unknown ones included, in its order), as the
+reference template reads it; Responses and Messages tools reach it in the reference form, `name`, `description`
+and `parameters`, with `strict` only when the client sent it. Canonical model-origin tool arguments
 retain that member order in aggregate and streaming responses, so an unmodified replay reconstructs
 the same ordered tool call. Infernix does not canonicalize semantically equivalent JSON: if a client
 reorders members, inserts defaults, or otherwise rewrites a tool object, the changed rendered input
@@ -1852,7 +1857,11 @@ constrained call opens its `tool_use` block (`server_tool_use` for a tool search
 is complete, streams `input_json_delta` fragments as the arguments are generated, and closes when the
 call completes; a call the output limit cut closes before `message_delta` with the fragments it
 streamed. Infernix streams every constrained call this way, so a tool's `eager_input_streaming` is
-accepted and changes nothing. Free tool output sends each call as one `input_json_delta`.
+accepted and changes nothing. Free tool output sends each call as one `input_json_delta`. A call's `input` is
+the arguments as the model wrote them, in the aggregate response as in the stream: a number keeps its digits
+whatever its size (`18446744073709551617`, `1e400`), never re-serialized; arguments that are not one JSON object
+by syntax, or whose escapes are not Unicode scalar values (a lone surrogate), are never published as a call. A
+returned `tool_use` input is read as a JSON value, so a number beyond binary64 comes back rounded.
 
 `POST /v1/messages/count_tokens` uses the artifact's tokenizer, chat template, and media expansion
 without generation. It shares the same prompt normalization, tools, Thinking mode, Assistant
@@ -2156,7 +2165,9 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   step, verified speculatively like any other generation. Each takes `instructions` and an optional
   `digits`, and answers with the per-digit trace (`digits`: each digit and its probability among the
   ten) and an `uncertainty` in units of the value, `sum((1 - p) * 10^place)` — the model's own
-  statement of its resolution, not a bound:
+  statement of its resolution, not a bound. A scalar's steps after its first also offer the point and
+  the closing brace; a digit's probability there is its share of the ten digits' mass, so whether the
+  number continues is not counted as uncertainty about the digit:
   - `number`: a whole number in a field of `digits` digits (1-6, default 3), right-aligned and padded
     with zeros, which carry no uncertainty; answers `number`.
   - `scalar`: a number of at most `digits` digits (1-15, default 8) that may be negative or have a
@@ -2194,8 +2205,15 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   the model answers without a thinking block (the prompts were measured on Qwen; Inkling's accuracy on them is not).
 - **Evidence placement and reuse.** JSON evidence follows the instruction in the system message, and
   content parts lead the user turn and end at an explicit prefix-cache boundary. The first question
-  runs alone; the rest run in waves of `--max-concurrency` and resume from the cached evidence, so
-  N questions over one state (an image included) prefill and encode it once.
+  runs alone; the rest run in waves of `--max-concurrency`, and a question resumes from the cached
+  evidence when its prompt up to the evidence is the same as an earlier question's. The system
+  instruction differs by question type (the readout types share one; `number`, `scalar`, `point`
+  and `box` each have their own, which also changes with their `digits`), and it comes before the
+  evidence, so N questions with one instruction over one state (an image included) prefill and
+  encode it once; each further instruction pays its own prefill of the evidence.
+  Each URL or file part of `state` is read once for the decision, before the first question, and every
+  question is given those bytes: a URL whose response changes cannot show two questions different images, and a
+  read that fails fails the decision (its media error) rather than one question. Nothing is kept across requests.
   `usage.cached_input_tokens` and `usage.computed_prefill_tokens` show the split.
   `usage.output_tokens` counts the generated primitives' output steps; readout questions add none.
 - **Failures after validation are per question**: a question that fails during execution answers
@@ -2329,6 +2347,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | Option | Meaning | Default |
 |---|---|---:|
 | `--config FILE` | read options, and the artifact path, from a TOML file ([Configuration file](#configuration-file)); command-line options override it, except that a repeatable option's values add to the file's and a flag the file sets stays set | unset |
+| `--option-table` | print, as JSON, which model kinds each option that does not apply to every model applies to (`{"models": [...], "options": [{"flag", "applies", "why"}]}`; the table the Engine's starts enforce, `include/infernix/option_table.h`) and exit; the launcher reads it. Given alone | unset |
 | `--plan FILE` | size a start with the other options on this machine without loading the model, write the plan to `FILE` as JSON and exit `0` (fits), `3` (does not fit) or `1` (no plan) ([Sizing a start without loading](#sizing-a-start-without-loading)) | unset: start the server |
 | `--host H` | listen address | `127.0.0.1` |
 | `--port N` | listen port | `8080` |
@@ -2428,7 +2447,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--end-in-thinking MODE` | `refuse` or `allow`: whether a reply may end, or with tools open a call, while its thinking is open (`refuse`: the end-of-turn tokens, and `<tool_call>` when tools are declared, get no probability until the thinking closes; details under [OpenAI Chat Completions](#openai-chat-completions)). On Inkling 2 it applies to every request, `--no-thinking` included (its lowest effort still thinks) | `refuse` |
 | `--vision` | enable media input and load Vision GPU allocations. Inkling 2: images (no video) from an artifact converted with `--components text,dspark,vision`; its tower stays resident (0.63 GB of weights and 1.31 GiB of buffers at the default `--vision-max-merged`; [options](cli.md)) | off |
 | `--vision-offload auto\|on\|off` | keep the vision tower in pinned system RAM and borrow Device memory only while encoding; `on` requires `--vision`. `auto` is on for artifacts with offloaded experts, Qwen3.8-Flash-Next and Qwen3.5-122B-A10B (the expert cache lends the encode memory), and off for the other Qwen3.5 artifacts; for Inkling 2 `auto` is off and `on` streams its tower from pinned RAM through ~0.1 GiB of Device slots per image ([CLI](cli.md)) | `auto` |
-| `--vision-max-merged N` | merged vision tokens per image or video, `64..32768`. Inkling 2: one token per 40-pixel cell, a larger image downscaled to whole cells that fit | `32768` |
+| `--vision-max-merged N` | merged vision tokens per image or video, `64..32768`. Qwen models: the limit holds after the resize's rounding to whole cells, and a video of more two-frame groups than `N` is refused with the tokens it needs. Inkling 2: one token per 40-pixel cell, a larger image downscaled to whole cells that fit | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode (Qwen3.5-family and Inkling 2 artifacts; Qwen3.8-Flash-Next refuses it except under `--lossless`, whose rounds already run without graphs) | graphs on |
 | `--no-prefix-reuse` | disable the prefix cache: every request prefills from the root, and a paused request recovers by replay; rejected with `--host-context-mib` and the cache options below | prefix reuse on |
 | `--host-context-mib N\|auto` | pinned Host budget in decimal MiB that resolve to whole bytes: the slab pool the prefix cache's KV blocks and state snapshots share ([spec](maintainer/hybrid-prefix-cache-spec.md)), split at run time by eviction value. `0` keeps the cache on the Device only, and a nonzero budget below one snapshot is rejected. Qwen3.8-Flash-Next: must be positive (its state snapshots live in this pool). `auto` gives it all the RAM the model's own plan leaves beyond `--ram-free-mib`, the only headroom: the plan places the weights, the offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B) and the n-gram table first and counts the Program's later pins, the frontend's caches at their caps and the process's growth; the tier stays within what Windows still lets the process page-lock, in 256 MiB steps and at least 1 GiB. The size therefore depends on the RAM free at startup. Once the Engine is ready, an automatic tier also gives back, in 64 MiB chunks, what keeps less than `--ram-free-mib` available (the plan cannot count every buffer the running process holds), and `--ram-resize auto` gives part of it back while other programs need the RAM and, once RAM other programs held at startup stays free, grows it past its startup size (the experts first): up to what the plan would have given it with that RAM free, still within what Windows lets the process page-lock, so a tier sized beside a program that later closes does not stay small. The startup line `prefix cache | on | ... in RAM` (`..., up to ... as RAM frees` when it may grow) shows the result, and Qwen3.8-Flash-Next's `RAM plan:` line the RAM left free. A number is set aside before the experts instead. | `auto` |
@@ -2517,11 +2536,15 @@ stderr contains no terminal control sequences.
 Three records help with the prefix cache under pressure. A `throughput` record whose interval paused
 or resumed requests adds `pauses N, resumes S from snapshot, R by replay (T tok replayed, P of
 prefill)`: P is Replay's share of the interval's prefill work, the prompt tokens computed plus those
-replayed. A `req#N done` record whose prompt recomputed at least 4,096 tokens that one of the last 16
-requests' contexts held adds `miss diverged at K, L tok recomputed` (the client sent a history that
-departs from that context at token K, for example with its reasoning stripped) or `miss evicted,
-shared K, L tok recomputed` (the history matched but the cache had lost it); the request JSONL's
-`prefix_miss` has the detail. At `debug`, `engine | admission req N fresh|resume, prompt P: sources
+replayed. A `req#N done` record of a request that computed at least 4,096 prompt tokens, compared
+with the last 16 requests' contexts (with or without the request log), adds `miss diverged at K,
+C tok computed, L lost reuse` when the history departs from the closest context at token K and
+they share at least half the prompt (the client changed it, for example by stripping its
+reasoning), or `miss evicted, shared K, C tok computed, L lost reuse` when the history matched but
+at least 4,096 of the shared tokens were recomputed (the cache had lost them). C counts the prompt
+tokens the request computed; L those of the shared prefix the cache could have supplied and did
+not, so a divergence whose shared prefix was reused shows L = 0. The request JSONL's `prefix_miss`
+has the detail, the divergence windows included. At `debug`, `engine | admission req N fresh|resume, prompt P: sources
 ...; outcome` traces each admission: the sources the cache offered (reused tokens and kind, the one
 tried marked `*`, and the prompt's cached blocks) and what became of it (`bound`, `waits for a lane`,
 the shortage and whether the cache, a pause or the residents' release covers it, or `next source`). A
