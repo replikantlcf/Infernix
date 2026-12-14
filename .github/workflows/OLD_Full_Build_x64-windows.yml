@@ -119,7 +119,7 @@ jobs:
             -DCMAKE_CUDA_COMPILER="$env:CUDA_PATH\bin\nvcc.exe" `
             -DVCPKG_TARGET_TRIPLET=$env:VCPKG_TARGET_TRIPLET `
             -DCMAKE_PREFIX_PATH="$env:VCPKG_ROOT\installed\x64-windows" `
-            -DCMAKE_CUDA_ARCHITECTURES=120a `
+            -DCMAKE_CUDA_ARCHITECTURES=120a-real `
             -DINFERNIX_BUILD_APPS=ON `
             -DBUILD_TESTING=OFF
 
