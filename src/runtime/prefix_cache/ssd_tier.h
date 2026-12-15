@@ -74,7 +74,8 @@ public:
         Pending,     // reads are in flight, or the Host tier has no room only while write-backs are in flight
                      // (their entries are pinned until they land, then clean): quote it again once poll
                      // reports a landing
-        Unavailable, // the Host tier cannot take it now, and no write-back would change that
+        Unavailable, // the Host tier cannot take it now, and no write-back would change that; or a failed read
+                     // dropped the source (it is gone from the index)
     };
 
     // `host_slab(id)` is the address of Host slab `id` (4 KiB-aligned); a slab under a transfer stays
@@ -106,6 +107,13 @@ public:
     // Makes the written slabs durable before a save names them: the tier must be drained (no transfer
     // in flight). Throws std::system_error when the drive refuses.
     void flush();
+    // Kept file: the manifest (the prefix cache file) names the SSD copies this tier holds. Each landed write-back
+    // makes a copy durable the manifest does not name yet, so it moves the revision; a save snapshots the revision
+    // after the tier is drained and commits the one it wrote. Raw write bytes are not the measure: only landed
+    // content counts, and a periodic save coalesces any number of them.
+    [[nodiscard]] std::uint64_t manifest_revision() const noexcept { return manifest_revision_; }
+    [[nodiscard]] bool manifest_dirty() const noexcept { return kept_ && manifest_revision_ != manifest_committed_; }
+    void manifest_committed(std::uint64_t revision) noexcept { manifest_committed_ = revision; }
     [[nodiscard]] const Counters& counters() const noexcept { return counters_; }
     // The write budget (absent: every candidate is written).
     [[nodiscard]] const std::optional<SsdWriteBudget>& budget() const noexcept { return budget_; }
@@ -211,6 +219,8 @@ private:
     // Kept file: every slab's content hash, and the slabs of the previous run not read back since.
     bool kept_ = false;
     std::vector<std::uint64_t> slab_hash_;
+    std::uint64_t manifest_revision_  = 0;
+    std::uint64_t manifest_committed_ = 0;
     std::vector<std::uint8_t> unverified_;
     std::uint32_t unverified_count_ = 0;
     std::function<std::byte*(std::uint32_t)> host_slab_;

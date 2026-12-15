@@ -16,8 +16,9 @@ checked (docs/maintainer/qwen3_8-flash-next-design.md §19.3.25):
 * ``A_log`` stored as ``-exp(A_log)``: kept as ``gdn/a`` (FP32 A), used directly by the runtime;
 * the indexer's fused q/k projection split in two: concatenated again as the index parent.
 
-The GGUF holds no MTP head; with the ``mtp`` component its tensors come from the ``--model``
-checkpoint (Qwen's), built exactly as recipe A builds them. The config, tokenizer and frontend
+The GGUF's own MTP block, which llama.cpp appends after the trunk (``block_count`` = layers +
+``nextn_predict_layers``), is not imported; with the ``mtp`` component its tensors come from the
+``--model`` checkpoint (Qwen's), built exactly as recipe A builds them. The config, tokenizer and frontend
 resources also come from that checkpoint; the GGUF metadata must agree with it.
 
 With the ``vision`` component the vision tower comes from the GGUF repository's BF16 ``mmproj``
@@ -41,6 +42,7 @@ from tools.artifact.layouts import GGML_EXPERT_DOWN_FORMATS, GGML_EXPERT_GATE_UP
 from tools.flash_next.ngram import head_tables, layer_multipliers
 
 from . import qwen4
+from .gguf_vocabulary import check_vocabulary
 from .methods import PrepareRequest, PreparedMethod
 from .model import Model, Parameter
 from .qwen3_5 import vision_config
@@ -151,8 +153,17 @@ def _metadata_checks(store: GgufStore, config: dict, rows: int) -> None:
     m = store.metadata
     if m.get("general.architecture") != "qwen4exp":
         raise ValueError(f"{store.path}: GGUF architecture {m.get('general.architecture')!r} is not qwen4exp")
+    # llama.cpp appends a checkpoint's NextN (MTP) layers after the trunk and counts them in block_count
+    # (nextn_predict_layers); they are not imported (the mtp component reads the checkpoint's own).
+    # Both counts must be GGUF integer fields: the raw parser returns a Boolean field as bool (an int subclass) and a
+    # floating-point one as float, neither of which is a layer count.
+    nextn = m.get("qwen4exp.nextn_predict_layers", 0)
+    blocks = m.get("qwen4exp.block_count")
+    if (type(nextn) is not int or nextn < 0 or type(blocks) is not int
+            or blocks != config["num_hidden_layers"] + nextn):
+        raise ValueError(f"{store.path}: qwen4exp.block_count = {blocks!r} with nextn_predict_layers = {nextn!r} "
+                         f"(both integer fields); the checkpoint config has {config['num_hidden_layers']} layers")
     expected = {
-        "qwen4exp.block_count": config["num_hidden_layers"],
         "qwen4exp.embedding_length": config["hidden_size"],
         "qwen4exp.attention.head_count": config["num_attention_heads"],
         "qwen4exp.attention.head_count_kv": config["num_key_value_heads"],
@@ -423,13 +434,14 @@ def build_model(
         vision_config=records["vision"]["config"] if "vision" in selected else None,
         overrides=resource_overrides,
     )
+    check_vocabulary(store.metadata, resources, config["vocab_size"], store.path)
     for component, resource_refs in refs.items():
         records[component]["resources"] = resource_refs
     model = Model(records, resources=resources, token_count=count, special_token_ids=special)
     b = _Builder(model, store, config)
     h, v = config["hidden_size"], config["vocab_size"]
     b.matrix("text/token_embedding", "token_embd.weight", (v, h))
-    heads = ("text/final_hidden",) + (("mtp/final_hidden",) if "mtp" in selected else ())
+    heads =("text/final_hidden",) + (("mtp/final_hidden",) if "mtp" in selected else ())
     b.matrix("text/output_head", "output.weight", (v, h), inputs=heads)
     b.hyper_connection("text/final_mixer/", "output_hc_", combine=False)
     (ple_layer,) = config["ple_layer_ids"]

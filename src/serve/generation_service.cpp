@@ -942,7 +942,14 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
     outcome.top_k                 = request.top_k;
     std::vector<infernix::TokenId> tokens;
     bool prompt_thinking = false;
+    // Preparation honours the client's disconnect and the pending deadline as a generation's does: checked before the
+    // work, after the prompt (which also ends before the continuation starts) and after the continuation, never inside
+    // one tokenization. The turn's own check (wait_for_score_turn) follows; its FIFO starts there, at ready time.
+    const auto check_control = [&] {
+        check_preparation_control(lifetime->deadline, is_cancelled, queue_retry_after_seconds());
+    };
     try {
+        check_control();
         if (request.apply_chat_template) {
             // The prompt /v1/chat/completions would prefill for the same turns, generation prompt
             // included: the same semantics, translation and Engine::prepare.
@@ -954,11 +961,16 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
             infernix::PromptInput input = to_prompt_input(request.chat, semantics, [](const ContentPart&) -> infernix::OwnedMedia {
                 throw std::invalid_argument("scoring takes text only");
             });
-            const infernix::PreparedPrompt prepared = engine_->prepare(std::move(input));
+            const PreparationControl control{
+                .deadline     = lifetime->deadline,
+                .cancellation = CancellationView(is_cancelled),
+            };
+            const infernix::PreparedPrompt prepared = engine_->prepare(std::move(input), control);
             tokens.assign(prepared.token_ids().begin(), prepared.token_ids().end());
         } else {
             tokens = engine_->tokenize_text(request.prompt);
         }
+        check_control();
     } catch (const ApiException&) { throw; } catch (const infernix::RequestError& exception) {
         throw_request_error(exception, "structured_outputs.grammar", {}, queue_retry_after_seconds());
     } catch (const std::invalid_argument& exception) {
@@ -967,6 +979,7 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
     if (tokens.empty()) { bad_request("the prompt encodes to no tokens", "prompt", "empty_prompt"); }
     outcome.prompt_tokens                       = static_cast<std::uint32_t>(tokens.size());
     const std::vector<infernix::TokenId> scored = engine_->tokenize_text(request.continuation);
+    check_control();
     if (scored.empty()) {
         bad_request("the continuation encodes to no tokens", "continuation", "continuation_required");
     }
@@ -1013,17 +1026,21 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
     const auto text = [this](infernix::TokenId id) {
         return engine_->detokenize_bytes(std::span<const infernix::TokenId>(&id, 1));
     };
-    outcome.positions.reserve(scored.size());
-    for (std::size_t i = 0; i < scored.size(); ++i) {
-        ScoredPosition position{.id = scored[i], .text = text(scored[i]), .logprob = result.logprobs[i], .top = {}};
-        position.top.reserve(request.top_k);
-        for (std::size_t k = 0; k < request.top_k; ++k) {
-            const std::size_t at = i * request.top_k + k;
-            position.top.push_back(ScoredAlternative{
-                .id = result.top_ids[at], .text = text(result.top_ids[at]), .logprob = result.top_logprobs[at]});
-        }
-        outcome.positions.push_back(std::move(position));
+    // The Engine's flat arrays are the outcome; each distinct token the response names is detokenized once, here after
+    // the GPU turn (candidates RX-308).
+    if (result.logprobs.size() != scored.size() || result.top_ids.size() != scored.size() * request.top_k ||
+        result.top_logprobs.size() != result.top_ids.size()) {
+        throw std::logic_error("the scoring Engine returned arrays that do not match the continuation");
     }
+    outcome.target_ids   = scored;
+    outcome.logprobs     = std::move(result.logprobs);
+    outcome.top_ids      = std::move(result.top_ids);
+    outcome.top_logprobs = std::move(result.top_logprobs);
+    const auto name = [&](infernix::TokenId id) {
+        if (!outcome.texts.contains(id)) { outcome.texts.set(id, text(id)); }
+    };
+    for (const infernix::TokenId id : outcome.target_ids) { name(id); }
+    for (const infernix::TokenId id : outcome.top_ids) { name(id); }
     outcome.hidden_states       = std::move(result.hidden_states);
     outcome.hidden_state_layers = result.hidden_state_layers;
     outcome.ablation_gate       = result.ablation_gate;
