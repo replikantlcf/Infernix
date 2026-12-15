@@ -746,6 +746,22 @@ public:
     static std::int32_t round_columns(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes) noexcept {
         return std::max(lanes, verify_columns(o, d, lanes));
     }
+    // A verifying round the startup capture takes graphs for (capture_graph_set): its rows, its widest verification
+    // and, with MTP, the most draft steps a row. One row up to max_width (its drafter's width, past which n-gram
+    // copies' widths wait for their first use); with dflash2-rows or mtp-rows two to verify_rows rows at up to
+    // rows_drafts drafts a row; else with pair speculation and a neural drafter two rows at one shared draft length of
+    // at most kPairMaxDrafts.
+    struct VerifiedShape {
+        std::int32_t rows = 1, widest = 1, drafts = 0;
+    };
+    static std::vector<VerifiedShape> verified_shapes(const ProgramOptions& o, const DeviceLayout& d,
+                                                      std::int32_t lanes);
+    // The CUDA graph executables a Program of `lanes` lanes can instantiate: the startup capture's, walked over the
+    // same shapes, and the one-row copy widths it leaves to their first use (graph_first_use.h). The fixed pool's
+    // reserve and the KV top-up price them (candidates RX-186, 2026-12-14: the plan counted every batch size and
+    // width, 208 graphs where 31 can run at eight resident DFlash2 lanes, and held 704 MiB more back from the
+    // context the start could admit). capture_graph_set checks its captures against it.
+    static std::uint32_t reachable_graphs(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes);
 
     // The workspace arena of a Program with `lanes` lanes and the plan's widths: the forward at its
     // widest call (a prefill chunk or the widest round), sampling, acceptance and the drafter. The
@@ -1093,6 +1109,7 @@ public:
     }
 
     MemorySummary memory() const noexcept;
+    std::uint64_t kv_mapped_bytes() const noexcept;
 
     // RuntimeStats::memory (the prefix cache's Host and SSD tiers are the Engine's to fill).
     MemoryUsage memory_usage() const noexcept;
@@ -2338,12 +2355,17 @@ private:
     std::int32_t* spec_host(std::size_t offset) const { return static_cast<std::int32_t*>(spec_host_.data()) + offset; }
     std::int32_t* spec_device(std::size_t offset) const { return static_cast<std::int32_t*>(spec_device_.p) + offset; }
 
-    // The records hold the widest verification's rows and columns (plan_device).
+    // The records hold the plan's simultaneous verification columns (plan_device); a verification of `width`
+    // columns a row records layer l's row r at l * replay_rows(width) + r, and the fold, a tree's promoted path and the
+    // commit read it there.
     execution::ForwardVerify verify_view(std::int32_t batch, std::int32_t width) const;
+    std::int32_t replay_rows(std::int32_t width) const noexcept {
+        return std::min(plan_.verify_rows, records_.spec.width * records_.spec.record_capacity / width);
+    }
 
     const ops::GdnReplayFoldPlan& fold(std::int32_t width) {
         auto& plan = folds_.at(static_cast<std::size_t>(width));
-        if (!plan) { plan.emplace(records_.narrowed(width, records_.spec.record_capacity), gdn_->all_layers_view()); }
+        if (!plan) { plan.emplace(records_.narrowed(width, replay_rows(width)), gdn_->all_layers_view()); }
         return *plan;
     }
 
@@ -3970,8 +3992,9 @@ private:
     bool rows_last_drafted_ = false;
 
     // The most drafts a row of a round of `rows` rows verifies: rows_columns(rows) / rows columns a row.
-    [[nodiscard]] std::int32_t rows_ceiling(std::int32_t rows) const noexcept {
-        return std::max(0, std::min(neural_k(), rows_columns(rows) / rows - 1));
+    [[nodiscard]] std::int32_t rows_ceiling(std::int32_t rows) const noexcept { return rows_drafts(neural_k(), rows); }
+    static std::int32_t rows_drafts(std::int32_t drafts, std::int32_t rows) noexcept {
+        return std::max(0, std::min(drafts, rows_columns(rows) / rows - 1));
     }
     // A round of `rows` rows at `width` columns a row, in plain rounds of as many rows: its measured cycles once both
     // widths have kTimeSamples, else the prior (and past the prior's widths a column a row of 0.45).

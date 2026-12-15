@@ -419,7 +419,9 @@ The endpoint supports:
 - nonnegative `max_completion_tokens` and the legacy `max_tokens` spelling; zero performs prompt
   processing without generation. As an extension (OpenAI rejects it), `-1` means no explicit limit:
   the field is treated as omitted, so the other spelling or `--default-max-tokens` applies;
-- `temperature`, `top_p`, presence/frequency penalties, and signed integer `seed`;
+- `temperature` (`0..2`), `top_p` (`0..1`), presence/frequency penalties (`-2..2`), and signed integer `seed`. A
+  value outside its range is refused as sent, before it is rounded to the sampler's FP32, and so is a positive
+  `temperature` below FP32's smallest (1.4e-45), which would otherwise run as 0 (greedy);
 - the compatible `top_k` (0 or -1 is no limit: the whole vocabulary on Inkling 2 with `top_p` 1 and `min_p` 0
   ([Inkling 2 Mini](inkling2-mini.md)), the 20-candidate cap otherwise and on the other models; a value above 20
   samples with 20, which the server's log says the first time) and `min_p` (`0..1`) sampler extensions;
@@ -968,7 +970,8 @@ for the answer, 1,024 leaves 256. It applies to:
 Any other budget of a request's own below its output limit stands as sent. Where there is no answer
 room (below 1,024, or with `--no-thinking-answer-room`), a budget the thinking could not close in
 time, the request's, `--default-thinking-budget` or `--max-thinking-budget`, comes down to the last
-one that can. The output limit is `max_tokens`,
+one that can; an output limit too short for any close (three tokens with Inkling 2's four-position close) keeps the
+budget and stops the output at it, so thinking never runs past the client's budget or the ceiling. The output limit is `max_tokens`,
 or the room the prompt leaves in `--max-context` when that is less: a client that sends
 `max_tokens` 32,000 with a 250,000-token prompt at 262,144 context can emit 12,145 tokens, so
 thinking closes after 9,109 rather than running to the end of the context. Below 1,024 the budget
@@ -1086,7 +1089,8 @@ differs from the tokens the model generated, and the next turn re-prefills from 
 `--restore-reasoning` puts it back. The server remembers the reasoning of its last 4,096 Chat
 Completions responses that had some (at most 64 MiB): a tool-calling response's by tool-call id, an
 answer's (a response without tool calls) by its text and the whole conversation it answered (the
-request's tool definitions and every message, without reasoning or tool-call ids). An assistant
+request's tool definitions and every message, with each image's detail cap, without reasoning or
+tool-call ids). An assistant
 message that carries no reasoning of its own renders with the remembered reasoning when its tool calls
 all belong to one remembered response, or, without tool calls, when its text (whitespace at either end
 aside) and every message before it, with the tool definitions, are those of a remembered answer. The
@@ -1232,6 +1236,15 @@ OpenAI image and video sources may be HTTP(S) URLs or base64 data URLs. A `file`
 (`{"type":"file","file":{"file_data":"data:application/pdf;base64,...","filename":"report.pdf"}}`) in a
 user or tool message is a PDF document, read as described in
 [Documents, PDFs and citations](#documents-pdfs-and-citations); `file_id` needs a Files API and is refused.
+
+Decoded media is shown as a viewer shows it. A video's pictures take the display matrix's rotation and
+reflection (a horizontally mirrored MP4 is mirrored, not turned 180 degrees), are stretched to the sample aspect
+ratio (an anamorphic 2:1 clip is twice as wide as it is coded), and convert from YUV with the matrix and range the
+stream is tagged with (BT.709, SMPTE 170M and so on; untagged is BT.601 as FFmpeg's converter does). A video's
+timestamps in the prompt are the sampled frames' presentation times from the container (a variable-rate clip keeps
+its gaps), counted from its first frame, with frame index over the nominal rate only where the container has no
+usable time. A Matroska or WebM clip that stores no frame count is sampled on the frames the decoder delivers, not
+on its duration times its nominal rate. PNG images may be interlaced (Adam7).
 
 Text and media requests use one complete-prompt context contract. After chat-template rendering and
 media-token expansion, the result must fit Engine `--max-context`. The current Vision runtime also
@@ -1421,7 +1434,7 @@ role lowering occurs only in the Qwen family frontend, and it lowers a leading `
 `system` when the selected template has no `developer` role at all, so `instructions` renders under
 its own text instead of failing.
 
-An `input_text`, `input_image`, or tool-result part may carry
+An `input_text`, `input_image`, `input_file`, or tool-result part may carry
 `prompt_cache_breakpoint:{"mode":"explicit"}`. Write selection follows
 [OpenAI prompt caching](#openai-prompt-caching); boundaries affect reuse opportunities, not prompt
 identity or output semantics. String message status/phase metadata is accepted but has no Qwen
@@ -1692,6 +1705,9 @@ still hits. The output contract takes the tools as at the end of the history: a 
 value joins it as a deferred declaration, a withdrawn one leaves it (the tool section still lists a
 withdrawn listed tool, as the conversation saw it), and a redefined one is constrained by its newer
 definition. `tool_choice` may name a tool the history defines and may not force one it withdrew.
+A server tool search does not offer a deferred tool a message already showed, and it loads a
+redefined tool as its newer definition; a recorded search result resolves its `tool_reference`s
+against the definitions in force where it stands in the history.
 With a `tool_addition` in the messages, every top-level tool may be deferred. `cache_control` on a
 tool block (or its definition, not both) is a breakpoint after the System message. Refused:
 `tool_reference_unresolved` for a name in neither `tools` nor an earlier definition,
@@ -1750,7 +1766,8 @@ value above 20 samples with 20, as on Chat Completions), and `stop_sequences` en
 
 Thinking supports `disabled`, `adaptive`, `enabled` and `between_tools`. `between_tools` (no
 thinking up front, thinking between tool calls) answers a user turn without Thinking and thinks
-when the request continues after `tool_result` blocks; only the generation prompt differs, so the
+when the request continues after `tool_result` blocks (system messages that follow them, with text
+or only an effort, do not end that continuation); only the generation prompt differs, so the
 history and its cached prefix stay the same. It takes no `budget_tokens` or `display`, as in the
 Anthropic API. Enabled Thinking takes
 `budget_tokens >= 1024`, and that budget is passed to Engine. Unlike the Anthropic API,
@@ -1917,7 +1934,8 @@ pages, the 19.2 MiB PTX ISA holds the same 1.2 MiB of text as the 2.3 MiB Runtim
 context. Bytes are already bounded by the request
 body (`--max-request-mib`) and the request's media byte budget (256 MiB at most), which counts a PDF's
 bytes but not its rendered pages (the vision budget bounds those). A request's PDFs may hold at most
-1,000 pages together (`pdf_too_many_pages`), which bounds only the reading before the context check:
+1,000 pages together (`pdf_too_many_pages`; each PDF's page count, cached or not, is checked against the
+pages the request has left before any of its pages is read), which bounds only the reading before the context check:
 about 1 ms a page for the text (0.65-0.98 ms measured on those manuals), 1-2 ms a page for the
 smallest images and 3-6 ms for the largest. PDFium serves one page at a time across the server, in
 arrival order, so concurrent PDF requests take turns by page.
@@ -1951,9 +1969,13 @@ valid ones are dropped; `<cite>` without IDs, and a `</cite>` that closes nothin
 empty tag gives no block; a tag around punctuation alone (a model that writes
 `claim <cite ids="0.1">.</cite>`, as Qwen models without thinking often do) gives its citations to the
 text block before it, which the punctuation ends; a tag still open when the text ends (the output
-limit, a tool call) closes there, and one the end cut part-way is dropped. The model never cites
+limit, a tool call) closes there, and one the end cut part-way is dropped. A tag longer than 512 bytes
+(opening or closing, whitespace included) is text, wherever the stream splits it. The model never cites
 inside its thinking. An assistant text block with citations sent back as history is rendered as the
-cite tag it came from, so the next turn's prompt repeats what the model wrote and keeps the prefix
+cite tag it came from (a `char_location` or `content_block_location` range cites every chunk it overlaps,
+not counting the whitespace between sentences, so a range that stops at a full stop and one that takes the
+space after it agree; a range over whitespace alone, or naming no chunk, leaves the block plain text without
+its citations), so the next turn's prompt repeats what the model wrote and keeps the prefix
 cache (a punctuation tag's block comes back as one tag around the whole block, which differs from
 the generated text from that block on). `output_tokens`
 counts the generated tokens, the tags included; `cited_text` is not generated and costs nothing.
@@ -1989,10 +2011,16 @@ cache keeps serving the conversation, and the first prompt carries none of the d
   with `IGNORECASE`, field by field (a field is one string, so `^` and `$` anchor to a name or a
   description), in linear time: patterns that need backtracking (backreferences, lookaround,
   possessive quantifiers, atomic and conditional groups) are refused as invalid input, as is a
-  pattern over 200 characters or one that expands past 10,000 automaton states. Name matches come
+  pattern over 200 characters or one that expands past 10,000 automaton states. Case folding
+  follows Python's: only A-Z under `(?a)`, and in the default Unicode mode lowercase mappings plus
+  `re`'s extra equivalences (`i`/dotless `ı`, `s`/`ſ`, `σ`/`ς`, `µ`/`μ`, ...), for literals and
+  classes alike. Group names must be Python identifiers and unique, `(?<name>...)` is not Python
+  syntax, and a flag turned on and off in one group (`(?i-i:...)`) or `a` with `u` is refused as
+  Python's `re` refuses it. Name matches come
   first, then other matches, each in declaration order. The BM25 search (k1 1.2, b 0.75) ranks
   tools by word tokens split at non-alphanumerics and lower-to-upper case changes, lowercased, with a
-  final plural `s` removed from words over three characters; name words count twice; queries are
+  final plural `s` removed from words over three characters; name words count twice; fields and
+  queries are normalized to NFC first, so composed and decomposed spellings are one word; queries are
   at most 500 characters. Results are capped by `limit` (1 to 10,000, default 5).
 - **Server-side searches continue the response.** When the model calls a search tool Infernix
   executes (Anthropic's search tools, a hosted Responses `tool_search`), the response does not end:
@@ -2096,7 +2124,11 @@ With `"execution":"client"`, the model sees the client's `description` and `para
 definitions to load; they need not appear in `tools`, and remain callable in later turns. An
 `additional_tools` Item (`role:"developer"`, non-empty `tools`) loads its tools at its own position,
 which renders as a System message there: a template that refuses System messages after the first
-message refuses the request.
+message refuses the request. A tool loaded twice is one tool when the definitions are identical; two
+different definitions of one name, in one Item (`tool_definition_conflict`, naming both `tools[...]`
+positions) or in different Items of the input (`invalid_tool_history`), are refused. A loaded
+definition with `strict:true` keeps its schema numbers exactly or is refused
+(`unsupported_json_schema`), as a strict tool in `tools` is.
 
 `defer_loading:true` needs a `tool_search` tool (`tool_search_required`), and a request declares at
 most one. Hosted `tool_search_call`/`tool_search_output` Items without `call_id` pair in order. A

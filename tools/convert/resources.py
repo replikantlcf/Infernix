@@ -50,8 +50,11 @@ def validate_sampling(value: dict, path: Path) -> None:
         top_k = preset.get("top_k")
         if type(top_k) is not int or not 1 <= top_k <= 20:
             raise ValueError(f"{path}: {mode}.top_k must be an integer in [1,20]")
-        if preset.get("repetition_penalty", 1) != 1:
-            raise ValueError(f"{path}: {mode}.repetition_penalty must be 1 (the sampler has none)")
+        if "repetition_penalty" in preset:
+            # As the runtime: a JSON number (not a boolean) equal to 1.
+            penalty = preset["repetition_penalty"]
+            if isinstance(penalty, bool) or not isinstance(penalty, (int, float)) or penalty != 1:
+                raise ValueError(f"{path}: {mode}.repetition_penalty must be the number 1 (the sampler has none)")
 
 # Must stay byte-identical to kQwenSplitPattern in
 # src/models/qwen3_5/frontend/tokenizer.cpp: the runtime tokenizer validates
@@ -74,7 +77,10 @@ def token_domain(
 ) -> tuple[int, tuple[int, ...]]:
     ids: dict[int, str] = {}
     special: dict[int, bool] = {}
+    spellings: dict[str, int] = {}
 
+    # An added token may restate a vocabulary entry of the same ID and spelling (it marks the entry
+    # special, as the reference tokenizer does); the runtime loader accepts exactly that overlap.
     def add(index: object, content: object) -> None:
         if (
             type(index) is not int
@@ -86,6 +92,10 @@ def token_domain(
             )
         if index in ids and ids[index] != content:
             raise ValueError(f"tokenizer resources disagree about token {index}")
+        if spellings.setdefault(content, index) != index:
+            raise ValueError(
+                f"token spelling {content!r} maps to IDs {spellings[content]} and {index}"
+            )
         ids[index] = content
 
     def add_special(index: int, token: dict) -> None:
@@ -142,12 +152,19 @@ def _normalize_qwen_split(tokenizer: dict) -> bool:
     pattern = split.get("pattern")
     if not isinstance(pattern, dict):
         return False
-    if pattern.get("Regex") == STD_QWEN_SPLIT_PATTERN:
-        return False
-    pattern["Regex"] = STD_QWEN_SPLIT_PATTERN
-    split["behavior"] = "Isolated"
-    split["invert"] = False
-    return True
+    # The runtime (src/text/tokenizer.cpp validate_pipeline) requires the exact regex, behavior "Isolated" (a missing
+    # behavior fails) and invert false (missing is false), all of which its own splitting ignores.
+    changed = False
+    if pattern.get("Regex") != STD_QWEN_SPLIT_PATTERN:
+        pattern["Regex"] = STD_QWEN_SPLIT_PATTERN
+        changed = True
+    if split.get("behavior") != "Isolated":
+        split["behavior"] = "Isolated"
+        changed = True
+    if "invert" in split and split["invert"] is not False:
+        split["invert"] = False
+        changed = True
+    return changed
 
 
 def _normalize_added_decoder(tokenizer: dict, config: dict) -> bool:

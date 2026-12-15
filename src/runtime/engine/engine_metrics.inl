@@ -190,7 +190,12 @@ void EngineCore<Instance>::publish_runtime_stats() {
     }
 
     const Clock::time_point now = Clock::now();
-    RequestMonitor live;
+    // The worker's spare monitor, refilled in place and swapped with the published one (candidates EA-09): both keep
+    // their capacity, so a steady publication allocates nothing.
+    RequestMonitor& live = monitor_spare_;
+    live.requests.clear();
+    live.queued_not_listed         = 0;
+    live.no_progress_seconds       = 0.0;
     live.progress_owner_request_id = scheduler_.progress_owner().value_or(0U);
     const auto describe = [&](const Request& request, RequestMonitorPhase phase, std::optional<std::uint32_t> lane) {
         RequestMonitorEntry out;
@@ -205,7 +210,8 @@ void EngineCore<Instance>::publish_runtime_stats() {
         out.prompt_tokens          = request.prompt_summary.prompt_tokens;
         out.reused_prompt_tokens   = request.admitted_begin ? request.admitted_begin->reused_prompt_tokens : 0U;
         out.computed_prompt_tokens = request.computed_prompt_tokens;
-        out.output_tokens          = request.generated.size();
+        // A completing request's tokens are in its result by now (complete_success).
+        out.output_tokens          = request.final_output_tokens.value_or(request.generated.size());
         out.preemptions            = request.preemption_count;
         out.snapshot_restores      = request.snapshot_restores;
         out.replay_restores        = request.replay_restores;
@@ -294,7 +300,7 @@ void EngineCore<Instance>::publish_runtime_stats() {
     live.no_progress_seconds = snapshot.no_progress_seconds;
     std::lock_guard lock(stats_mutex_);
     published_stats_ = snapshot;
-    published_monitor_  = std::move(live);
+    std::swap(published_monitor_, monitor_spare_);
 }
 
 template <class Instance>

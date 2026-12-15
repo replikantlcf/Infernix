@@ -8363,7 +8363,9 @@ change at merge time.
   (32 MiB tolerance, a second reading before a spill is reported).
 - **Sizing** (`memory_plan`, pure, RT7): §3.2's function with P = 0 (no VMM pool yet); not elastic,
   so the automatic headroom is the warning-only value (1 GiB with a display or unknown, 256 MiB
-  headless) and the graph reserve counts every graph (`graph_bound`). g stays 4 MiB until RM0d.
+  headless) and the graph reserve counts every graph the Program can instantiate (`graph_bound`: since 2026-12-14
+  `reachable_graphs`, the startup capture's shapes and its first-use copy widths, which the capture checks;
+  candidates RX-186). g stays 4 MiB until RM0d.
   The 64 MiB chunk grid of §3.2 arrives with the VMM pool (R2); a single `cudaMalloc` needs none.
 - **Device plan** (`Program::plan_device`): one static function computes every fixed allocation of
   the Program, with the layouts in it (state pool, KV pool and tables, io, verification records and
@@ -8374,7 +8376,10 @@ change at merge time.
   weights are read. Verification buffers hold the widest verification the round policy forms (§19.3.5),
   not lanes x W (candidates VM-02, 2026-11-04): one row of up to W columns, and with pair speculation two
   rows of at most 1 + min(2, drafts) columns, since rounds of three or more rows decode plain. The GDN replay
-  records keep that many rows (2, else 1) of W columns a layer, the PLE and QSA records and the acceptance
+  records keep that many columns a layer (in rows of W; candidates RX-187, 2026-12-14: rows were kept of W columns
+  each, though the widest window and the most rows never run together), a width w laid out at min(rows,
+  columns / w) rows a layer (`replay_rows`, which the verification, its fold, a tree's promoted path and the
+  commit share), the PLE and QSA records and the acceptance
   workspace that many columns and rows, and the logits max(lanes, those columns); `verify_view` and the logit
   views refuse a wider round.
 - **Startup order.** `construct_qwen4`: RAM ledger, then the VRAM pre-check (dense bytes from

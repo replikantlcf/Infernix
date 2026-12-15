@@ -367,7 +367,7 @@ of them 0, and the draws again went to one end of the support. The weights now c
 best candidate's |logit| / T reaches 2^16, so such rows' draws change; below 2^16 (every temperature of 0.001 or more
 with logits within +-65, for instance) the arithmetic and the bits are unchanged. The whole-vocabulary draw (`full_vocabulary`) is not on this route: Inkling 2's lossless requests
 keep the 20-candidate cap (`samples_full_vocabulary`), so its own tiny-temperature fix (RX-09, 2026-12-13: keys centred
-on the row's largest value once the winning key reaches 2^16) changes no lossless bits. **One penalty rule, the owner's call of 2026-12-13 (CU-03):** the Qwen
+on the row's largest value once the winning key reaches 2^16) changes no lossless bits. **A third sampling fix, 2026-12-14 (RX-176, same rule):** a capped support whose last weights underflow to 0 (tied candidates with one far below them) normalised to a sum just under 1, and a draw above that sum fell through the inverse CDF to the zero-weight entry; the support now ends at its last entry with mass, so those rare draws take that entry instead, and every other row keeps its support and bits. **A drafting fix, 2026-12-14 (RX-191, same rule):** the DFlash2 selector's parallel scan could draw an interior rank whose q is 0 (its prefix rounded past the uniform); it now draws only ranks with mass, so a sampled request that met that draw drafts another token there and its output can change (the verifier had rejected the zero-q draft). **One penalty rule, the owner's call of 2026-12-13 (CU-03):** the Qwen
 families counted forced tokens (a thinking budget's close, inserted control) toward the presence and frequency
 penalties; like Inkling 2 they now count only the tokens the sampler chose, live and in a resumed request's
 rebuilt counts. A request whose penalties are non-zero (the registered presets' presence penalty 1.5 included:
@@ -505,7 +505,9 @@ the artifact and the declared steps, so a reference survives rebuilds like `--lo
   roundings.
 - Reference conformance: the route's whole FP32 logits at chosen positions
   (`infernix-certify capture`) equal, bit for bit, the publisher's transformers code evaluated in exact
-  arithmetic with each operation rounded to its dtype (`tools/quality/shadow`). A mismatch is localized
+  arithmetic with each operation rounded to its dtype (`tools/quality/shadow`). Only a comparison of every
+  captured sequence stands for it: the certificate requires the result's `"complete": true`, so a partial
+  `--sequences` run, or a result written before the shadow recorded its coverage, fails G1. A mismatch is localized
   by `python -m tools.quality.shadow.bisect`: with `INFERNIX_LOSSLESS_DUMP_DIR` set the engine writes the
   BF16 residual stream after the embedding, each layer's mixer and each layer, and the tool compares every
   checkpoint with the publisher's code on the first tokens of the same sequence; the first checkpoint
@@ -533,7 +535,9 @@ dtypes, off by at most one unit in the last place at every rounding and by nothi
 from the route is the model's own sensitivity to rounding, the noise floor of every route measured against it.
 `infernix_lossless_linear_test` checks it against the exact oracle: every output one of its exact
 value's two neighbours, as often away from zero as the discarded fractions predict, the same bits for
-one seed. Inkling 2's operations (2026-11-29, `LosslessNoiseUnit::Inkling2`) take it at every rounding of
+one seed. The setting is device state shared by the process's lossless Engines on that device: while one holds it,
+an Engine of another setting is refused before it changes anything (certify runs each capture in its own process).
+Inkling 2's operations (2026-11-29, `LosslessNoiseUnit::Inkling2`) take it at every rounding of
 `lossless_inkling2.cu` (its binary32 and BF16 roundings through `noise_scalar.cuh`): a product's, a sum's and a
 BF16 rounding's residual exact in binary64, a quotient's the exact remainder over the divisor, a root's and a
 function's from their binary64 or double-double values (`cr_tanh`'s two short cuts, below 2^-13 and beyond 9.1,

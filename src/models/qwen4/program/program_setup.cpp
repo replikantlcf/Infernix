@@ -235,8 +235,11 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     // (verify_columns columns), the round's I32 arrays.
     if (W > 1) {
         LayoutBuilder records_builder;
+        // GDN replay records hold the verification's simultaneous columns (verify_columns, in rows of the widest W),
+        // not verify_rows rows of W: the widest window and the most rows never run together (candidates RX-187). A
+        // width's layer stride is replay_rows(width).
         d.records       = plan_gdn_replay_records(records_builder, {.layers          = dim(c.gdn_layers),
-                                                                    .record_capacity = d.verify_rows,
+                                                                    .record_capacity = (d.verify_columns + W - 1) / W,
                                                                     .width           = W,
                                                                     .conv_channels   = dim(c.gdn.conv_channels()),
                                                                     .qk_heads        = dim(c.gdn.key_heads),
@@ -433,6 +436,15 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
                                         : 0;
     b.kv           = d.kv_elastic || d.kv_floor_pages != 0 ? b.kv_mapped : part(d.kv);
     b.kv_max       = d.kv_floor_pages != 0 ? kv_mapped_bytes(d, d.kv_pages) : d.kv;
+    if (d.kv_elastic || d.kv_floor_pages != 0) {
+        // The mapped pages' whole chunks (kv_chunks): each plane and the block tables round up by under two chunks,
+        // while a page more adds every plane's page bytes, so a context that fits lies within this many pages of
+        // the edge a bisection of the fitting contexts stops at.
+        std::uint64_t page_bytes = 0;
+        for (const auto& plane : d.pool.planes) { page_bytes += plane.storage.region.bytes / d.pool.spec.page_group_count; }
+        const std::uint64_t rounding = 2 * (d.pool.planes.size() + 1) * kKvChunkBytes;
+        b.kv_settle_pages = static_cast<std::uint32_t>((rounding + page_bytes - 1) / std::max<std::uint64_t>(page_bytes, 1)) + 1;
+    }
     b.workspace = part(d.work);
     b.staging   = part(d.staging);
     const std::uint64_t mtp_column = d.mtp ? d.mtp_column_bytes * lanes : 0;
@@ -464,18 +476,9 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     b.expert_tier_stream_slots = o.prefill_stream && o.expert_cache ? kStreamReadSlots : 0;
     b.expert_frame_bytes   = o.resident_experts ? 0U : d.frame_bytes;
     b.max_frames           = o.resident_experts ? 0U : ExpertResidency::max_frames(expert_layout(c));
-    // Captured widths are the chains' (chain_width): a tree round's commit is its accepted path's one-row round,
-    // at most the chain's width, and its forward has graphs of its own (tree_graph, counted below).
-    const auto captured    = static_cast<std::uint32_t>(d.chain_width);
-    b.graph_bound          = graph_bound(o.max_concurrency, captured,
-                                         static_cast<std::uint32_t>(d.mtp_k), o.sampled_mtp_drafts && d.mtp,
-                                         static_cast<std::uint32_t>(d.dflash_k));
-    // screened-lm-head's rounds keep their own decode and verification graphs.
-    if (o.screened_lm_head) { b.graph_bound += o.max_concurrency * (captured + 1U); }
-    // A commit graph per batch size and width of the speculative rounds (commit_verified).
-    if (captured > 1) { b.graph_bound += o.max_concurrency * captured; }
-    // On resident experts a tree option's forwards by shape (tree_graph); offloaded experts run them eagerly.
-    if (d.tree_paths >= 2 && o.resident_experts) { b.graph_bound += tree_shapes(d.tree_paths, d.max_width, o.screened_lm_head); }
+    // The CUDA graphs the Program can instantiate (reachable_graphs); the lossless route and a scoring Program run
+    // their calls eagerly and capture none.
+    b.graph_bound = c.lossless || o.causal_scoring ? 0U : reachable_graphs(o, d, d.lanes);
     return d;
 }
 

@@ -2,7 +2,9 @@
 
 python -I tools/launcher/launcher_check.py --launcher <infernix-launcher> --fake <infernix_launcher_fake_serve>
     --models <dir> [--groups features,watchdog,windowless,autoload,cutoff,ablation,attach]
-Runs on Windows and Linux. <dir> holds at least one supported artifact (only its header is read;
+Runs on Windows and Linux. An unknown or empty --groups is refused, the port must be free (the harness starts its own
+launcher and never tests one already listening), and a run in which no check ran (only `windowless` selected off
+Windows) fails. <dir> holds at least one supported artifact (only its header is read;
 nothing in it is changed). The groups configure its first Qwen3.8-27B, for which every check was written, else
 its first supported model, on which a check of an option that model does not take is skipped by name. Each group starts its own launcher with its memory and logs in a fresh
 folder. Every folder a run makes is under one temporary folder (printed), removed at the end unless --keep; a
@@ -154,6 +156,9 @@ class Launcher:
         self.out = None
 
     def start(self) -> None:
+        # The tests change launcher settings: they must reach the launcher this starts, never one already listening.
+        if self._listening():
+            raise RuntimeError(f"port {self.port} is already in use: not starting (and not testing) another launcher")
         kwargs = {}
         if WINDOWS and self.windowless:
             kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
@@ -170,8 +175,17 @@ class Launcher:
         self.proc = subprocess.Popen([str(self.exe), "--port", str(self.port), "--data-dir", str(self.data),
                                       "--serve", str(self.fake), "--no-browser", *self.extra],
                                      stdin=subprocess.DEVNULL, stdout=self.out, stderr=subprocess.STDOUT, **kwargs)
-        if not wait_for(lambda: self._healthy(), 20, 0.1):
+        # Healthy only counts while the child is alive: with the port free beforehand, its answer is the child's.
+        if not wait_for(lambda: self.proc.poll() is not None or self._healthy(), 20, 0.1):
             raise RuntimeError("the launcher did not start")
+        if self.proc.poll() is not None:
+            raise RuntimeError(f"the launcher exited with {self.proc.returncode} before it served (see "
+                               f"{self.data / 'launcher-console.log'})")
+
+    def _listening(self) -> bool:
+        with socket.socket() as probe:
+            probe.settimeout(2)
+            return probe.connect_ex(("127.0.0.1", self.port)) == 0
 
     def _healthy(self) -> bool:
         try:
@@ -751,6 +765,15 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         last = activity(port)[-1]
         check("a model route sends claude-* to its configuration", status == 200 and last["routed_by"] == "route" and
               last["model_key"] == named_id, str(last)[:160])
+        # A route to a configuration that was deleted is skipped: the next matching route serves the name.
+        call(port, "PUT", "/launcher/api/settings", {"model_routes": [{"pattern": "claude-*", "target": "gone@00000001"},
+                                                                      {"pattern": "claude-*", "target": named_id}]})
+        status, _ = call(port, "POST", "/v1/chat/completions", chat("claude-sonnet-4-5", 8))
+        served += status == 200
+        last = activity(port)[-1]
+        check("a route to a deleted configuration is skipped for the next matching route",
+              status == 200 and last["routed_by"] == "route" and last["model_key"] == named_id, str(last)[:160])
+        call(port, "PUT", "/launcher/api/settings", {"model_routes": [{"pattern": "claude-*", "target": named_id}]})
         status, _ = call(port, "POST", "/v1/chat/completions", chat("gpt-4o", 8))
         served += status == 200
         last = activity(port)[-1]
@@ -860,8 +883,29 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         listed = [c["id"] for c in call(port, "GET", "/launcher/api/chats")[1]]
         stored = call(port, "GET", "/launcher/api/chats/check-1")[1]
         check("a chat is stored and listed", status == 200 and "check-1" in listed and stored["messages"][0]["content"] == "Hi")
+        check("...at revision 1", stored.get("revision") == 1 and
+              next(c for c in call(port, "GET", "/launcher/api/chats")[1] if c["id"] == "check-1")["revision"] == 1)
+        # A save made from an older copy is refused; a rename changes only the title.
+        second = dict(stored, messages=stored["messages"] + [dict(stored["messages"][0], id="m2", content="More")])
+        status, saved = call(port, "PUT", "/launcher/api/chats/check-1", second)
+        check("a save of the stored revision is stored, one revision on", status == 200 and saved.get("revision") == 2,
+              str(saved)[:160])
+        status, refused = call(port, "PUT", "/launcher/api/chats/check-1", dict(stored, title="older copy"))
+        check("a save made from an older revision is refused (409 chat_changed)",
+              status == 409 and ((refused or {}).get("error") or {}).get("code") == "chat_changed", f"{status} {refused}")
+        status, renamed = call(port, "POST", "/launcher/api/chats/check-1/rename", {"title": "Renamed"})
+        now_stored = call(port, "GET", "/launcher/api/chats/check-1")[1]
+        check("a rename keeps the stored turns", status == 200 and renamed.get("revision") == 3 and
+              now_stored["title"] == "Renamed" and len(now_stored["messages"]) == 2, f"{status} {now_stored}"[:200])
+        check("renaming a chat that is not stored is a 404",
+              call(port, "POST", "/launcher/api/chats/check-none/rename", {"title": "x"})[0] == 404)
+        status, rejected = call(port, "PUT", "/launcher/api/chats/check-1", dict(now_stored, title=None))
+        check("a save with a title that is not text is refused and changes nothing",
+              status == 400 and call(port, "GET", "/launcher/api/chats/check-1")[1]["title"] == "Renamed" and
+              "check-1" in [c["id"] for c in call(port, "GET", "/launcher/api/chats")[1]], f"{status} {rejected}")
         call(port, "DELETE", "/launcher/api/chats/check-1")
         check("...and deleted", call(port, "GET", "/launcher/api/chats/check-1")[0] == 404)
+        check("deleting a chat that is not there succeeds", call(port, "DELETE", "/launcher/api/chats/check-1")[0] == 200)
 
     with section("A configuration's idle unload"):
         # A configuration's idle unload (1 minute; the global setting is off).
@@ -1470,7 +1514,7 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
         found = (s or {}).get("python", {}).get("found") or {}
         check("ablation: the Python chosen on the page is the one used",
               status == 200 and found.get("version", "").startswith(f"{sys.version_info[0]}.{sys.version_info[1]}."),
-              str(found))
+              f"{status} {found or (s or {}).get('python', {}).get('tried') or s}")
         status, body = start("early", 10)
         check("ablation: a run before Set up is refused", status == 400 and "packages" in json.dumps(body), str(body))
         call(port, "POST", f"{api}/setup", {})
@@ -1725,8 +1769,23 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
         check("ablation: an orderly stop", code == 0, str(code))
 
 
-def run_groups(options: argparse.Namespace) -> None:
-    groups = [g.strip() for g in options.groups.split(",") if g.strip()]
+GROUPS = ("features", "watchdog", "windowless", "autoload", "cutoff", "ablation", "attach")
+
+
+def selected_groups(text: str) -> list[str]:
+    """The groups --groups names, or an argument error for an unknown name or an empty selection."""
+    groups = [g.strip() for g in text.split(",") if g.strip()]
+    unknown = [g for g in groups if g not in GROUPS]
+    if unknown:
+        raise SystemExit(f"launcher_check.py: unknown group(s) {', '.join(unknown)}; the groups are {', '.join(GROUPS)}")
+    if not groups:
+        raise SystemExit(f"launcher_check.py: no group selected; the groups are {', '.join(GROUPS)}")
+    return groups
+
+
+def run_groups(options: argparse.Namespace, groups: list[str]) -> None:
+    if "windowless" in groups and not WINDOWS:
+        skip("windowless", "runs on Windows only")
     if "features" in groups:
         run_group("features", options, {"load_timeout_s": 60, "drain_timeout_s": 5, "stop_timeout_s": 10}, features)
     if "watchdog" in groups:
@@ -1755,14 +1814,15 @@ def main() -> int:
     parser.add_argument("--fake", required=True)
     parser.add_argument("--models", required=True)
     parser.add_argument("--port", type=int, default=1238)
-    parser.add_argument("--groups", default="features,watchdog,windowless,autoload,cutoff,ablation,attach")
+    parser.add_argument("--groups", default=",".join(GROUPS))
     parser.add_argument("--skip-ram", action="store_true")
     parser.add_argument("--keep", action="store_true", help="keep the run's temporary folder")
     options = parser.parse_args()
+    groups = selected_groups(options.groups)   # before anything is created or started
     run_root = Path(tempfile.mkdtemp(prefix="infernix-launcher-check-"))
     log(f"temporary folder {run_root}")
     try:
-        run_groups(options)
+        run_groups(options, groups)
     finally:
         if options.keep:
             log(f"kept {run_root}")
@@ -1775,6 +1835,9 @@ def main() -> int:
         log(f"  FAILED {name}: {detail}")
     for name, reason in skipped:
         log(f"  SKIPPED {name}: {reason}")
+    if not [r for r in results if not r[0].startswith("the run's temporary folder")]:
+        log(f"nothing ran for --groups {options.groups}: that is not a pass")
+        return 1
     return 1 if failed else 0
 
 
