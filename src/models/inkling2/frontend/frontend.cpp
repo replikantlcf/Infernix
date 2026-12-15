@@ -302,7 +302,9 @@ struct Frontend::Impl {
         std::vector<std::int32_t> out;
         for (const OwnedMedia* item : media) {
             check_control(control, "image geometry");
-            const MediaGeometry g = image_geometry(*item);
+            const MediaGeometry g = image_geometry(
+                *item, control == nullptr ? std::function<void()>{}
+                                          : std::function<void()>([control] { check_control(control, "image geometry"); }));
             const ImageCells c    = image_cells(g.width, g.height, *vision, max_cells, item->image_max_long_side);
             if (c.over_budget && item->image_resize_policy == ImageResizePolicy::RejectOversized) {
                 throw RequestError(RequestErrorKind::MediaBudgetExceeded,
@@ -652,7 +654,11 @@ std::uint32_t Frontend::thinking_close_tokens() const noexcept {
 }
 
 ChatTokens Frontend::tokenize_chat(PromptInput input) const {
-    Rendered rendered = render(input, std::numeric_limits<std::size_t>::max());
+    // A text chat's ids (Engine::tokenize_chat, as Qwen's frontend): an image's placeholder is not a token stream
+    // without its patches, so media is refused rather than expanded from geometry.
+    std::vector<const OwnedMedia*> media;
+    Rendered rendered = impl_->render(input, std::numeric_limits<std::size_t>::max(), media);
+    if (!media.empty()) { throw std::invalid_argument("tokenize_chat renders text chats"); }
     ChatTokens out;
     out.generated.resize(rendered.ids.size(), 0);
     bool inside = false;
@@ -661,6 +667,12 @@ ChatTokens Frontend::tokenize_chat(PromptInput input) const {
         if (id == impl_->markers.message_model) { inside = true; }
         out.generated[i] = inside ? 1 : 0;
         if (id == impl_->markers.end_of_turn) { inside = false; }
+    }
+    // PromptOptions::open_answer: the rendered answer opener (<|message_model|><|content_text|>) is prompt text, the
+    // reply's first token follows it.
+    if (input.options.open_answer && out.generated.size() >= 2) {
+        out.generated[out.generated.size() - 1] = 0;
+        out.generated[out.generated.size() - 2] = 0;
     }
     out.ids = std::move(rendered.ids);
     return out;

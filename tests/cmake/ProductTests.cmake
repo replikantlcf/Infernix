@@ -55,6 +55,12 @@ infernix_add_test(infernix_cli_options_test CPU NEEDS_SOURCE_DIR
 
 target_include_directories(infernix_cli_options_test PRIVATE ${PROJECT_SOURCE_DIR}/apps/cli)
 
+infernix_add_test(infernix_cli_answer_sink_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_cli_answer_sink.cpp"
+  LIBRARIES infernix_core)
+
+target_include_directories(infernix_cli_answer_sink_test PRIVATE ${PROJECT_SOURCE_DIR}/apps/cli)
+
 infernix_add_test(infernix_openai_schema_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_openai_schema.cpp"
   LIBRARIES infernix_serve)
@@ -106,6 +112,11 @@ infernix_add_test(infernix_tool_loop_guard_test CPU
 infernix_add_test(infernix_inkling2_options_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_inkling2_options.cpp"
   LIBRARIES infernix_serve infernix_engine infernix_core)
+
+# Inkling 2's binding capacity judgement: a resume that fits the pool alone stays eligible (CPU only).
+infernix_add_test(infernix_inkling2_binding_capacity_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_inkling2_binding_capacity.cpp"
+  LIBRARIES infernix_engine infernix_core)
 
 # Every launch option's accept / refuse outcome on every model kind, against its golden (CU-04).
 infernix_add_test(infernix_option_matrix_test CPU
@@ -203,6 +214,12 @@ infernix_add_test(infernix_http_reasoning_restore_test CPU
 # idle live rates (CPU only).
 infernix_add_test(infernix_http_server_reporting_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_server_reporting.cpp"
+  LIBRARIES infernix_serve infernix_product_logging)
+
+# HttpServer::listen()'s result for a stop before listen entered, a stop while serving and a socket that never listened
+# (RX-357).
+infernix_add_test(infernix_http_server_stop_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_server_stop.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
 # A --causal-scoring server's routes over loopback HTTP: generation refused (generation_not_enabled), /v1/score

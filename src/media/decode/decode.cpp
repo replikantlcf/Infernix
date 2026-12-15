@@ -107,61 +107,66 @@ ImageInfo raw_rgb_info(std::span<const std::uint8_t> bytes, std::uint64_t max_de
     return ImageInfo{.width = static_cast<int>(width), .height = static_cast<int>(height)};
 }
 
+// The Orientation (1..8, 1 when absent or invalid) of IFD0 in a TIFF stream (the payload of a JPEG's Exif APP1 after
+// "Exif\0\0", or of a PNG's eXIf chunk).
+int tiff_orientation(std::span<const std::uint8_t> tiff) {
+    if (tiff.size() < 8) { return 1; }
+    const bool little = tiff[0] == 'I' && tiff[1] == 'I';
+    const bool big    = tiff[0] == 'M' && tiff[1] == 'M';
+    if (!little && !big) { return 1; }
+    auto u16 = [&](std::size_t offset) -> std::uint16_t {
+        if (offset + 2 > tiff.size()) { return 0; }
+        return little ? static_cast<std::uint16_t>(tiff[offset] | tiff[offset + 1] << 8U)
+                      : static_cast<std::uint16_t>(tiff[offset] << 8U | tiff[offset + 1]);
+    };
+    auto u32 = [&](std::size_t offset) -> std::uint32_t {
+        if (offset + 4 > tiff.size()) { return 0; }
+        if (little) {
+            return static_cast<std::uint32_t>(tiff[offset]) | static_cast<std::uint32_t>(tiff[offset + 1]) << 8U |
+                   static_cast<std::uint32_t>(tiff[offset + 2]) << 16U |
+                   static_cast<std::uint32_t>(tiff[offset + 3]) << 24U;
+        }
+        return static_cast<std::uint32_t>(tiff[offset]) << 24U | static_cast<std::uint32_t>(tiff[offset + 1]) << 16U |
+               static_cast<std::uint32_t>(tiff[offset + 2]) << 8U | static_cast<std::uint32_t>(tiff[offset + 3]);
+    };
+    if (u16(2) != 42) { return 1; }
+    const std::size_t ifd = u32(4);
+    if (ifd + 2 > tiff.size()) { return 1; }
+    const std::uint16_t count = u16(ifd);
+    for (std::uint16_t i = 0; i < count; ++i) {
+        const std::size_t entry = ifd + 2 + static_cast<std::size_t>(i) * 12;
+        if (entry + 12 > tiff.size()) { return 1; }
+        if (u16(entry) == 0x0112 && u16(entry + 2) == 3 && u32(entry + 4) == 1) {
+            const int orientation = u16(entry + 8);
+            return orientation >= 1 && orientation <= 8 ? orientation : 1;
+        }
+    }
+    return 1;
+}
+
+// The EXIF orientation of a still JPEG or PNG, 1 for other input or none.
 int exif_orientation(std::span<const std::uint8_t> bytes) {
+    if (is_png(bytes)) { return tiff_orientation(png_exif_payload(bytes)); }
     constexpr std::size_t limit = 1ULL << 20;
     bytes                       = bytes.first(std::min(limit, bytes.size()));
     if (bytes.size() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8) { return 1; }
-    auto be16 = [&](std::size_t offset) {
-        return static_cast<std::uint16_t>((bytes[offset] << 8U) | bytes[offset + 1]);
-    };
-    std::size_t marker = 2;
-    while (marker + 4 <= bytes.size()) {
-        if (bytes[marker] != 0xff) { break; }
-        const std::uint8_t kind = bytes[marker + 1];
+    std::size_t position = 2;
+    while (position < bytes.size()) {
+        if (bytes[position] != 0xff) { break; }
+        // Any number of 0xff fill bytes may precede a marker's kind byte.
+        while (position < bytes.size() && bytes[position] == 0xff) { ++position; }
+        if (position >= bytes.size()) { break; }
+        const std::uint8_t kind = bytes[position++];
         if (kind == 0xda || kind == 0xd9) { break; }
-        const std::uint16_t length = be16(marker + 2);
-        if (length < 2 || marker + 2 + length > bytes.size()) { break; }
-        const std::size_t payload      = marker + 4;
-        const std::size_t payload_size = length - 2;
-        if (kind == 0xe1 && payload_size >= 14 &&
-            std::memcmp(bytes.data() + payload, "Exif\0\0", 6) == 0) {
-            const std::size_t tiff = payload + 6;
-            const bool little      = bytes[tiff] == 'I' && bytes[tiff + 1] == 'I';
-            const bool big         = bytes[tiff] == 'M' && bytes[tiff + 1] == 'M';
-            if (!little && !big) { return 1; }
-            auto u16 = [&](std::size_t offset) -> std::uint16_t {
-                if (offset + 2 > bytes.size()) { return 0; }
-                return little ? static_cast<std::uint16_t>(bytes[offset] | bytes[offset + 1] << 8U)
-                              : static_cast<std::uint16_t>(bytes[offset] << 8U | bytes[offset + 1]);
-            };
-            auto u32 = [&](std::size_t offset) -> std::uint32_t {
-                if (offset + 4 > bytes.size()) { return 0; }
-                if (little) {
-                    return static_cast<std::uint32_t>(bytes[offset]) |
-                           static_cast<std::uint32_t>(bytes[offset + 1]) << 8U |
-                           static_cast<std::uint32_t>(bytes[offset + 2]) << 16U |
-                           static_cast<std::uint32_t>(bytes[offset + 3]) << 24U;
-                }
-                return static_cast<std::uint32_t>(bytes[offset]) << 24U |
-                       static_cast<std::uint32_t>(bytes[offset + 1]) << 16U |
-                       static_cast<std::uint32_t>(bytes[offset + 2]) << 8U |
-                       static_cast<std::uint32_t>(bytes[offset + 3]);
-            };
-            if (u16(tiff + 2) != 42) { return 1; }
-            const std::size_t ifd = tiff + u32(tiff + 4);
-            if (ifd + 2 > bytes.size()) { return 1; }
-            const std::uint16_t count = u16(ifd);
-            for (std::uint16_t i = 0; i < count; ++i) {
-                const std::size_t entry = ifd + 2 + static_cast<std::size_t>(i) * 12;
-                if (entry + 12 > bytes.size()) { return 1; }
-                if (u16(entry) == 0x0112 && u16(entry + 2) == 3 && u32(entry + 4) == 1) {
-                    const int orientation = u16(entry + 8);
-                    return orientation >= 1 && orientation <= 8 ? orientation : 1;
-                }
-            }
-            return 1;
+        if (kind == 0x01 || (kind >= 0xd0 && kind <= 0xd7)) { continue; } // markers without a length
+        if (position + 2 > bytes.size()) { break; }
+        const std::size_t length = static_cast<std::size_t>(bytes[position] << 8U | bytes[position + 1]);
+        if (length < 2 || position + length > bytes.size()) { break; }
+        const auto payload = bytes.subspan(position + 2, length - 2);
+        if (kind == 0xe1 && payload.size() >= 6 && std::memcmp(payload.data(), "Exif\0\0", 6) == 0) {
+            return tiff_orientation(payload.subspan(6));
         }
-        marker += 2 + length;
+        position += length;
     }
     return 1;
 }
@@ -689,6 +694,12 @@ int orientation_of(const AVStream* stream) {
     return reflected ? kReflection[quarter] : kRotation[quarter];
 }
 
+// A still image's orientation on the FFmpeg path: a PNG's from its eXIf chunk (FFmpeg reports it on the decoded frame,
+// not the stream, or not at all in older releases; candidates RX-371), any other format's from its stream.
+int still_orientation(std::span<const std::uint8_t> bytes, const Decoder& decoder) {
+    return is_png(bytes) ? tiff_orientation(png_exif_payload(bytes)) : orientation_of(decoder.stream());
+}
+
 double fps_of(const AVStream* stream) {
     double fps = av_q2d(stream->avg_frame_rate);
     if (!(fps > 0.0) || !std::isfinite(fps)) { fps = av_q2d(stream->r_frame_rate); }
@@ -752,7 +763,11 @@ struct VideoPlan {
 
 void plan_indices(VideoPlan& plan, const Policy& policy) {
     plan.indices = sample_indices(plan.total_frames, plan.fps, plan.target_fps, plan.min_frames, plan.max_frames);
-    if (plan.coded_pixels != 0 && plan.indices.size() > policy.max_decoded_video_pixels / plan.coded_pixels) {
+    // The coded area is a lower bound of the displayed one, so a stored or counted frame count is refused here before
+    // any decoding. An estimated count is not: a variable-rate clip's exceeds its real one, and the scan holds the
+    // frames it retains to the limit (candidates RX-422).
+    if (!plan.estimated && plan.coded_pixels != 0 &&
+        plan.indices.size() > policy.max_decoded_video_pixels / plan.coded_pixels) {
         throw Error(ErrorKind::BudgetExceeded, "sampled source video pixels exceed processor limit");
     }
     plan.minimum_frames = std::min(plan.min_frames, plan.total_frames);
@@ -814,6 +829,7 @@ VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, V
     std::uint64_t retained_pixels = 0;
     std::int64_t origin           = AV_NOPTS_VALUE;
     bool real_times               = true;
+    bool over_budget              = false;
     std::vector<double> times;
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }
@@ -829,8 +845,14 @@ VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, V
                 static_cast<std::uint64_t>(info.width) * static_cast<std::uint64_t>(info.height);
             if (retained_pixels > policy.max_decoded_video_pixels ||
                 pixels > policy.max_decoded_video_pixels - retained_pixels) {
-                throw Error(ErrorKind::BudgetExceeded,
-                            "sampled source video pixels exceed processor limit");
+                if (!plan.estimated) {
+                    throw Error(ErrorKind::BudgetExceeded,
+                                "sampled source video pixels exceed processor limit");
+                }
+                // An estimated plan may sample more frames than the stream has: stop retaining and count on, so the
+                // replan on the real count decides (candidates RX-422).
+                over_budget = true;
+                return true;
             }
             retained_pixels += pixels;
             if (wanted == 0) { scan.first_frame = info; }
@@ -848,6 +870,9 @@ VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, V
     scan.reached_end = wanted != plan.indices.size();
     // An estimated count the stream fell short of is replanned by scan_video, not judged here.
     if (plan.estimated && scan.reached_end && scan.decoded_frames < plan.total_frames) { return scan; }
+    if (over_budget) {
+        throw Error(ErrorKind::BudgetExceeded, "sampled source video pixels exceed processor limit");
+    }
     if (wanted < static_cast<std::size_t>(plan.minimum_frames)) {
         throw_invalid_media("video decoder produced fewer than the minimum sampled frames");
     }
@@ -982,7 +1007,9 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
     refuse_unsupported_animated_webp(bytes);
 #ifdef INFERNIX_MEDIA_NATIVE_PNG
     if (is_png(bytes)) {
-        return png_image_info(bytes, policy.max_decoded_pixels);
+        ImageInfo result = png_image_info(bytes, policy.max_decoded_pixels, policy.checkpoint);
+        if (exif_orientation(bytes) >= 5) { std::swap(result.width, result.height); }
+        return result;
     }
 #endif
     if (is_jpeg(bytes)) {
@@ -991,7 +1018,7 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
         return result;
     }
     Decoder decoder(bytes, policy.max_decoded_pixels);
-    const int orientation = orientation_of(decoder.stream());
+    const int orientation = still_orientation(bytes, decoder);
     ImageInfo result;
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }
@@ -1041,7 +1068,8 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
     // native path decodes png directly so those builds accept png images too.
 #ifdef INFERNIX_MEDIA_NATIVE_PNG
     if (is_png(bytes)) {
-        return decode_png(bytes, policy.max_decoded_pixels, policy.keep_alpha);
+        return apply_orientation(decode_png(bytes, policy.max_decoded_pixels, policy.keep_alpha, policy.checkpoint),
+                                 exif_orientation(bytes));
     }
 #endif
     // JPEG through libjpeg with Pillow's settings, so the pixels equal the reference processors';
@@ -1050,7 +1078,7 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
         return apply_orientation(decode_jpeg(bytes, policy), exif_orientation(bytes));
     }
     Decoder decoder(bytes, policy.max_decoded_pixels);
-    const int orientation = orientation_of(decoder.stream());
+    const int orientation = still_orientation(bytes, decoder);
     Image result;
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }

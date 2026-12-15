@@ -24,6 +24,14 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#    define WIN32_LEAN_AND_MEAN
+#    define NOMINMAX
+#    include <windows.h>
+#    undef near // the header's legacy macros collide with the test's names
+#    undef far
+#endif
+
 #ifndef INFERNIX_SOURCE_DIR
 #    define INFERNIX_SOURCE_DIR "."
 #endif
@@ -568,6 +576,91 @@ void test_lending() {
     check(threw, "a frame is given back only while lent");
 }
 
+// RX-350: the steps after CacheController::lend (the tier's reports, the queue pins, the moves and table upload, the
+// writer fences) leave the run accounted for whichever one throws. A device model applies the controller's commands as
+// the residency does: after a failure in the pins, the settle or the fences the run is back in the cache and no table
+// entry points into a frame another expert could take; a failure while the tier hears the victims also returns the
+// run but marks the lender unrecoverable; a settle that cannot be retried keeps the run lent and marks it too.
+void test_lend_step_faults() {
+    constexpr std::uint32_t kKeys = 64, kFrames = 8, kFirst = 5, kCount = 3;
+    enum class Fault { kNone, kReport, kPins, kSettleOnce, kSettleAlways, kFence };
+    for (const Fault fault : {Fault::kNone, Fault::kReport, Fault::kPins, Fault::kSettleOnce, Fault::kSettleAlways, Fault::kFence}) {
+        const std::string name = "lend fault " + std::to_string(static_cast<int>(fault)) + ": ";
+        CacheController cache(kKeys, kFrames, 0, 1);
+        std::vector<CacheController::Command> cmds;
+        std::vector<std::uint32_t> device(kKeys, ~0U); // the device table: the frame each key reads
+        const auto apply_to_device = [&] {
+            for (const auto& c : cmds) {
+                if (c.kind == CacheController::Command::Kind::kCopy || c.kind == CacheController::Command::Kind::kRelocate) {
+                    device[c.key] = c.frame;
+                }
+                if (c.kind == CacheController::Command::Kind::kWriteEntry &&
+                    ResidencyEntry::decode(c.word).state == ResidencyState::kAbsent) {
+                    device[c.key] = ~0U;
+                }
+            }
+        };
+        std::uint64_t round = 0;
+        for (std::uint32_t k = 0; k < kFrames; ++k) {
+            for (std::uint32_t use = 0; use <= k; ++use) {
+                const std::uint32_t group[] = {k};
+                cache.on_route(group, ++round, cmds);
+                cache.on_quiescent(cmds);
+                apply_to_device();
+                cmds.clear();
+            }
+        }
+        cache.lend(kFirst, kCount, cmds);
+        int settles = 0;
+        LendSteps steps;
+        steps.report = [&] {
+            if (fault == Fault::kReport) { throw std::runtime_error("the read agent has stopped"); }
+        };
+        steps.pins = [&] {
+            if (fault == Fault::kPins) { throw std::runtime_error("queue pin"); }
+        };
+        steps.settle = [&] {
+            ++settles;
+            if (fault == Fault::kSettleAlways || (fault == Fault::kSettleOnce && settles == 1)) {
+                throw std::runtime_error("table upload");
+            }
+            apply_to_device();
+        };
+        steps.fence = [&] {
+            if (fault == Fault::kFence) { throw std::runtime_error("writer fence"); }
+        };
+        steps.give_back = [&] {
+            cmds.clear();
+            cache.give_back(kFirst, kCount, cmds);
+            apply_to_device();
+        };
+        bool unrecoverable = true;
+        bool threw         = false;
+        try {
+            run_lend_steps(steps, unrecoverable);
+        } catch (const std::runtime_error&) { threw = true; }
+        if (fault == Fault::kNone) {
+            check(!threw && !unrecoverable && cache.loaned_frames() == kCount, name + "the lend completes and the run stays lent");
+            continue;
+        }
+        check(threw, name + "the original exception reaches the caller");
+        const bool returned = fault != Fault::kSettleAlways;
+        check(cache.loaned_frames() == (returned ? 0U : kCount),
+              name + (returned ? "the run is back in the cache" : "the run stays lent (its table is not settled)"));
+        check(unrecoverable == (fault == Fault::kReport || fault == Fault::kSettleAlways),
+              name + "unrecoverable only where the tier or the table cannot be reconciled");
+        if (returned) {
+            bool consistent = true;
+            for (std::uint32_t k = 0; k < kKeys; ++k) {
+                if (device[k] == ~0U) { continue; }
+                consistent &= cache.entry(k).state == ResidencyState::kReady && cache.entry(k).frame == device[k] &&
+                              cache.frame_key(device[k]) == std::optional<std::uint32_t>(k);
+            }
+            check(consistent, name + "every device table entry names the frame that holds its expert");
+        }
+    }
+}
+
 // The SSD tier's lends and shrinks (design §19.3.7): with first_victims, the experts it accepts (those
 // with a RAM copy) leave first, lowest score first, then the others; without, the lowest scores leave.
 void test_lending_prefers_host_copies() {
@@ -740,6 +833,81 @@ void test_state_file() {
     check(!cut.state && !cut.message.empty(), "a truncated file is refused with a reason");
     std::filesystem::remove(path);
     check(infernix::test::temporary_siblings(path).empty(), "no temporary file is left behind");
+}
+
+// RX-432: a repeated key in the saved ranking is damage: the file is refused (the start falls back to the calibrated
+// order) instead of seeding one expert fewer. A short ranking of distinct keys stays valid.
+void test_state_duplicates() {
+    const auto path = infernix::test::unique_temp_path("infernix_expert_state_dup.bin");
+    SavedState state;
+    state.counts = {5, 0, 9, 1};
+    state.ranked = {2, 2, 3}; // the duplicate sits before a later unique key
+    check(save_expert_state(path, "artifact A", state).empty(), "a duplicate ranking is written");
+    const ExpertStateLoad dup = load_expert_state(path, "artifact A", 4);
+    check(!dup.state && !dup.message.empty(), "a ranking with a repeated key is refused with a reason");
+    SavedState calibrated;
+    calibrated.counts = {1, 2, 3, 4};
+    calibrated.ranked = {3, 2, 1, 0};
+    const WarmStartSeed fell_back = choose_warm_start(path, "artifact A", 4, true, &calibrated);
+    check(fell_back.source == WarmStartSource::Calibrated && fell_back.state && fell_back.state->ranked == calibrated.ranked,
+          "a duplicate ranking falls back to the calibrated order");
+    state.ranked = {2, 3};
+    check(save_expert_state(path, "artifact A", state).empty(), "a short ranking is written");
+    const ExpertStateLoad shorter = load_expert_state(path, "artifact A", 4);
+    check(shorter.state && shorter.state->ranked == state.ranked, "a short ranking of distinct keys loads");
+    std::filesystem::remove(path);
+}
+
+// RX-430: a failed save leaves the route watermark where it was, so maintenance retries with unchanged routing, once
+// per interval (never every call); a successful one clears it. The target is blocked as a held-open file blocks a
+// replacement (Windows: opened without delete sharing) or, elsewhere, by a directory in its place.
+void test_save_retry_after_failure() {
+    using Clock = StateSaveSchedule::Clock;
+    const auto path = infernix::test::unique_temp_path("infernix_expert_state_retry.bin");
+    SavedState state;
+    state.counts = {5, 0, 9, 1};
+    state.ranked = {2, 0, 3};
+    const auto interval = std::chrono::minutes(10);
+    const auto t0       = Clock::now();
+
+    // One maintenance call, as the programs make it: returns whether a save was attempted.
+    StateSaveSchedule schedule;
+    std::string last_error;
+    const auto maintain = [&](Clock::time_point now, std::uint64_t routed) {
+        if (!schedule.due(now, routed, interval)) { return false; }
+        schedule.attempted = now;
+        last_error         = schedule.finish(now, routed, save_expert_state(path, "artifact A", state));
+        return true;
+    };
+
+    check(save_expert_state(path, "artifact A", state).empty(), "the first state saves");
+    schedule.mark_clean(t0, 100);
+    check(!maintain(t0 + interval * 2, 100), "unchanged routing is clean");
+    check(maintain(t0 + interval, 150) && last_error.empty() && schedule.routed == 150, "routing since the save saves");
+
+#ifdef _WIN32
+    HANDLE held = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(held != INVALID_HANDLE_VALUE, "the saved file can be held open");
+    const auto release = [&] { CloseHandle(held); };
+#else
+    std::filesystem::remove(path);
+    std::filesystem::create_directories(path / "kept");
+    const auto release = [&] { std::filesystem::remove_all(path); };
+#endif
+    const auto t1 = t0 + interval * 3;
+    check(maintain(t1, 200) && !last_error.empty(), "a blocked target fails the save");
+    check(schedule.routed == 150, "a failed save keeps the route watermark");
+    check(!maintain(t1 + std::chrono::minutes(1), 200), "a failed save is not retried before the interval");
+    check(!maintain(t1 + interval - std::chrono::seconds(1), 200), "nor just before it");
+    check(maintain(t1 + interval, 200) && !last_error.empty() && schedule.routed == 150,
+          "after the interval it retries with unchanged routing, and fails again while blocked");
+    release();
+    check(maintain(t1 + interval * 2, 200) && last_error.empty() && schedule.routed == 200,
+          "unblocked, the retry saves with unchanged routing");
+    check(!maintain(t1 + interval * 4, 200), "and the state is clean again");
+    const ExpertStateLoad loaded = load_expert_state(path, "artifact A", 4);
+    check(loaded.state && loaded.state->ranked == state.ranked, "the retried file loads");
+    std::filesystem::remove(path);
 }
 
 // The calibrated orders, the seed of a start without a saved state, looked up by the model's geometry: every layer
@@ -971,11 +1139,14 @@ int main() {
     test_controller_resize();
     test_load_serials();
     test_lending();
+    test_lend_step_faults();
     test_lending_prefers_host_copies();
     test_seed();
     test_prompt_credit();
     test_landing();
     test_state_file();
+    test_state_duplicates();
+    test_save_retry_after_failure();
     test_calibrated_order();
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

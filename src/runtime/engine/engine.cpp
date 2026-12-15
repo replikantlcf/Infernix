@@ -14,12 +14,14 @@
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
 #include "runtime/engine/causal_score_core.h"
+#include "runtime/engine/constraint_validation.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/inkling2_instance.h"
 #include "runtime/engine/model_shelf.h"
+#include "runtime/engine/stop_request.h"
 #include "runtime/engine/qwen4_instance.h"
 #include "runtime/expert_offload/host_slot_pool.h"
 
@@ -153,55 +155,7 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
         throw std::invalid_argument("readout tokens must be distinct");
     }
     const TokenConstraint& constraint = options.execution.constraint;
-    if (!constraint.empty()) {
-        if (constraint.steps.size() > kMaximumConstraintSteps) {
-            throw std::invalid_argument("constraint has more than kMaximumConstraintSteps steps");
-        }
-        if (options.execution.thinking.budget) {
-            // The budget's injected close would occupy steps the constraint owns.
-            throw std::invalid_argument("constraint cannot be combined with a thinking budget");
-        }
-        if (options.execution.thinking.loop == ReasoningLoopAction::Conclude) {
-            // So would the loop guard's.
-            throw std::invalid_argument("constraint cannot be combined with reasoning-loop conclude");
-        }
-        if (options.execution.requested_output_tokens > constraint.steps.size()) {
-            throw std::invalid_argument("constraint has fewer steps than requested output tokens");
-        }
-        std::vector<std::vector<TokenId>> sets;
-        for (const std::vector<TokenId>& step : constraint.steps) {
-            if (step.empty() || step.size() > kMaximumConstraintChoices) {
-                throw std::invalid_argument(
-                    "constraint step must permit 1 to kMaximumConstraintChoices tokens");
-            }
-            std::vector<TokenId> sorted = step;
-            std::ranges::sort(sorted);
-            if (std::ranges::adjacent_find(sorted) != sorted.end()) {
-                throw std::invalid_argument("constraint step tokens must be distinct");
-            }
-            if (step.size() > 1 && std::ranges::find(sets, step) == sets.end()) {
-                sets.push_back(step);
-            }
-        }
-        if (sets.size() > kMaximumConstraintSets) {
-            throw std::invalid_argument(
-                "constraint uses more than kMaximumConstraintSets distinct multi-token steps");
-        }
-        if (!constraint.observe.empty() && constraint.observe.size() != constraint.steps.size()) {
-            throw std::invalid_argument("constraint observe needs one list per step");
-        }
-        for (const std::vector<TokenId>& observed : constraint.observe) {
-            if (observed.size() > kMaximumObservedTokens) {
-                throw std::invalid_argument(
-                    "constraint step observes more than kMaximumObservedTokens tokens");
-            }
-            std::vector<TokenId> sorted = observed;
-            std::ranges::sort(sorted);
-            if (std::ranges::adjacent_find(sorted) != sorted.end()) {
-                throw std::invalid_argument("constraint observed tokens must be distinct");
-            }
-        }
-    }
+    runtime::validate_constraint_shape(constraint, options.execution.thinking, options.execution.requested_output_tokens);
     runtime::ResolvedRequestOptions resolved;
     resolved.execution.sampling =
         runtime::resolve_sampling(defaults, mode, options.execution.sampling, options.constraint.has_value());
@@ -551,7 +505,7 @@ public:
     ~Impl() noexcept {
         device.bind_to_current_thread_noexcept();
         const bool persists = persists_prefix_cache();
-        stop();
+        stop(); // the worker announces the prefix cache save as it begins
         // Joins the generation core's orderly stop, which saves the Host tier before dropping it.
         core.emplace<std::monostate>();
         try {
@@ -561,18 +515,14 @@ public:
     }
 
     void stop() noexcept {
-        if (stop_requested.exchange(true)) { return; }
-        if (persists_prefix_cache()) {
-            runtime::publish_diagnostic(
-                options.diagnostic_observer, DiagnosticLevel::Info, "saving the prefix cache to %s",
-                options.context_cache.hybrid.persistent_file.string().c_str());
-        }
-        std::visit(
-            [](auto& state) {
-                using CoreState = std::remove_cvref_t<decltype(state)>;
-                if constexpr (!std::is_same_v<CoreState, std::monostate>) { state->stop(); }
-            },
-            core);
+        (void)runtime::begin_stop(stop_requested, [this] {
+            std::visit(
+                [](auto& state) {
+                    using CoreState = std::remove_cvref_t<decltype(state)>;
+                    if constexpr (!std::is_same_v<CoreState, std::monostate>) { state->stop(); }
+                },
+                core);
+        });
     }
 
     [[nodiscard]] bool persists_prefix_cache() const noexcept {
@@ -970,11 +920,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             throw std::invalid_argument("readout token is outside the tokenizer domain");
         }
     }
-    for (const auto& step : resolved_options.execution.constraint.steps) {
-        if (!std::ranges::all_of(step, in_domain)) {
-            throw std::invalid_argument("constraint token is outside the tokenizer domain");
-        }
-    }
+    runtime::validate_constraint_domain(resolved_options.execution.constraint, in_domain);
     // A token constraint chooses every output step itself, the end of the turn included.
     if (!resolved_options.execution.constraint.empty()) {
         resolved_options.execution.thinking.end_turn_in_thinking = true;
@@ -988,7 +934,11 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     const double prepare_seconds = prompt.impl_->prepare.seconds;
     if (resolved_options.execution.requested_output_tokens == 0) {
         // Answered here without the core, but only by an Engine that would accept the request: after stop() or a
-        // failure a zero-token request is refused as Unavailable like any other.
+        // failure a zero-token request is refused as Unavailable like any other, and an explicit deadline already past
+        // is refused as QueueTimeout first, as EngineCore::submit does (a default deadline never is).
+        if (runtime::explicit_deadline_expired(std::chrono::steady_clock::now(), pending_deadline)) {
+            throw RequestError(RequestErrorKind::QueueTimeout, "inference request expired before submission");
+        }
         if (!is_available()) { throw RequestError(RequestErrorKind::Unavailable, "inference engine is unavailable"); }
         struct ImmediateSubmission {
             GenerationResult result;

@@ -181,6 +181,14 @@ void check_rows(const ReferenceWindow& window, std::uint32_t top_k, const std::f
         if (mass > 1.0 + kTopMassOvershoot) {
             refuse("the top tokens' probabilities sum to " + std::to_string(mass) + ", above 1");
         }
+        // The target is one token, so it cannot be more probable than the recorded winner (candidates RX-413). The
+        // target's id is not stored, so this is the whole check; the allowance is the log-probability one
+        // (kLogProbabilityOvershoot): both scores are FP32 roundings of a logit minus a log-sum-exp, and a tied
+        // winner may differ in the last places.
+        if (static_cast<double>(window.target_logprobs[row]) > static_cast<double>(scores[0]) + kLogProbabilityOvershoot) {
+            refuse("the target log-probability " + std::to_string(window.target_logprobs[row]) +
+                   " is above the most probable token's " + std::to_string(scores[0]));
+        }
         ids.assign(top, top + top_k);
         std::sort(ids.begin(), ids.end());
         if (const auto repeat = std::adjacent_find(ids.begin(), ids.end()); repeat != ids.end()) {
@@ -202,8 +210,12 @@ ReferenceWindow ReferenceReader::next() {
 
 std::optional<ReferenceWindow> ReferenceReader::try_next() {
     ReferenceWindow window;
+    if (ended_) { return std::nullopt; }
     window.stream_index = read_pod<std::uint32_t>(in_, path_);
-    if (window.stream_index == kEndMarker) { return std::nullopt; }
+    if (window.stream_index == kEndMarker) {
+        verify_end();
+        return std::nullopt;
+    }
     window.target_begin = read_pod<std::uint64_t>(in_, path_);
     window.target_end   = read_pod<std::uint64_t>(in_, path_);
     window.input_hash   = read_pod<std::uint64_t>(in_, path_);
@@ -219,11 +231,23 @@ std::optional<ReferenceWindow> ReferenceReader::try_next() {
     return window;
 }
 
+// The end marker is the file's last word (candidates RX-362): try_next and finish both end here, so no consumer
+// accepts a reference with an appended or concatenated suffix.
+void ReferenceReader::verify_end() {
+    if (in_.peek() != std::ifstream::traits_type::eof()) {
+        throw std::runtime_error("top-token reference has bytes after its end marker: " + path_.string());
+    }
+    if (in_.bad()) { throw std::runtime_error("cannot read top-token reference: " + path_.string()); }
+    ended_ = true;
+}
+
 void ReferenceReader::finish() {
+    if (ended_) { return; }
     if (read_pod<std::uint32_t>(in_, path_) != kEndMarker) {
         throw std::runtime_error("top-token reference has more windows than this run: " +
                                  path_.string());
     }
+    verify_end();
 }
 
 PositionDivergence position_divergence(std::span<const float> reference_logprobs,
@@ -231,6 +255,16 @@ PositionDivergence position_divergence(std::span<const float> reference_logprobs
                                        float reference_target, float evaluated_target) {
     if (reference_logprobs.empty() || reference_logprobs.size() != evaluated_logprobs.size()) {
         throw std::logic_error("divergence needs one evaluated log-probability per top token");
+    }
+    // The two targets obey the same rule as the top scores (candidates RX-412): a finite impossible or NaN target
+    // otherwise became a spurious or NaN change in NLL beside a correct KL.
+    if (!is_valid_logprob(reference_target)) {
+        throw std::runtime_error("divergence received an invalid reference target log-probability " +
+                                 std::to_string(reference_target));
+    }
+    if (!is_valid_logprob(evaluated_target)) {
+        throw std::runtime_error("divergence received an invalid evaluated target log-probability " +
+                                 std::to_string(evaluated_target));
     }
     double kl             = 0.0;
     double reference_mass = 0.0;

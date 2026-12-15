@@ -226,7 +226,7 @@ struct LaneVision {
     std::optional<qwen3_5::execution::VisionParameters> weights; // the stream's rebased view
     std::unique_ptr<qwen3_5::execution::VisionPassLayout> layout;
     std::unique_ptr<qwen3_5::execution::VisionTowerPass> pass;
-    std::optional<CudaEventTimer> timer;
+    std::optional<VisionEncodeTimes> timer; // one interval per encode step (RX-341)
     bool encoded = false;
 };
 
@@ -527,6 +527,7 @@ struct ResumeStateImpl {
     std::uint32_t counted = 0;  // a prompt pause: the prompt frontier the Engine had counted as prefilled
     std::vector<std::int32_t> history; // prompt, then committed output
     std::vector<std::uint32_t> forced; // history positions of the forced tokens, ascending (Lane::forced)
+    std::vector<std::uint32_t> splits; // ledger positions of the generated execution splits (Lane::splits)
     std::uint32_t prompt_tokens = 0;
     // Prefix-cache lookup keys over the ledger (the prompt's, extended over published output
     // blocks), and the capture the pause published.
@@ -556,6 +557,8 @@ struct ResumeStateImpl {
     std::vector<ConstrainedDraw> constraint_trace;
     ExpertResidency::Stats cache_at_admission;
     std::uint64_t cpu_served_at_admission = 0;
+    HostExpertTier::Stats tier_at_admission{}; // SSD tier mode: the request's baselines travel with it (RX-436)
+    expert_cache::HostTier::Losses losses_at_admission{};
     NgramVolume::Counters ngram;
     GateTraffic gate;
     AblationGate ablation; // --dynamic-ablation: the request's gate (its decision survives the pause)
@@ -583,6 +586,10 @@ public:
         // History positions of the forced tokens (append_forced), ascending: the penalties count only the tokens the
         // sampler chose, live and in a resume's rebuilt counts alike, as on every family (CU-03, owner 2026-12-13).
         std::vector<std::uint32_t> forced;
+        // Ledger positions where a generated span was run as its own pass (a canonical reasoning close, committed
+        // or forced), ascending: a replay ends a call at each (replay_calls.h). Valid for `splits_epoch`'s binding.
+        std::vector<std::uint32_t> splits;
+        std::uint64_t splits_epoch = 0;
         std::uint32_t prompt_tokens = 0;
         std::uint32_t state_tokens  = 0; // positions already in the model state
         // Where the prefill phase ends: the prompt, or a resumed lane's paused frontier, which its
@@ -602,7 +609,7 @@ public:
         // The tower's timer when its stop had not completed at release: read later
         // (vision_seconds_of) without waiting, and waited for when the request ends or pauses
         // (settled_vision_seconds).
-        std::optional<CudaEventTimer> vision_timer;
+        std::optional<VisionEncodeTimes> vision_timer;
         ops::SamplingConfig sampling;
         // /v1/decide: the tokens the prompt's readout names, the constraint, the draws of the pending
         // round's tokens (one per licensed token) and the committed trace they move into.
@@ -1051,7 +1058,15 @@ public:
                         runtime::TokenMaskProvider* masks);
 
     runtime::ExecutionTiming append_forced(std::span<const SequenceHandle> sequences, std::span<const TokenId> tokens,
-                                           std::uint32_t stride);
+                                           std::uint32_t stride,
+                                           std::span<const std::optional<std::uint32_t>> splits,
+                                           runtime::ExecutionTiming* failed_timing);
+
+    // Records the execution split of a span that begins at ledger position `base` (the history size before its tokens
+    // were appended): the frontier is `split_after` tokens into it. Throws before changing anything when the split is
+    // outside the span of `count` tokens or not past the last one.
+    void record_generated_split(Lane& lane, std::size_t base, std::size_t count,
+                                std::optional<std::uint32_t> split_after);
 
     // The request's cumulative speculative work, which the Engine differences per commit into its
     // live counters. The round's drafts and acceptance were counted when it was submitted. Without
@@ -1414,8 +1429,8 @@ public:
     void save_expert_state() noexcept;
     // Between requests: saves when rounds ran since the last save and 10 minutes have passed.
     void maintain_expert_state() noexcept {
-        if (options_.expert_state.empty() || !residency_ || residency_->stats().routed == expert_state_routed_) { return; }
-        if (std::chrono::steady_clock::now() - expert_state_saved_ < kExpertStateInterval) { return; }
+        if (options_.expert_state.empty() || !residency_) { return; }
+        if (!expert_state_.due(std::chrono::steady_clock::now(), residency_->stats().routed, kExpertStateInterval)) { return; }
         save_expert_state();
     }
 
@@ -1430,8 +1445,7 @@ private:
     // experts); the rest stay free for the fill phase's landing (S4), so a workload unlike the saved state
     // still fills quickly.
     static constexpr std::chrono::minutes kExpertStateInterval{10};
-    std::chrono::steady_clock::time_point expert_state_saved_{};
-    std::uint64_t expert_state_routed_ = 0;
+    expert_cache::StateSaveSchedule expert_state_;
 
 public:
     // Prefill calls up to this width are CPU-assisted (design §19.3.1 P7); wider chunks route nearly
