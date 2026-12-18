@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
+#include <locale>
 #include <iterator>
 #include <limits>
 #include <mutex>
@@ -273,9 +274,10 @@ void add_budget(PreprocessStats& stats, const VisionItem& item);
 void enforce_media_item_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options);
 void enforce_media_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options);
 
-// Miss builders run concurrently. Claim their aggregate extent before allocating the retained
-// patch payload so an invalid prompt cannot fill the live-byte account and leave another worker
-// waiting for memory that this same request will never release.
+// Miss builders run concurrently. Claim their aggregate extent, with the cache hits the request
+// already holds, before allocating the retained patch payload so an invalid prompt cannot fill the
+// live-byte account and leave another worker waiting for memory that this same request will never
+// release.
 class ConcurrentMediaBudget {
 public:
     explicit ConcurrentMediaBudget(const ProcessorOptions& options) : options_(options) {}
@@ -449,8 +451,17 @@ void enforce_image_resize_policy(const ChatPart& part, const ProcessorOptions& o
         return;
     }
     const media::decode::ImageInfo image = media::decode::inspect_image(part.media.bytes, policy);
-    const int aligned_h = round_even(static_cast<double>(image.height) / kFactor) * kFactor;
-    const int aligned_w = round_even(static_cast<double>(image.width) / kFactor) * kFactor;
+    // The requested low-detail cap is applied first, as the canvas is (DR-283): an image the cap shrinks is judged at
+    // its capped size, not its source's.
+    int height = image.height;
+    int width  = image.width;
+    if (const std::uint32_t cap = part.media.image_max_long_side; cap != 0 && std::max(height, width) > static_cast<int>(cap)) {
+        const double scale = static_cast<double>(cap) / std::max(height, width);
+        height             = std::max(1, static_cast<int>(std::floor(height * scale)));
+        width              = std::max(1, static_cast<int>(std::floor(width * scale)));
+    }
+    const int aligned_h = round_even(static_cast<double>(height) / kFactor) * kFactor;
+    const int aligned_w = round_even(static_cast<double>(width) / kFactor) * kFactor;
     const std::uint64_t area =
         checked_mul(std::max(aligned_h, 0), std::max(aligned_w, 0), "image area");
     if (area > options.image_max_pixels) {
@@ -508,6 +519,7 @@ void append_placeholder(std::string& out, const VisionItem& item, std::size_t it
     }
     for (std::size_t frame = 0; frame < item.timestamps.size(); ++frame) {
         std::ostringstream time;
+        time.imbue(std::locale::classic()); // a protocol literal: never the host's decimal separator (DR-093)
         time << '<' << std::fixed << std::setprecision(1) << item.timestamps[frame] << " seconds>";
         out += time.str();
         out += kVisionStart;
@@ -1038,7 +1050,10 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         .checkpoint = [&worker_control] { check_preparation_control(worker_control); },
     };
     try {
-        for (const ChatPart* part : parts) { enforce_image_resize_policy(*part, options_, policy); }
+        // The synchronous probe answers to the caller's own control; the worker-local stop flag is only for owned workers (DR-508).
+        media::decode::Policy caller_policy = policy;
+        caller_policy.checkpoint            = [&control] { check_preparation_control(control); };
+        for (const ChatPart* part : parts) { enforce_image_resize_policy(*part, options_, caller_policy); }
     } catch (const media::decode::Error& error) { throw_decode_error(error); }
     ProcessedInput output;
     std::vector<VisionItem> items;
@@ -1089,6 +1104,9 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         };
     };
     const auto media_phase_started = Clock::now();
+    // Per item: its geometry is in request_budget (a hit's at once, a build's by its builder, any other once it lands).
+    std::vector<bool> claimed;
+    claimed.reserve(parts.size()); // never fails beside pending_items' push
     for (ChatPart* part : parts) {
         try {
             check_preparation_control(control);
@@ -1102,6 +1120,14 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
             };
             pending_items.push_back(media_cache_->begin_prepare(source.key, worker_control, builder_for(source)));
             sources.push_back(source);
+            // A hit's payload is held by this request from here on, so it counts against the request's budget before
+            // any miss allocates (RX-975): a miss could otherwise wait for live bytes its own request's hits hold.
+            claimed.push_back(false);
+            if (const PendingMedia& added = pending_items.back();
+                added.disposition == MediaCacheDisposition::Hit && added.ready.payload) {
+                request_budget.claim(added.ready.item);
+                claimed.back() = true;
+            }
         } catch (...) {
             preparation_error = std::current_exception();
             stop_preparation.store(true, std::memory_order_relaxed);
@@ -1127,6 +1153,12 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                                                           builder_for(sources[index]));
                 }
             }
+            // Another request's build (a single-flight wait), or a hit found after an abandoned flight: held by this
+            // request from here on, so counted before later items wait for live bytes.
+            if (!claimed[index] && pending.disposition != MediaCacheDisposition::Producer && media.payload) {
+                request_budget.claim(media.item);
+            }
+            claimed[index] = true;
         } catch (...) {
             preparation_error = std::current_exception();
             stop_preparation.store(true, std::memory_order_relaxed);

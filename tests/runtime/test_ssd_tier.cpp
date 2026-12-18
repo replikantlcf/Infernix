@@ -193,6 +193,28 @@ void test_codec() {
     std::mt19937 rng(9);
     for (std::byte& b : in) { b = static_cast<std::byte>(rng()); }
     require(round_trip("random bytes") == 4U + kBytes, "an incompressible slab is stored raw");
+    // RX-598: a slab whose rows shrink it is packed even when a worst-case row would not fit after it: a single
+    // all-zero row (455 packed bytes against 512 raw) and a two-row slab.
+    for (const std::size_t rows : {std::size_t{1}, std::size_t{2}}) {
+        const std::size_t bytes = rows * kCodecRowBytes;
+        std::vector<std::byte> zero(bytes, std::byte{0}), coded(codec_payload_bound(bytes)), back(bytes);
+        const std::size_t coded_size = encode_slab(zero.data(), bytes, coded.data());
+        require(coded_size < 4U + bytes && decode_slab(coded.data(), coded_size, back.data(), bytes) && back == zero,
+                "a compressible " + std::to_string(rows) + "-row slab is not stored raw");
+    }
+    // DR-100: the first block's extra key is recorded even when no earlier block exists to spell the others out.
+    {
+        std::vector<TokenId> history(2 * kBlockTokens + 5, 7);
+        std::vector<std::uint64_t> hashes, extras;
+        extend_history_keys(history, hashes, extras, 0);
+        require(hashes.size() == 2 && extras.empty(), "an untagged history keeps its extras empty");
+        hashes.clear();
+        extend_history_keys(history, hashes, extras, 9);
+        require(hashes.size() == 2 && extras == std::vector<std::uint64_t>{9, 9}, "a tagged first block records its extra");
+        history.resize(3 * kBlockTokens + 1, 7);
+        extend_history_keys(history, hashes, extras, 9);
+        require(hashes.size() == 3 && extras == std::vector<std::uint64_t>{9, 9, 9}, "a later block of the tag extends them");
+    }
     // A damaged payload is refused.
     fill_state(in.data(), kBytes, 11);
     const std::size_t size = encode_slab(in.data(), kBytes, payload.data());
@@ -961,6 +983,12 @@ void test_budget_refill_retry(const std::filesystem::path& directory) {
         (void)publish(index, backend, 82, 3);
         (void)tier.poll(index);
         require(!tier.busy() && tier.counters().image_writes == 0, "an empty budget writes nothing");
+        // RX-1157: the write the budget alone holds back is still wanted, at the time the budget has refilled, so an
+        // idle Engine (nothing else to wake it) tries again then.
+        const auto retry = tier.write_back_retry_at();
+        const auto now   = std::chrono::steady_clock::now();
+        require(retry.has_value() && *retry > now && *retry < now + std::chrono::seconds(3),
+                "a budget-held write is wanted at the budget's refill time");
         std::this_thread::sleep_for(std::chrono::milliseconds(2500));
         (void)tier.poll(index);
         require(tier.busy() || tier.counters().image_writes >= 1, "the refilled budget writes at the same epoch");
@@ -1058,6 +1086,41 @@ void test_refused_submit(const std::filesystem::path& directory) {
             "the entries stay as they were");
     (void)tier.poll(index);
     require(tier.counters().write_failures == 3 && !tier.write_back_due(), "and nothing is tried again");
+    index.check_invariants();
+}
+
+// DR-864: the stop counts failures in a row. Three rounds, each one refused write and then a write that lands: three
+// failures in all, never two in a row, and the tier keeps writing (a total-count limit stopped it at the third
+// failure, so nothing landed after it). A first conversation gives the Host tier the dirty data write-back starts at.
+void test_failures_reset_by_landed_write(const std::filesystem::path& directory) {
+    std::filesystem::create_directories(directory);
+    Backend backend;
+    PrefixCacheIndex index(config(), backend);
+    SsdTier tier(directory, 64, kSlabBytes, [&](std::uint32_t slab) { return backend.slab(slab); });
+    const auto writes = [&] { return tier.counters().image_writes + tier.counters().block_writes; };
+    (void)publish(index, backend, 860, 2);
+    for (std::uint64_t round = 1; round <= 3; ++round) {
+        (void)publish(index, backend, 860 + static_cast<std::uint32_t>(round), 3);
+        const std::uint64_t before = writes();
+        infernix::runtime::prefix_cache::testing::fail_ssd_writes(1, 0);
+        for (int i = 0; i < 50 && tier.counters().write_failures < round; ++i) {
+            (void)tier.poll(index);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        infernix::runtime::prefix_cache::testing::fail_ssd_writes(0, 0);
+        require(tier.counters().write_failures == round,
+                "round " + std::to_string(round) + ": one refused write (" +
+                    std::to_string(tier.counters().write_failures) + " in all)");
+        const auto stop = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (writes() == before && std::chrono::steady_clock::now() < stop) {
+            (void)tier.poll(index);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        settle(tier, index);
+        require(writes() > before, "round " + std::to_string(round) + ": a write lands after the refused one (" +
+                                       std::to_string(tier.counters().write_failures) + " failures in all)");
+    }
+    tier.drain(index);
     index.check_invariants();
 }
 
@@ -1222,6 +1285,55 @@ void test_file_round_trip(const std::filesystem::path& directory) {
     }
 }
 
+// RX-1265: a save replaces only this family's prefix cache file (or an empty one). A model artifact's bytes, another
+// family's cache and a directory at the path are left as they are and the save fails; an empty file is replaced.
+void test_file_foreign_destination(const std::filesystem::path& directory) {
+    std::filesystem::create_directories(directory);
+    Backend backend;
+    PrefixCacheIndex index(config(), backend);
+    (void)publish(index, backend, 43, 2);
+    const auto slab = [&](std::uint32_t id) { return backend.slab(id); };
+    const auto put  = [](const std::filesystem::path& path, const std::string& bytes) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << bytes;
+    };
+    const auto bytes_of = [](const std::filesystem::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const std::string artifact = std::string("NINFER\0\3", 8) + std::string(8000, 'w'); // an Infernix v3 entry's start
+    const std::string other    = std::string("NINFXXPC", 8) + std::string(4088, 'o');
+    for (const auto& [name, bytes] : {std::pair{"model.infernix", artifact}, std::pair{"other-family.bin", other}}) {
+        const std::filesystem::path file = directory / name;
+        put(file, bytes);
+        const PersistResult saved = save_prefix_cache(index, host_binding(slab, 4), file, "fp", {});
+        require(!saved.ok && saved.message.find("not replaced") != std::string::npos,
+                std::string(name) + ": a foreign file is not saved over (" + saved.message + ")");
+        require(bytes_of(file) == bytes, std::string(name) + ": the foreign file keeps its bytes");
+        require(infernix::test::temporary_siblings(file).empty(), std::string(name) + ": no temporary file is left");
+    }
+    const std::filesystem::path folder = directory / "folder.bin";
+    std::filesystem::create_directories(folder);
+    require(!save_prefix_cache(index, host_binding(slab, 4), folder, "fp", {}).ok && std::filesystem::is_directory(folder),
+            "a directory at the path is not saved over");
+    const std::filesystem::path empty = directory / "empty.bin";
+    put(empty, "");
+    const PersistResult first = save_prefix_cache(index, host_binding(slab, 4), empty, "fp", {});
+    require(first.ok, "an empty file is replaced (" + first.message + ")");
+    require(save_prefix_cache(index, host_binding(slab, 4), empty, "fp", {}).ok, "the family's own cache file is replaced");
+    // RX-1196: a run with nothing to keep (it restored nothing, say another KV format's file, and did no work) leaves
+    // the sound file in place; with no file there, it still writes one.
+    const std::string sound = bytes_of(empty);
+    Backend idle_backend;
+    PrefixCacheIndex idle(config(), idle_backend);
+    const auto idle_slab        = [&](std::uint32_t id) { return idle_backend.slab(id); };
+    const PersistResult nothing = save_prefix_cache(idle, host_binding(idle_slab, 4), empty, "another fp", {});
+    require(nothing.ok && bytes_of(empty) == sound, "an empty save keeps the existing file (" + nothing.message + ")");
+    const std::filesystem::path fresh = directory / "fresh.bin";
+    require(save_prefix_cache(idle, host_binding(idle_slab, 4), fresh, "fp", {}).ok && std::filesystem::file_size(fresh) > 0,
+            "an empty save with no file there writes one");
+}
+
 // The family's own bytes (PersistBinding::extra): a load hands back what a save kept, once, and none when the file is
 // another's, damaged or held none; a save refuses more than their bound.
 void test_file_extra(const std::filesystem::path& directory) {
@@ -1263,6 +1375,34 @@ void test_file_extra(const std::filesystem::path& directory) {
     std::vector<std::byte> oversized(kMaxExtraBytes + 1);
     const PersistResult refused = write(std::move(oversized));
     require(!refused.ok && !refused.message.empty(), "bytes past the bound are refused");
+
+    // RX-550: a failure after the payload was read (the family refuses its bytes) is reported to the startup observer
+    // as the phase's one terminal event, Failed, not as a Complete followed by another; a restore that works reports
+    // Complete once.
+    require(write(bytes).ok, "the file is saved again");
+    const auto terminal_events = [&](bool throws) {
+        std::vector<StartupStatus> terminal;
+        StartupObserver observer;
+        observer.callback = [&](const StartupEvent& event) {
+            if (event.phase == StartupPhase::PrefixCacheLoad &&
+                (event.status == StartupStatus::Complete || event.status == StartupStatus::Failed)) {
+                terminal.push_back(event.status);
+            }
+        };
+        Backend other;
+        PrefixCacheIndex fresh(config(), other);
+        PersistBinding binding = host_binding([&](std::uint32_t id) { return other.slab(id); }, 4);
+        binding.take_extra     = [&](std::span<const std::byte>) {
+            if (throws) { throw std::runtime_error("the family refuses its bytes"); }
+        };
+        const PersistResult loaded = load_prefix_cache(fresh, binding, file, "fp", observer);
+        require(loaded.ok != throws, "the restore's result follows the family's bytes");
+        return terminal;
+    };
+    require(terminal_events(true) == std::vector<StartupStatus>{StartupStatus::Failed},
+            "a restore whose payload step failed reports Failed once, never Complete");
+    require(terminal_events(false) == std::vector<StartupStatus>{StartupStatus::Complete},
+            "a restore that worked reports Complete once");
 }
 
 // A Host slab whose bytes changed on the drive (§5.5): its content hash no longer matches, and the entry
@@ -1586,8 +1726,10 @@ int main() {
         test_room_wait(directory / "room");
         test_idle_retry(directory / "retry");
         test_refused_submit(directory / "refused");
+        test_failures_reset_by_landed_write(directory / "failures-reset");
         test_refused_promotion(directory / "refused-promotion");
         test_file_round_trip(directory / "file");
+        test_file_foreign_destination(directory / "foreign");
         test_file_extra(directory / "extra");
         test_file_damage(directory / "damage");
         test_file_sibling(directory / "sibling");

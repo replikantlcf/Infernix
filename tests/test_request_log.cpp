@@ -664,8 +664,43 @@ int main() {
         failures += check(line.find("decode 50.0 tok/s") != std::string::npos,
                           ("a response's decode rate must exclude every generation's first token: " + line).c_str());
     }
+    {
+        // DR-885: the preparation before the first output is the generations' through the one that emitted it.
+        GenerationOutcome first;
+        first.timings.prepare_seconds = 0.010;
+        first.first_output_timing     = infernix::GenerationFirstOutputTiming{};
+        GenerationOutcome final_round;
+        final_round.timings.prepare_seconds = 0.200;
+        final_round.first_output_timing     = infernix::GenerationFirstOutputTiming{};
+        const ServerToolRound round{.outcome = first};
+        const GenerationOutcome merged = combine_round_outcomes(std::span(&round, 1), final_round);
+        failures += check(merged.first_output_prepare_seconds && *merged.first_output_prepare_seconds == 0.010 &&
+                              merged.timings.prepare_seconds == 0.010 + 0.200,
+                          "a later generation's preparation was counted before the first output");
+        GenerationOutcome silent = first;
+        silent.first_output_timing.reset();
+        const ServerToolRound silent_round{.outcome = silent};
+        const GenerationOutcome late = combine_round_outcomes(std::span(&silent_round, 1), final_round);
+        failures += check(late.first_output_prepare_seconds && *late.first_output_prepare_seconds == 0.010 + 0.200,
+                          "a first output from the final generation must count every preparation");
+        const Json record = Json::parse(format_request_done_json("serve-test", 3000, context, merged));
+        failures += check(record.at("timings_seconds").at("prepare_first_output") == 0.010,
+                          "the request log lacks prepare_first_output");
+    }
     failures += check(done.at("result").at("prefix_reuse_path") == "hybrid_snapshot",
                       "prefix reuse path missing");
+    // RX-703: whether the published content held anything but whitespace, beside ids that may hold a hidden stop string.
+    {
+        auto visible = outcome;
+        visible.text = "hi";
+        auto blank = outcome;
+        blank.text = " \n\t";
+        const Json shown = Json::parse(format_request_done_json("serve-test", 3001, context, visible));
+        const Json empty = Json::parse(format_request_done_json("serve-test", 3002, context, blank));
+        failures += check(shown.at("result").at("published_content") == true &&
+                              empty.at("result").at("published_content") == false,
+                          "RX-703: the request log lacks or misreports published_content");
+    }
     // Cached blocks past the reused prefix with no state to resume from (issue #59: a restored
     // file whose snapshots did not cover the prompt) show in the record and the log line.
     auto stateless                 = outcome;
@@ -1145,14 +1180,32 @@ int main() {
     failures += check(throughput_json.at("gpu").is_null() && pretty_throughput.find("gpu") == std::string::npos,
                       "an interval without NVML readings reported a device");
     {
+        // RX-601, DR-387: an unread sensor is null, not zero; each violation policy stands on its own.
+        ThroughputReport gpu = single_decode;
+        gpu.gpu_previous     = {.valid = true, .has_power_violation = true, .power_violation_ns = 1'000'000'000};
+        gpu.gpu_current      = {.valid = true, .has_sm_clock = true, .sm_clock_mhz = 2000,
+                                .has_power_violation = true, .power_violation_ns = 1'500'000'000};
+        const Json json      = Json::parse(format_throughput_json("serve-test", 5002, gpu)).at("gpu");
+        failures += check(json.at("sm_clock_mhz") == 2000 && json.at("memory_clock_mhz").is_null() &&
+                              json.at("temperature_c").is_null() && json.at("power_watts").is_null() &&
+                              json.at("power_violation_fraction").is_number() &&
+                              json.at("thermal_violation_fraction").is_null(),
+                          "unread GPU readings were zeros, or one missing policy erased the other");
+    }
+    {
         ThroughputReport gpu = single_decode;
         gpu.gpu_previous     = {.valid                = true,
                                 .has_energy           = true,
                                 .energy_millijoules   = 1'000'000,
-                                .has_violations       = true,
+                                .has_power_violation  = true,
+                                .has_thermal_violation = true,
                                 .power_violation_ns   = 1'000'000'000,
                                 .thermal_violation_ns = 0};
         gpu.gpu_current      = {.valid                = true,
+                                .has_sm_clock         = true,
+                                .has_memory_clock     = true,
+                                .has_temperature      = true,
+                                .has_power            = true,
                                 .sm_clock_mhz         = 2805,
                                 .memory_clock_mhz     = 14001,
                                 .temperature_c        = 61,
@@ -1160,7 +1213,8 @@ int main() {
                                 .has_energy           = true,
                                 .energy_millijoules   = 3'050'084,
                                 .clock_event_reasons  = 0x5, // idle, power cap
-                                .has_violations       = true,
+                                .has_power_violation  = true,
+                                .has_thermal_violation = true,
                                 .power_violation_ns   = 1'500'008'400,
                                 .thermal_violation_ns = 0};
         const Json json = Json::parse(format_throughput_json("serve-test", 5002, gpu)).at("gpu");
@@ -1257,6 +1311,27 @@ int main() {
     }
     input.close();
     std::filesystem::remove(log_path);
+
+    // DR-464: a file whose last line was torn (a crash mid-write) gets its record boundary back, so the next
+    // server's first record is a line of its own and the torn one stays the only unparseable line.
+    {
+        {
+            std::ofstream torn(log_path, std::ios::binary);
+            torn << "{\"event\":\"request_start\",\"a\":1\n{\"event\":\"torn";
+        }
+        {
+            JsonlRequestLog writer(log_path.string());
+            writer.write_request_start(context);
+        }
+        std::ifstream reopened(log_path);
+        std::vector<std::string> lines;
+        for (std::string line; std::getline(reopened, line);) { lines.push_back(line); }
+        failures += check(lines.size() == 3 && lines[1] == "{\"event\":\"torn" &&
+                              Json::parse(lines[2], nullptr, false).is_object(),
+                          "a torn JSONL tail swallowed the next record");
+        reopened.close();
+        std::filesystem::remove(log_path);
+    }
 
     // Size-based rotation keeps the newest files, each starting with the server's start record.
     const std::filesystem::path rotation_dir =

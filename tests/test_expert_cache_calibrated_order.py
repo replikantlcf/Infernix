@@ -30,9 +30,15 @@ def _request(prompt, prompt_experts, decode, decode_experts, lane=0):
     return rounds
 
 
-def _trace(tmp_path, name, rounds):
+SOURCE = {'artifact': 'model.infernix', 'size': 1, 'head_sha256': '0' * 64}
+
+
+def _trace(tmp_path, name, rounds, source=SOURCE):
+    """A trace and, unless `source` is None, the checkpoint record collect_traces writes beside it."""
     path = tmp_path / name
     ht.write_trace(path, HEADER, rounds)
+    if source is not None:
+        co.source_path(path).write_text(__import__('json').dumps(source), encoding='utf-8')
     return path
 
 
@@ -157,6 +163,140 @@ def test_a_table_whose_row_repeats_an_expert_is_refused(tmp_path):
                     '    0, 0, 2,\n}};\n', encoding='utf-8')
     with pytest.raises(ValueError, match='permutation'):
         co.read_table(path)
+
+
+def test_a_truncated_tail_is_refused_whether_or_not_its_round_is_counted(tmp_path):
+    # RX-496: the routes of a round wider than --max-columns are seeked over; the missing bytes must still be caught.
+    path = _trace(tmp_path, 't.bin', [_round(ht.PREFILL, 2, [0, 1], position=0)])
+    path.write_bytes(path.read_bytes()[:-4])
+    for limit in (1, 2):
+        with pytest.raises(ValueError, match='truncated'):
+            list(co.iter_rounds(path, limit))
+
+
+def test_nonfinite_weights_and_overflowing_weight_sums(tmp_path):
+    # RX-508: an infinite weight is refused, and finite weights whose sum overflows still normalize.
+    plain = _trace(tmp_path, 'plain.bin', _request(4, [0, 1], 4, [0, 1]))
+    mtp = _trace(tmp_path, 'mtp.bin', _request(4, [2, 3], 4, [2, 3]))
+    arms = {'plain': [plain], 'mtp': [mtp], 'dflash': []}
+    for bad in (float('inf'), float('nan'), -1.0):
+        with pytest.raises(ValueError, match='finite and nonnegative'):
+            co.calibrated_order(arms, {'plain': bad, 'mtp': 0.5, 'dflash': 0.0})
+    _, score, _, _, used = co.calibrated_order(arms, {'plain': 1e308, 'mtp': 1e308, 'dflash': 0.0})
+    assert used == pytest.approx({'plain': 0.5, 'mtp': 0.5}) and np.isfinite(score).all()
+    with pytest.raises(SystemExit, match='finite|nonnegative'):
+        co.main(['--plain', str(plain), '--weights', 'inf,0.25,0.25', '--out', str(tmp_path / 'o.inc')])
+
+
+def test_a_negative_expert_id_in_a_saved_table_is_refused(tmp_path):
+    # RX-509: [0, -1] must not read as [0, 1].
+    path = tmp_path / 'neg.inc'
+    path.write_text('constexpr std::uint32_t kTableLayers  = 1;\nconstexpr std::uint32_t kTableExperts = 2;\n'
+                    'constexpr std::uint32_t kTableTopK    = 1;\nconstexpr std::array<std::uint16_t, 2> kTable{{\n'
+                    '    0, -1,\n}};\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='permutation'):
+        co.read_table(path)
+
+
+def test_one_trace_is_not_two_arms_and_outputs_do_not_alias(tmp_path):
+    # DR-392: the same trace as plain and MTP; DR-391: the table and the JSON report at one path.
+    plain = _trace(tmp_path, 'plain.bin', _request(4, [0, 1], 4, [0, 1]))
+    with pytest.raises(ValueError, match='each trace is one arm'):
+        co.calibrated_order({'plain': [plain], 'mtp': [plain], 'dflash': []}, dict(zip(co.ARMS, co.DEFAULT_WEIGHTS)))
+    out = tmp_path / 'order.inc'
+    with pytest.raises(SystemExit, match='same file'):
+        co.main(['--plain', str(plain), '--out', str(out), '--json', str(out)])
+    with pytest.raises(SystemExit, match='same file'):
+        co.main(['--plain', str(plain), '--out', str(plain)])
+    assert not out.exists()
+
+
+class _FakeServe:
+    """A stand-in child: writes `trace_rounds` (None: nothing) when started, exits when stopped."""
+    def __init__(self, trace, rounds):
+        self.returncode = None
+        if rounds is not None:
+            ht.write_trace(trace, HEADER, rounds)
+
+    def poll(self):
+        return None
+
+
+def _run_arm(monkeypatch, tmp_path, rounds, port=8090):
+    import argparse
+    trace = tmp_path / 'plain.bin'
+    monkeypatch.setattr(ct.subprocess, 'Popen', lambda command, **kw: _FakeServe(trace, rounds))
+    monkeypatch.setattr(ct, 'wait_ready', lambda process, port: None)
+    monkeypatch.setattr(ct, 'stop', lambda process: None)
+    monkeypatch.setattr(ct, 'send', lambda port, body, seed: {'usage': {}, 'choices': [{}]})
+    artifact = tmp_path / 'model.infernix'
+    artifact.write_bytes(b'checkpoint')
+    args = argparse.Namespace(out=tmp_path, serve='serve', artifact=artifact, port=port, serve_flags='', seed=1)
+    ct.run_arm(args, 'plain', [], [('t', 'code', {})])
+
+
+def test_collection_refuses_stale_graph_only_and_truncated_traces(monkeypatch, tmp_path):
+    # RX-639: an old trace on disk is not this run's; DR-389: graph records alone are no execution rounds.
+    stale = _trace(tmp_path, 'plain.bin', _request(4, [0, 1], 2, [0, 1]))
+    with pytest.raises(RuntimeError, match='no trace was written'):
+        _run_arm(monkeypatch, tmp_path, None)
+    assert not stale.exists()
+    graph_only = _round(ht.DECODE, 1, [0, 1])
+    graph_only.kind = ht.GRAPH
+    import struct
+    path = tmp_path / 'plain.bin'
+    monkeypatch.setattr(ct.subprocess, 'Popen', lambda command, **kw: _write_graph_only(path))
+    monkeypatch.setattr(ct, 'wait_ready', lambda process, port: None)
+    monkeypatch.setattr(ct, 'stop', lambda process: None)
+    monkeypatch.setattr(ct, 'send', lambda port, body, seed: {'usage': {}, 'choices': [{}]})
+    import argparse
+    args = argparse.Namespace(out=tmp_path, serve='serve', artifact=tmp_path / 'model.infernix', port=8090, serve_flags='',
+                              seed=1)
+    with pytest.raises(RuntimeError, match='no rounds were traced'):
+        ct.run_arm(args, 'plain', [], [('t', 'code', {})])
+    _run_arm(monkeypatch, tmp_path, _request(4, [0, 1], 2, [0, 1]))  # a real trace passes
+    # RX-710: with the checkpoint it was traced on recorded beside it
+    assert co.trace_source(path) == co.checkpoint_identity(tmp_path / 'model.infernix')
+
+
+def test_traces_of_different_or_unrecorded_checkpoints_are_not_combined(tmp_path):
+    # RX-710: two checkpoints of one shape route the same ids to different experts.
+    weights = dict(zip(co.ARMS, co.DEFAULT_WEIGHTS))
+    plain = _trace(tmp_path, 'plain.bin', _request(4, [0, 1], 2, [0, 1]))
+    other = _trace(tmp_path, 'mtp.bin', _request(4, [0, 1], 2, [2, 3]), source={**SOURCE, 'head_sha256': '1' * 64})
+    with pytest.raises(ValueError, match='2 different checkpoints'):
+        co.calibrated_order({'plain': [plain], 'mtp': [other], 'dflash': []}, weights)
+    assert co.calibrated_order({'plain': [plain], 'mtp': [other], 'dflash': []}, weights, allow_mixed=True)[0] is not None
+    legacy = _trace(tmp_path, 'dflash.bin', _request(4, [0, 1], 2, [4, 5]), source=None)
+    with pytest.raises(ValueError, match='no checkpoint record'):
+        co.calibrated_order({'plain': [plain], 'mtp': [], 'dflash': [legacy]}, weights)
+    assert co.calibrated_order({'plain': [plain], 'mtp': [], 'dflash': [legacy]}, weights, allow_unverified=True)[0] is not None
+
+
+def _write_graph_only(path):
+    import struct
+    ht.write_trace(path, HEADER, [])
+    with open(path, 'ab') as f:
+        f.write(struct.pack('<8I', ht.GRAPH, 1, 2, 2, 0, 5, 0, 0))
+    return _FakeServe(path, None)
+
+
+def test_collection_refuses_a_port_something_else_serves(monkeypatch, tmp_path):
+    # DR-656: a healthy mock on the port must not be mistaken for the child.
+    import socket
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        with pytest.raises(RuntimeError, match='already in use'):
+            _run_arm(monkeypatch, tmp_path, None, port=listener.getsockname()[1])
+
+
+def test_windows_command_line_splitting_round_trips_list2cmdline():
+    # RX-640: paths with spaces and embedded quotes survive the platform's own quoting.
+    import subprocess
+    for argv in (['--a', 'C:\\Program Files\\x y\\', 'say "hi"', 'back\\\\slash', '', 'plain'],
+                 ['C:\\dir with space\\file.bin', '--x=1 2']):
+        assert ct.split_windows_command_line(subprocess.list2cmdline(argv)) == argv
 
 
 def test_the_collection_task_set_loads_from_the_repository():

@@ -89,25 +89,27 @@ def _plan(
         + bytes(payload_offset - HEADER.size - new_json_bytes)
     )
     new_entry = entry.parent / names[0]
-    targets = [new for _, new in renames] + [new_entry]
-    if entry.with_name(entry.name + REPORT_SUFFIX).exists():
-        # The report follows the files (_rename_report): a stale report at its new name must refuse the rename
-        # before anything moves.
-        targets.append(new_entry.with_name(new_entry.name + REPORT_SUFFIX))
+    # The report follows the files (_renamed_report_text). A report already at the new name must refuse the
+    # rename before anything moves, whether or not the entry has one of its own: it would otherwise be
+    # adopted as this artifact's provenance.
+    targets = [new for _, new in renames] + [new_entry, new_entry.with_name(new_entry.name + REPORT_SUFFIX)]
     for target in targets:
         if target.exists():
             raise ArtifactError(f"{target} already exists")
     return new_entry, renames, old_region, new_region
 
 
-def _renamed_report_text(entry: Path, paths: dict[str, str]) -> str | None:
+def _renamed_report_text(entry: Path, moves: dict[Path, Path]) -> str | None:
     """The entry's conversion report with the moved output files updated, or None without a report.
 
     Only the fields that name the moved output set change, and only where the whole value is one of
-    the old paths: `output`, and each `files` item (a path string or an object's `path`). Provenance
-    and every other field are copied as they are, so a source or companion whose name merely contains
-    an old file name is left alone. A report that does not parse or lacks that shape refuses the
-    rename before anything moves."""
+    the old files: `output`, and each `files` item (a path string or an object's `path`). A value names an
+    old file by its bare name or by a path to it, relative or absolute whatever the spelling of the
+    invocation; it keeps its own form. Provenance and every other field are copied as they are, so a
+    source or companion whose name merely contains an old file name is left alone. A report that does not
+    parse or lacks that shape refuses the rename before anything moves."""
+    bare = {old.name: new.name for old, new in moves.items()}
+    identity = {os.path.normcase(os.path.abspath(old)): new.name for old, new in moves.items()}
     report = entry.with_name(entry.name + REPORT_SUFFIX)
     if not report.exists():
         return None
@@ -118,19 +120,50 @@ def _renamed_report_text(entry: Path, paths: dict[str, str]) -> str | None:
     if not isinstance(value, dict):
         raise ArtifactError(f"{report}: the conversion report is not a JSON object")
 
-    def moved(item):
-        return paths.get(item, item) if isinstance(item, str) else item
+    def moved(item: str) -> str:
+        if item in bare:
+            return bare[item]
+        base = os.path.basename(item)
+        try:
+            new_name = identity.get(os.path.normcase(os.path.abspath(item))) if base else None
+        except ValueError:
+            new_name = None
+        return item[: len(item) - len(base)] + new_name if new_name is not None else item
 
+    files = value.get("files", [])
+    if "output" in value and not isinstance(value["output"], str):
+        raise ArtifactError(f"{report}: the report's output is not a path string")
+    if not isinstance(files, list) or not all(
+        isinstance(item, str) or (isinstance(item, dict) and isinstance(item.get("path"), str)) for item in files
+    ):
+        raise ArtifactError(f"{report}: the report's files are not a list of path strings or objects with a path")
     if "output" in value:
         value["output"] = moved(value["output"])
-    files = value.get("files")
-    if isinstance(files, list):
-        for index, item in enumerate(files):
-            if isinstance(item, dict) and "path" in item:
-                item["path"] = moved(item["path"])
-            else:
-                files[index] = moved(item)
+    for index, item in enumerate(files):
+        if isinstance(item, dict):
+            item["path"] = moved(item["path"])
+        else:
+            files[index] = moved(item)
     return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+
+
+def _publish(old: Path, new: Path) -> bool:
+    """Give `old`'s file the name `new` without replacing a file another publisher put there since the plan
+    checked it (RX-1390): a hard link, which fails on an existing name, keeping `old` (True), or where the file
+    system has no hard links, a rename after checking the name is free (False: `old` is gone). Windows' rename
+    refuses an existing destination itself; a POSIX rename would replace one that appeared after the check, the
+    only window left on such a file system."""
+    try:
+        os.link(old, new)
+        return True
+    except FileExistsError:
+        raise ArtifactError(f"{new} already exists") from None
+    except OSError:
+        pass  # no hard links here (FAT, exFAT, some network shares): rename instead
+    if new.exists():
+        raise ArtifactError(f"{new} already exists")
+    os.rename(old, new)
+    return False
 
 
 def rename(entry: str | Path, new_name: str, *, numbered: bool = False) -> dict:
@@ -138,11 +171,7 @@ def rename(entry: str | Path, new_name: str, *, numbered: bool = False) -> dict:
     new_entry, renames, old_region, new_region = _plan(entry, new_name, numbered)
     names = {entry.name: new_entry.name}
     names.update({old.name: new.name for old, new in renames})
-    # Old path or bare name -> new, for the report's exact-value matches.
-    paths = dict(names)
-    paths[str(entry)] = str(new_entry)
-    paths.update({str(old): str(new) for old, new in renames})
-    report_text = _renamed_report_text(entry, paths)
+    report_text = _renamed_report_text(entry, {entry: new_entry, **dict(renames)})
     old_report = entry.with_name(entry.name + REPORT_SUFFIX)
     new_report = new_entry.with_name(new_entry.name + REPORT_SUFFIX)
     staged = None
@@ -154,46 +183,65 @@ def rename(entry: str | Path, new_name: str, *, numbered: bool = False) -> dict:
         staged = Path(staged_name)
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             stream.write(report_text)
-    done: list[tuple[Path, Path]] = []
+    # Every step leaves a loadable set if the process or host stops there (RX-1395): the continuations gain their
+    # new names beside the old ones (hard links), the entry is rewritten to name them (loadable at its old name),
+    # the entry gains its new name, and only once the set verifies at its new names are the old names removed.
+    # A file system without hard links (Windows only) moves the files instead, as before.
+    done: list[tuple[Path, Path, bool]] = []  # (old, new, linked: old still names the file)
     written = False
-    entry_moved = False
+    entry_published = False
+    entry_linked = False
     report_published = False
     try:
         for old, new in renames:
-            os.rename(old, new)
-            done.append((old, new))
+            done.append((old, new, _publish(old, new)))
         with entry.open("r+b") as stream:
             written = True
             stream.write(new_region)
             stream.flush()
             os.fsync(stream.fileno())
-        os.rename(entry, new_entry)
-        entry_moved = True
+        entry_linked = _publish(entry, new_entry)
+        entry_published = True
+        # The set is checked at its new names inside the transaction: a failure here undoes the rename.
+        with Artifact(new_entry) as artifact:
+            offset = 0
+            for file in artifact.directory.files[:-1]:
+                offset += file.payload_bytes
+                artifact.read_range(offset, 1)
+            artifact_id = artifact.artifact_id.hex()
         if staged is not None:
-            os.rename(staged, new_report)
+            _publish(staged, new_report)
             report_published = True
+        if entry_linked:
+            entry.unlink()
+        for old, _, linked in done:
+            if linked:
+                old.unlink()
+        # Last: until every old artifact name is gone, a failure rolls the set back to its old names, and their
+        # report must still be there (RX-1427).
+        if staged is not None:
             old_report.unlink()
     except BaseException:
         if report_published:
             new_report.unlink(missing_ok=True)
-        if entry_moved:
-            os.rename(new_entry, entry)
+        if entry_published:
+            if entry_linked and entry.exists():
+                new_entry.unlink()
+            else:
+                os.rename(new_entry, entry)
         if written:
             with entry.open("r+b") as stream:
                 stream.write(old_region)
-        for old, new in reversed(done):
-            os.rename(new, old)
+        for old, new, linked in reversed(done):
+            if linked and old.exists():
+                new.unlink()
+            else:
+                os.rename(new, old)
         raise
     finally:
         if staged is not None:
             staged.unlink(missing_ok=True)
     report = new_report if staged is not None else None
-    with Artifact(new_entry) as artifact:
-        offset = 0
-        for file in artifact.directory.files[:-1]:
-            offset += file.payload_bytes
-            artifact.read_range(offset, 1)
-        artifact_id = artifact.artifact_id.hex()
     others = sorted(
         str(path) for path in entry.parent.glob(entry.name + ".*") if path.is_file()
     )

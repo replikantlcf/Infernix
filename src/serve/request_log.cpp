@@ -764,6 +764,8 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
     record["request"] = request_json(context);
     record["result"] =
         Json{{"finish_reason", finish_reason_name(outcome.finish_reason)},
+             {"model_finish_reason", outcome.model_finish_reason ? Json(finish_reason_name(*outcome.model_finish_reason))
+                                                                 : Json(nullptr)},
              {"prompt_tokens", outcome.prompt_tokens},
              {"completion_tokens", outcome.completion_tokens},
              {"generated_token_ids", outcome.generated_token_ids},
@@ -782,10 +784,18 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
              {"reasoning_loop_coverage", outcome.thinking.loop_coverage},
              {"reasoning_loop_run_on_chars", outcome.thinking.loop_run_on_chars},
              {"tool_call_count", outcome.tool_calls.size()},
+             // Whether the reply's published content holds anything but whitespace (RX-703): the committed ids above
+             // still hold an excluded stop string the reply never showed. The text itself is not logged.
+             {"published_content", std::any_of(outcome.text.begin(), outcome.text.end(),
+                                               [](char c) { return c != ' ' && c != '\t' && c != '\n' && c != '\r' &&
+                                                                   c != '\f' && c != '\v'; })},
              {"tool_call_parse", tool_call_parse_json(outcome.tool_call_parse)}};
     const std::optional<double> per_output_token = time_per_output_token(outcome);
     record["timings_seconds"] = Json{
-        {"prepare", outcome.timings.prepare_seconds}, {"ttft", outcome.timings.first_token_seconds},
+        {"prepare", outcome.timings.prepare_seconds},
+        // The preparation before the first output (a hosted-tool response's later generations prepare after it).
+        {"prepare_first_output", outcome.first_output_prepare_seconds.value_or(outcome.timings.prepare_seconds)},
+        {"ttft", outcome.timings.first_token_seconds},
         {"vision", outcome.timings.vision_seconds},   {"prefill", outcome.timings.prefill_seconds},
         {"decode", outcome.timings.decode_seconds},   {"total", outcome.timings.total_seconds},
         {"output_pause_max", outcome.timings.max_output_gap_seconds ? Json(*outcome.timings.max_output_gap_seconds)
@@ -1022,10 +1032,10 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                 reasons.push_back(gpu_clock_event_reason_names(1ULL << bit));
             }
         }
-        record["gpu"] = Json{{"sm_clock_mhz", gpu.sm_clock_mhz},
-                             {"memory_clock_mhz", gpu.memory_clock_mhz},
-                             {"temperature_c", gpu.temperature_c},
-                             {"power_watts", gpu.power_watts},
+        record["gpu"] = Json{{"sm_clock_mhz", gpu.has_sm_clock ? Json(gpu.sm_clock_mhz) : Json(nullptr)},
+                             {"memory_clock_mhz", gpu.has_memory_clock ? Json(gpu.memory_clock_mhz) : Json(nullptr)},
+                             {"temperature_c", gpu.has_temperature ? Json(gpu.temperature_c) : Json(nullptr)},
+                             {"power_watts", gpu.has_power ? Json(gpu.power_watts) : Json(nullptr)},
                              {"clock_event_reasons", std::move(reasons)},
                              {"energy_joules", optional(interval.energy_joules)},
                              {"average_power_watts", optional(interval.average_power_watts)},
@@ -1095,6 +1105,18 @@ JsonlRequestLog::JsonlRequestLog(const std::string& path,
     std::error_code error;
     const std::uintmax_t existing = std::filesystem::file_size(path_, error);
     written_bytes_                = error ? 0 : static_cast<std::uint64_t>(existing);
+    // A last line a crash cut short has no terminator: the first record appended here would join it. The
+    // boundary is restored; the torn line itself is kept.
+    if (written_bytes_ != 0) {
+        std::ifstream tail(path_, std::ios::binary);
+        tail.seekg(-1, std::ios::end);
+        char last = '\n';
+        if (tail.get(last) && last != '\n') {
+            output_ << '\n';
+            output_.flush();
+            written_bytes_ += kLineTerminatorBytes;
+        }
+    }
     // An existing file already at the limit is rotated before this server writes to it.
     if (rotation_.max_bytes != 0 && written_bytes_ >= rotation_.max_bytes) {
         const std::string warning = rotate_locked();

@@ -28,11 +28,22 @@ def test_homogeneity_accepts_one_distribution_and_rejects_two():
     assert iqs_e2e.homogeneity(a, shifted)[0] < 1e-3
 
 
-def test_homogeneity_merges_rare_categories():
-    a = ["x"] * 50 + [f"rare{i}" for i in range(50)]
-    b = ["x"] * 50 + [f"other{i}" for i in range(50)]
-    p, dof = iqs_e2e.homogeneity(a, b)
-    assert dof == 1 and p == pytest.approx(1.0)
+def test_homogeneity_sees_disjoint_rare_categories():
+    # RX-1341: 40 shared items and 360 in categories of each sample's own, every one rare: merging the rare ones
+    # across both samples left two identical bins (p 1) though the samples share a tenth of their mass
+    a = ["x"] * 40 + [f"a{i // 2}" for i in range(360)]
+    b = ["x"] * 40 + [f"b{i // 2}" for i in range(360)]
+    assert iqs_e2e.homogeneity(a, b, permutations=2000)[0] < 1e-3
+    # one sparse distribution sampled twice still matches
+    rng = random.Random(9)
+    words = [f"w{i}" for i in range(300)]
+    weights = [1.0 / (i + 1) for i in range(300)]
+    same_a = rng.choices(words, weights, k=400)
+    same_b = rng.choices(words, weights, k=400)
+    assert iqs_e2e.homogeneity(same_a, same_b, permutations=2000)[0] > 1e-3
+    # a single category, or categories seen once each, leave nothing to compare
+    assert iqs_e2e.homogeneity(["x"] * 10, ["x"] * 10) == (1.0, 0)
+    assert iqs_e2e.homogeneity(["a", "b"], ["c", "d"]) == (1.0, 0)
 
 
 def test_looping_and_answers():
@@ -40,6 +51,10 @@ def test_looping_and_answers():
     assert not iqs_e2e.looping(" ".join(f"step {i} adds {i * 3}" for i in range(200)))
     assert iqs_e2e.gsm_answer("First 3 + 4 = 7, then $1,250.\nAnswer: 1,250.") == "1250"
     assert iqs_e2e.gsm_answer("no number here") is None
+    # RX-1336: a fraction or exponent is that answer, not its leading integer; signs, commas and decimals still parse
+    assert iqs_e2e.gsm_answer("Answer: 3/2") != "3" and iqs_e2e.gsm_answer("Answer: 3e2") != "3"
+    assert iqs_e2e.gsm_answer("so 3/2 of them") is None
+    assert iqs_e2e.gsm_answer("Answer: **-1,024**") == "-1024" and iqs_e2e.gsm_answer("Answer: 2.5.") == "2.5"
 
 
 def test_the_comparison_is_proven_by_any_artifacts_negative_control(tmp_path: Path) -> None:
@@ -78,9 +93,134 @@ def test_golden_hashes_are_recorded_then_disclosed(tmp_path) -> None:
     # A build may change the reproducible route's bits by a declared numerics change (model-quality.md 6.1):
     # a changed hash is reported with the new hashes, never failed.
     store = tmp_path / "golden.json"
-    first = iqs_e2e.golden(store, "a.infernix", ["x", "y"])["golden"]
+    first = iqs_e2e.golden(store, "a.infernix", "p1", ["x", "y"])["golden"]
     assert first["recorded"] and store.is_file()
-    assert iqs_e2e.golden(store, "a.infernix", ["x", "y"])["golden"]["equal"]
-    changed = iqs_e2e.golden(store, "a.infernix", ["x", "z"])["golden"]
+    assert iqs_e2e.golden(store, "a.infernix", "p1", ["x", "y"])["golden"]["equal"]
+    changed = iqs_e2e.golden(store, "a.infernix", "p1", ["x", "z"])["golden"]
     assert not changed["equal"] and changed["changed"] == [1] and changed["hashes"] == ["x", "z"]
     assert "passed" not in changed
+
+
+def test_golden_coverage_and_baseline_drift_is_not_a_numerics_change(tmp_path) -> None:
+    store = tmp_path / "golden.json"
+    iqs_e2e.golden(store, "dir/a.infernix", "p1", ["x", "y"])
+    for hashes in (["x"], ["x", "y", "z"]):          # shortened and lengthened runs
+        drift = iqs_e2e.golden(store, "other/a.infernix", "p1", hashes)["golden"]
+        assert not drift["equal"] and drift["incompatible"] and drift["changed"] == []
+        assert "different cases" in drift["detail"]
+    other_model = iqs_e2e.golden(store, "b.infernix", "p1", ["x", "y"])["golden"]
+    assert other_model["incompatible"] and "another artifact" in other_model["detail"]
+    other_prompts = iqs_e2e.golden(store, "a.infernix", "p2", ["x", "y"])["golden"]
+    assert other_prompts["incompatible"] and "another request set" in other_prompts["detail"]
+
+
+def test_sensitivity_verdict_does_not_depend_on_order_for_equal_basenames(tmp_path) -> None:
+    from types import SimpleNamespace
+    paths = []
+    for folder, control in (("a", 3), ("b", 0)):
+        (tmp_path / folder).mkdir()
+        path = tmp_path / folder / "result.json"
+        path.write_text(json.dumps({"negative_control": {"differences": control}}), encoding="utf-8")
+        paths.append(str(path))
+    forward = iqs_e2e.check_sensitivity(SimpleNamespace(results=paths))
+    backward = iqs_e2e.check_sensitivity(SimpleNamespace(results=paths[::-1]))
+    assert forward["passed"] and backward["passed"] and forward["controls"] == backward["controls"]
+    assert sorted(forward["controls"].values()) == [0, 3]
+
+
+def test_specdist_refuses_zero_samples_and_disjoint_outputs_are_inconclusive(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    args = SimpleNamespace(spec_args=["--spec", "x"], samples=0, serve="s", artifact="a", server_args=[],
+                           log=tmp_path / "log")
+    started = []
+    monkeypatch.setattr(iqs_e2e, "server", lambda *a, **k: started.append(1))
+    with pytest.raises(ValueError, match="positive"):
+        iqs_e2e.check_specdist(args)
+    assert not started
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def fake_server(exe, artifact, extra, log, concurrency=4):
+        yield "spec" if "--spec" in extra and "off" not in extra else "plain"
+
+    monkeypatch.setattr(iqs_e2e, "server", fake_server)
+    monkeypatch.setattr(iqs_e2e, "sample", lambda client, prompts, samples, arm: [
+        [f"{client}{p}-{i}" for i in range(samples)] for p in range(len(prompts))])
+    args.samples = 20
+    result = iqs_e2e.check_specdist(args)
+    assert not result["passed"] and result["inconclusive"] and result["dof"] == [0, 0, 0, 0]
+
+
+def test_a_failed_batch_returns_without_waiting_for_requests_in_flight(monkeypatch) -> None:
+    # RX-1356: one request fails while another is blocked in its transport; the batch returns at once (so the
+    # server context can stop infernix-serve) instead of waiting for the blocked one.
+    import threading
+    import time
+
+    release = threading.Event()
+
+    def chat(self, **request):
+        if request["seed"] == 0:
+            raise ConnectionError("refused")
+        release.wait(30)
+        return {"content": ""}
+
+    monkeypatch.setattr(iqs_e2e.Client, "chat", chat)
+    client = iqs_e2e.Client("http://127.0.0.1:9", "m")
+    started = time.monotonic()
+    try:
+        with pytest.raises(ConnectionError):
+            client.many([{"messages": [], "max_tokens": 1, "seed": s} for s in (1, 0, 2, 3)], workers=2)
+        assert time.monotonic() - started < 10
+    finally:
+        release.set()
+
+
+def test_specdist_arms_draw_from_disjoint_seed_streams() -> None:
+    # RX-1423: the homogeneity test assumes independent samples; arms paired by seed are not.
+    samples, prompts = 400, 4
+    seeds = [{iqs_e2e.specdist_seed(p, s, arm) for p in range(prompts) for s in range(samples)} for arm in (0, 1)]
+    assert len(seeds[0]) == len(seeds[1]) == samples * prompts and not seeds[0] & seeds[1]
+    assert max(map(max, seeds)) < 2**31
+
+
+def test_one_way_losses_at_the_margin_do_not_pass() -> None:
+    # RX-1339: seven items only the reproducible route answers of 250 (margin 0.05) and nine of 500 (0.03), none the
+    # other way, passed the normal bound although such counts arise 6.5-6.7 % of the time at a true loss on the margin
+    def routes(n: int, only_base: int, correct: int) -> tuple[list[bool], list[bool]]:
+        base = [i < correct for i in range(n)]
+        fast = [i < correct - only_base for i in range(n)]
+        return base, fast
+
+    assert not iqs_e2e.paired_loss(*routes(250, 7, 210), 0.05)["passed"]
+    assert not iqs_e2e.paired_loss(*routes(500, 9, 375), 0.03)["passed"]
+    # two-way flips that cancel, and a clean route, still pass
+    base = [i < 210 for i in range(250)]
+    fast = [(i < 205) or (210 <= i < 215) for i in range(250)]
+    assert iqs_e2e.paired_loss(base, fast, 0.05)["passed"]
+    assert iqs_e2e.paired_loss(*routes(500, 0, 375), 0.03)["passed"]
+
+
+def test_marked_answer_wins_over_later_numbers_and_zero_discordance_needs_a_sample() -> None:
+    assert iqs_e2e.gsm_answer("Work.\nAnswer: 13\nNote: this holds in 2 cases.") == "13"
+    same = [True] * 5 + [False] * 5
+    assert not iqs_e2e.paired_loss(same, list(same), 0.03)["passed"]            # 10 items cannot support 3 points
+    big = [True] * 800 + [False] * 200
+    assert iqs_e2e.paired_loss(big, list(big), 0.03)["passed"]
+
+
+def test_log_directory_is_created_before_the_server_starts(tmp_path, monkeypatch) -> None:
+    log = tmp_path / "fresh" / "nested" / "r.serve.log"
+
+    class Stop(Exception):
+        pass
+
+    def popen(*a, **k):
+        assert log.parent.is_dir()
+        raise Stop
+
+    monkeypatch.setattr(iqs_e2e.subprocess, "Popen", popen)
+    with pytest.raises(Stop):
+        with iqs_e2e.server("exe", "art", [], log):
+            pass

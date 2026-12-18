@@ -820,6 +820,9 @@ void ExpertResidency::publish_promotions() {
 
 void ExpertResidency::publish_landed() {
     auto* table = static_cast<std::int32_t*>(table_host_.data());
+    // Room for every event that may retire below, so no batch is published and then, on a failed recycle, published
+    // again (DR-202).
+    spare_events_.reserve(spare_events_.size() + in_flight_.size());
     for (auto it = in_flight_.begin(); it != in_flight_.end();) {
         const cudaError_t status = cudaEventQuery(it->done);
         if (status == cudaErrorNotReady) {
@@ -1207,11 +1210,14 @@ std::uint64_t ExpertResidency::lend_pitch() const noexcept { return pools_.empty
 std::uint64_t ExpertResidency::lend_capacity_bytes() const noexcept {
     if (pools_.empty()) { return 0; }
     // Over every pool, not the one lend_pool now ranks first by its free run: a lease in the largest pool must not
-    // lower the quote of what fits once it is returned.
-    std::vector<LendPoolShape> shapes;
-    shapes.reserve(pools_.size());
-    for (const Pool& pool : pools_) { shapes.push_back({pool.frames, pool.pitch}); }
-    return expert_offload::lend_capacity_bytes(shapes);
+    // lower the quote of what fits once it is returned. One pool's shape at a time, so this noexcept quote allocates
+    // nothing (a vector of the shapes could fail under memory pressure and end the process; RX-1154).
+    std::uint64_t best = 0;
+    for (const Pool& pool : pools_) {
+        const LendPoolShape shape{pool.frames, pool.pitch};
+        best = std::max(best, expert_offload::lend_capacity_bytes(std::span<const LendPoolShape>(&shape, 1)));
+    }
+    return best;
 }
 
 ExpertResidency::LendCapacity ExpertResidency::lend_capacity(std::uint32_t frames) const {

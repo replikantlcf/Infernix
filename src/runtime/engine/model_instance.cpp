@@ -53,9 +53,7 @@ void validate_common_engine_options(const EngineOptions& options) {
     if (options.artifact_path.empty()) {
         throw std::invalid_argument("Engine artifact_path must not be empty");
     }
-    // .infernix and .ninfer name the same v3 container (Infernix began as a fork of NInfer).
-    if (const auto extension = options.artifact_path.extension();
-        extension != ".infernix" && extension != ".ninfer") {
+    if (!artifact_extension(options.artifact_path)) {
         throw std::invalid_argument("Infernix accepts only .infernix and .ninfer artifacts");
     }
     if (options.max_context == 0) {
@@ -325,6 +323,18 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     out += ";lossless=" + std::to_string(options.lossless ? 1 : 0);
     // The 8-bit activation routes change the KV and state their calls write (decode, short and prefill calls).
     if (options.a8_activations) { out += ";a8"; }
+    // Prefill groups change a grouped prompt's arithmetic on the fast route (Qwen3.5's prefill-groups fast path): a cache
+    // saved with them on holds grouped histories a server with them off would not compute (RX-1332). The exact routes
+    // are request-invariant, so grouping cannot change their bits.
+    if (!options.prefill_groups && options.fast_paths && !options.lossless) { out += ";prefill_groups_off"; }
+    // The original prompt-attention kernels accumulate differently from the fast ones (RX-1310): where one applies, the
+    // states a prompt leaves are its own.
+    if (options.kv_cache == KvCacheStorage::Nvfp4Group16 && options.original_nvfp4_prefill_kernel) {
+        out += ";original_nvfp4_prefill";
+    }
+    if (options.kv_cache == KvCacheStorage::Int8Group64 && options.original_int8_prefill_kernel) {
+        out += ";original_int8_prefill";
+    }
     const auto stamp = [](const std::filesystem::path& file) {
         std::error_code e;
         const auto bytes = std::filesystem::file_size(file, e);
@@ -360,7 +370,9 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     if (options.expert_tail_skip != 0) { out += ";tail_skip=" + std::to_string(options.expert_tail_skip); }
     for (const FastPath path : options.fast_path_candidates) { out += std::string(",") + fast_path_name(path); }
     for (const FastPath path : options.fast_path_exclusions) { out += std::string(",-") + fast_path_name(path); }
-    out += ";build=" + options.context_cache.hybrid.persistent_identity;
+    // A caller that names no build (an in-tree SDK user) gets the running executable's: a cache never crosses builds.
+    const std::string& identity = options.context_cache.hybrid.persistent_identity;
+    out += ";build=" + (identity.empty() ? process_binary_identity() : identity);
     // The reproducible route's bits hold for one GPU: split-K and wave-filling shares follow the SM count.
     out += ";device=" + std::string(device.name) + ";cc=" + std::to_string(device.major) + "." +
            std::to_string(device.minor) + ";sm=" + std::to_string(device.multiProcessorCount);
@@ -498,7 +510,8 @@ void plan_qwen3_5_program(EnginePlan& plan, const EngineOptions& options, const 
         const OffloadedFrames estimate =
             estimate_offloaded_frames(*instance.model, sequence, reservation,
                                       planned_start_device_bytes(vram.weights_bytes, vram.draft_screen_bytes.value_or(0),
-                                                                 0, vram.adapter_bytes.value_or(0)),
+                                                                 vram.dspine_head_write_bytes.value_or(0),
+                                                                 vram.adapter_bytes.value_or(0)),
                                       open_vram_budget_source(device.device, options.vram_past_budget)->query(),
                                       *offload, device);
         vram.expert_frames      = estimate.frames;
@@ -697,6 +710,15 @@ void resolve_auto_speculative_backend(EngineOptions& options, models::Architectu
 
 EngineOptions normalize_engine_options(EngineOptions options, models::Architecture architecture,
                                        bool offloaded_experts, const ArtifactHeads& heads) {
+    // The prefix cache file and SSD directory once, against the directory the Engine started in: the save at stop
+    // writes where startup read, and the kept SSD file beside it, whatever directory the host has changed to since
+    // (RX-1229; infernix-serve resolves its options the same way).
+    if (auto& file = options.context_cache.hybrid.persistent_file; !file.empty()) {
+        file = std::filesystem::absolute(file).lexically_normal();
+    }
+    if (auto& ssd = options.context_cache.ssd_directory; !ssd.empty()) {
+        ssd = std::filesystem::absolute(ssd).lexically_normal();
+    }
     switch (options.purpose) {
     case EnginePurpose::Generation:
         break;
@@ -1310,7 +1332,8 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         if (options.lossless) { o.prefill_cpu_split = false; }
         // --expert-state off: no file and no calibrated seed (the cache starts empty).
         o.expert_seed = !options.expert_state_off;
-        if (!options.expert_state_path.empty()) {
+        // Off is no file at all: a path the options also carry is neither read nor written (RX-1290).
+        if (!options.expert_state_path.empty() && !options.expert_state_off) {
             // The state belongs to the artifact: its experts and their records, not the build or KV format.
             std::error_code error;
             const auto size         = std::filesystem::file_size(options.artifact_path, error);
@@ -1496,6 +1519,9 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     if (planned != nullptr) {
         if (const std::uint64_t screen = instance->parameters.draft_screen_bytes(); screen != 0) {
             planned->vram.draft_screen_bytes = screen;
+        }
+        if (const std::uint64_t dspine = instance->parameters.dspine_head_write_bytes(); dspine != 0) {
+            planned->vram.dspine_head_write_bytes = dspine;
         }
         if (const std::uint64_t adapter = instance->parameters.adapter_bytes(); adapter != 0) {
             planned->vram.adapter_bytes = adapter;
@@ -1910,6 +1936,10 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
             // A DSpine drafter's ring rides in every snapshot: it belongs to that drafter artifact.
             std::string cache_signature = signature;
             append_draft_signature(cache_signature, instance->model->info().draft_artifact_id);
+            // The dense projections' prompt arithmetic (q8-dual-int8, q8-dual-int8-input on the Qwen3.6-35B-A3B): prompt-computed
+            // KV and state differ between the routes, so a saved state restores under its own only.
+            cache_signature += models::qwen3_5::prompt_dense_signature(
+                models::qwen3_5::select_fast_paths(*instance->model, options));
             const runtime::prefix_cache::PersistResult loaded =
                 instance->program->attach_hybrid_cache_file(
                     file, hybrid_cache_fingerprint(options, cache_signature, device.props),
@@ -1979,7 +2009,8 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     // Model metadata for /v1/models. The architecture owns the dimension facts; the Engine adds the
     // registered identity and the artifact-measured element and payload totals. The effective
     // context ceiling is a property of this instance, so it is not part of the model facts.
-    ModelMetadata metadata = base_metadata(instance->model->info().name, instance->model->config().text.vocab_size,
+    // n_vocab is the tokenizer's public domain, not the head's padded rows: the SDK and Serve guards read it (RX-1115).
+    ModelMetadata metadata = base_metadata(instance->model->info().name, instance->model->resources().public_token_count,
                                            instance->model->config().text.hidden_size,
                                            instance->model->config().text.max_position_embeddings);
     // Total logical elements and encoded payload bytes over the artifact's distinct weight parents.

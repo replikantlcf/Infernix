@@ -31,6 +31,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -388,7 +389,7 @@ std::uint32_t checked_token_count(std::size_t count) {
 // The request's live ngram index over its final prompt tokens and tool sources, built on the
 // preparing thread so the Engine worker only moves it into the admitted request.
 void build_ngram_index(PreparedPromptData& prompt) {
-    auto index = std::make_unique<runtime::speculative::NgramProposer>();
+    auto index = std::make_unique<runtime::speculative::NgramProposer>(1U << 20, 1U << 19, /*lazy_storage=*/true);
     index->set_boundaries(prompt.ngram_boundaries);
     index->ingest(prompt.token_ids);
     for (const auto& source : prompt.ngram_sources) { index->ingest(source); }
@@ -599,7 +600,19 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
 ModelSamplingDefaults sampling_presets(std::string_view json) {
     nlohmann::json value;
     try {
-        value = nlohmann::json::parse(json);
+        // A repeated member would silently keep the last one (a greedy preset turned into a sampled one): refused (RX-519).
+        std::vector<std::set<std::string>> seen;
+        value = nlohmann::json::parse(
+            json, [&seen](int, nlohmann::json::parse_event_t event, nlohmann::json& parsed) mutable {
+                if (event == nlohmann::json::parse_event_t::object_start) {
+                    seen.emplace_back();
+                } else if (event == nlohmann::json::parse_event_t::object_end) {
+                    seen.pop_back();
+                } else if (event == nlohmann::json::parse_event_t::key && !seen.back().insert(parsed.get<std::string>()).second) {
+                    throw std::invalid_argument("sampling.json: repeated member " + parsed.get<std::string>());
+                }
+                return true;
+            });
     } catch (const nlohmann::json::exception& error) {
         throw std::invalid_argument(std::string("sampling.json: ") + error.what());
     }
@@ -1318,6 +1331,7 @@ ChatTokens Frontend::tokenize_chat(PromptInput input) const {
     // turn's body and its "<|im_end|>"; the header (its role word and newline) is prompt text.
     const auto bytes = [&](std::size_t i) { return impl_->tokenizer->decode_token_bytes(out.ids[i]); };
     const std::size_t count = out.ids.size();
+    std::size_t marked      = 0;
     for (std::size_t i = 0; i < count;) {
         if (bytes(i) != "<|im_start|>") {
             ++i;
@@ -1339,8 +1353,22 @@ ChatTokens Frontend::tokenize_chat(PromptInput input) const {
         // An assistant turn with no <|im_end|> is a generation prompt (nothing written yet), not output.
         if (role == "assistant" && end < count) {
             for (std::size_t k = body; k <= end; ++k) { out.generated[k] = 1; }
+            ++marked;
         }
         i = end + 1;
+    }
+    // Every assistant message is a closed turn, except a final one the continuation leaves open. A template whose turns
+    // are not ChatML's leaves some unfound: the mask then says nothing (DR-780).
+    std::size_t assistants = static_cast<std::size_t>(std::count_if(
+        messages.begin(), messages.end(),
+        [](const fi::ChatMessage& message) { return message.role == ChatRole::Assistant; }));
+    if (options.continuation == PromptContinuationMode::ContinueFinalAssistant && !messages.empty() &&
+        messages.back().role == ChatRole::Assistant) {
+        --assistants;
+    }
+    if (marked != assistants) {
+        out.generated.assign(out.ids.size(), 0);
+        out.generated_marked = false;
     }
     return out;
 }

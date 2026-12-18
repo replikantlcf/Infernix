@@ -49,6 +49,10 @@ struct State {
     std::string call_body;                   // the open call's bytes
     bool terminal                  = false;
     std::uint32_t reasoning_tokens = 0;
+    // The tokens of the canonical thinking block, whatever the output shows (DR-367): raw output keeps no phase, so
+    // raw_phase follows the blocks for it.
+    std::uint32_t canonical_reasoning_tokens = 0;
+    Phase raw_phase                          = Phase::Between;
     std::optional<std::uint32_t> matched_stop_order;
     std::uint32_t model_thinking_tokens = 0;
     std::uint32_t injected_tokens       = 0;
@@ -486,6 +490,20 @@ public:
         if (s.thinking.loop != ReasoningLoopAction::Off) {
             throw std::invalid_argument("the reasoning-loop guard is not available for Inkling 2 yet");
         }
+        // Raw output is one content channel, with no thinking accounting: a reasoning stop could never match and a
+        // thinking budget would not be enforced. Refused rather than ignored (RX-956, RX-968).
+        if (s.output.raw) {
+            if (s.thinking.budget) {
+                throw std::invalid_argument("Inkling 2: a thinking budget needs split output; raw output does not count "
+                                            "thinking");
+            }
+            for (const StopString& stop : s.policy.strings) {
+                if (stop.channel == OutputChannel::Reasoning) {
+                    throw std::invalid_argument("a reasoning stop string needs split output; raw output has one "
+                                                "channel");
+                }
+            }
+        }
         if (s.thinking_control == nullptr || s.thinking_control->empty() ||
             s.thinking_control->back() != s.markers.end_message) {
             throw std::invalid_argument("inkling2 output session: the thinking control must end with <|end_message|>");
@@ -665,6 +683,17 @@ public:
                     StopMatch* best) const {
         const text::DecodedTokenView decoded = s.tokenizer->decoded_token(token);
         if (raw) {
+            // The blocks' phase without their parse: a thinking block between blocks opens reasoning, an answer or a
+            // call block anything else, and the end of a message closes either.
+            if (state.raw_phase == Phase::Between) {
+                if (token == s.markers.thinking) {
+                    state.raw_phase = Phase::Reasoning;
+                } else if (content_opener(token) || token == s.markers.tool_call) {
+                    state.raw_phase = Phase::Content;
+                }
+            } else if (token == s.markers.end_message) {
+                state.raw_phase = Phase::Between;
+            }
             feed_text(state, OutputChannel::Content, decoded.bytes, emitted, committed, best);
             return;
         }
@@ -838,6 +867,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         const auto count    = static_cast<std::uint32_t>(index + 1);
         const TokenId token = tokens[index];
         const bool thinking = !m.raw && state.phase == Phase::Reasoning;
+        if ((m.raw ? state.raw_phase : state.phase) == Phase::Reasoning) { ++state.canonical_reasoning_tokens; }
         if (thinking) {
             ++state.reasoning_tokens;
             ++state.model_thinking_tokens;
@@ -921,6 +951,7 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
     State& state = m.preview;
     for (std::size_t index = 0; index < tokens.size(); ++index) {
         if (state.phase == Phase::Reasoning) { ++state.reasoning_tokens; }
+        if ((m.raw ? state.raw_phase : state.phase) == Phase::Reasoning) { ++state.canonical_reasoning_tokens; }
         m.feed_token(state, tokens[index], m.preview_output, static_cast<std::uint32_t>(index + 1), nullptr);
     }
     if (state.phase != Phase::Between) {
@@ -1050,6 +1081,10 @@ ToolCallParseDiagnostics OutputSession::tool_call_parse_diagnostics() const noex
 
 std::uint32_t OutputSession::reasoning_tokens() const noexcept {
     return impl_ != nullptr ? impl_->committed.reasoning_tokens : 0;
+}
+
+std::uint32_t OutputSession::canonical_reasoning_tokens() const noexcept {
+    return impl_ != nullptr ? impl_->committed.canonical_reasoning_tokens : 0;
 }
 
 ThinkingBudgetStats OutputSession::thinking_stats() const noexcept {

@@ -72,6 +72,7 @@ import argparse
 import heapq
 import json
 import math
+import os
 import struct
 import sys
 from collections import OrderedDict
@@ -104,15 +105,16 @@ CPU_JOBS = 16               # ProgramOptions::cpu_expert_jobs: CPU-served misses
 SEED_COUNT_CAP = 16         # the warm start caps every saved count (kSeedCountCap)
 SEED_SHARE = 0.5            # and loads at most this share of the frames (kSeedShare)
 
-PREFILL, FORCED, DECODE, VERIFY, GRAPH = 0, 1, 2, 3, 4
+PREFILL, FORCED, DECODE, VERIFY, GRAPH, PHASE = 0, 1, 2, 3, 4, 5
+PRIME, WARMUP, MEASURED = 0, 1, 2  # RouteTracePhase: a benchmark's marks (version 3)
 KIND_NAMES = {PREFILL: 'prefill', FORCED: 'forced', DECODE: 'decode', VERIFY: 'verify'}
 RESIDENT, SHADOW = 1, 2
 
 HEADER_FIELDS = ('version', 'layers', 'experts', 'top_k', 'frames', 'max_columns', 'lanes', 'max_width',
                  'mtp_draft_tokens', 'ngram_draft_tokens', 'prefill_chunk')
 # The engine's route-trace version (route_trace.h). Version 2 stamps each round's eighth header word
-# with the round's expert-pool frame count; version 1 left it reserved (0).
-TRACE_VERSION = 2
+# with the round's expert-pool frame count; version 1 left it reserved (0). Version 3 adds Phase records (DR-855).
+TRACE_VERSION = 3
 DEFAULT_POLICIES = 'lfu:8,lfu:16,lfu:32,lfu:64,lfu:128,lfu:256,lru,clock'
 
 
@@ -130,6 +132,8 @@ class Round:
     live: np.ndarray    # bool [columns]
     routes: np.ndarray  # int32 [layers, columns, top_k]
     frames: int = 0     # the expert pool's frame count this round ran with (0: not recorded)
+    phase: int = -1     # the benchmark phase marked before it (PRIME, WARMUP, MEASURED), -1 in an unmarked trace
+    test: int = -1      # and the benchmark's test it belongs to
 
 
 @dataclass
@@ -137,10 +141,12 @@ class Trace:
     header: dict
     rounds: list = field(default_factory=list)
     graphs: list = field(default_factory=list)
+    phases: list = field(default_factory=list)  # (round index, phase, test) of each Phase record
 
 
 def read_trace(path):
-    """Parses a route trace (route_trace.h). Graph records go to Trace.graphs."""
+    """Parses a route trace (route_trace.h). Graph records go to Trace.graphs, Phase records to Trace.phases and to the
+    phase and test of the rounds after them."""
     with open(path, 'rb') as f:
         data = f.read()
     if len(data) < 64:
@@ -152,12 +158,19 @@ def read_trace(path):
     layers, top_k = header['layers'], header['top_k']
     trace = Trace(header)
     off = 64
+    phase = test = -1
     while off < len(data):
         if off + 32 > len(data):
             raise ValueError(f'{path}: truncated record at byte {off}')
         head = struct.unpack_from('<8I', data, off)
         off += 32
         kind = head[0]
+        if kind == PHASE:
+            if head[1] > MEASURED:
+                raise ValueError(f'{path}: unknown phase {head[1]} at byte {off - 32}')
+            phase, test = head[1], head[2]
+            trace.phases.append((len(trace.rounds), phase, test))
+            continue
         if kind == GRAPH:
             trace.graphs.append({'family': head[1], 'batch': head[2], 'width': head[3],
                                  'free_before': head[4] | head[5] << 32, 'free_after': head[6] | head[7] << 32})
@@ -176,17 +189,23 @@ def read_trace(path):
         off += (columns + 3) // 4 * 4
         routes = np.frombuffer(data, np.int32, layers * top_k * columns, off).reshape(layers, columns, top_k)
         off += 4 * layers * top_k * columns
-        trace.rounds.append(Round(kind, rows, width, tokens, budget, position, lanes, live, routes, frames))
+        trace.rounds.append(Round(kind, rows, width, tokens, budget, position, lanes, live, routes, frames, phase, test))
     return trace
 
 
 def write_trace(path, header, rounds):
-    """Writes rounds in the engine's route-trace format (for synthetic traces and tests)."""
+    """Writes rounds in the engine's route-trace format (for synthetic traces and tests): a round whose phase or test
+    differs from the round before it gets a Phase record first, as the engine writes them."""
     words = [header.get(name, 0) for name in HEADER_FIELDS]
     words[0] = TRACE_VERSION
     with open(path, 'wb') as f:
         f.write(struct.pack('<8s14I', b'NRTRACE1', *words, 0, 0, 0))
+        marked = (-1, -1)
         for r in rounds:
+            mark = (getattr(r, 'phase', -1), getattr(r, 'test', -1))
+            if mark[0] >= 0 and mark != marked:
+                f.write(struct.pack('<8I', PHASE, mark[0], mark[1], 0, 0, 0, 0, 0))
+                marked = mark
             columns = r.rows * r.width
             f.write(struct.pack('<8I', r.kind, columns, r.rows, r.width, r.tokens, r.budget, r.position,
                                 getattr(r, 'frames', 0)))
@@ -242,8 +261,12 @@ def use_counts(traces, num_keys, experts):
     counts = np.zeros(num_keys, np.int64)
     for trace in traces:
         for r in trace.rounds:
-            routes = r.routes[:, r.live, :]
-            keys = routes.reshape(routes.shape[0], -1) + (np.arange(routes.shape[0]) * experts)[:, None]
+            routes = r.routes[:, r.live, :].astype(np.int64)
+            if (routes < -1).any() or (routes >= experts).any():
+                raise ValueError(f'a round routes an expert outside 0..{experts - 1}')
+            flat = routes.reshape(routes.shape[0], -1)
+            # -1 is a column that layer routed no expert for: masked before the layer offset is added.
+            keys = (flat + (np.arange(routes.shape[0]) * experts)[:, None])[flat >= 0]
             np.add.at(counts, keys.ravel(), 1)
     return counts
 
@@ -303,7 +326,11 @@ class Metrics:
         out['demotions_per_token'] = self.events['demotions'] / gen_tokens if gen_tokens else 0.0
         # The link's share (candidates D12 + PUB-22, review 2026-10-24 §7.2): every VRAM admission is one
         # record over the link, a decode miss is served by the CPU or the link.
-        out['decode_vram_misses_per_token'] = (decode_live - decode_hits) / gen_tokens if gen_tokens else 0.0
+        # The decode misses are those of decode and verification rounds, so their tokens are the denominator: a
+        # forced token's own misses are not in the numerator.
+        decode_tokens = sum(k[x]['tokens'] for x in (DECODE, VERIFY))
+        out['decode_tokens'] = decode_tokens
+        out['decode_vram_misses_per_token'] = (decode_live - decode_hits) / decode_tokens if decode_tokens else 0.0
         out['promotions_per_token'] = self.events['promotions'] / gen_tokens if gen_tokens else 0.0
         return out
 
@@ -1411,8 +1438,10 @@ _TRACES = None
 
 def _load(paths):
     global _TRACES
-    if _TRACES is None or _TRACES[0] != paths:
-        _TRACES = (paths, [read_trace(p) for p in paths])
+    # Keyed by the files' identity, not only their names: a trace replaced at the same path is read again.
+    identity = tuple((p, s.st_mtime_ns, s.st_size, s.st_ino) for p, s in ((p, os.stat(p)) for p in paths))
+    if _TRACES is None or _TRACES[0] != identity:
+        _TRACES = (identity, [read_trace(p) for p in paths])
     return _TRACES[1]
 
 
@@ -1436,7 +1465,7 @@ def run_config(paths, config, counts=None):
     traces = _load(tuple(paths))
     header = traces[0].header
     rounds = [r for t in traces for r in t.rounds]
-    sim = TierSim(header, prior_counts=counts, **config)
+    sim = TierSim(header, prior_counts=counts, **{k: v for k, v in config.items() if k != 'prior_id'})
     sim.run(rounds)
     return {'config': config, **sim.summary()}
 
@@ -1526,10 +1555,18 @@ def main(argv=None):
         ram = [(ram_slots_for_mib(int(x)), int(x)) for x in args.ram_mib.split(',')]
     for prior in args.priors.split(','):
         counts = None
+        prior_id = prior
         if prior == 'oracle':
             counts = use_counts(traces, n, header['experts'])
         elif prior.startswith('profile:'):
-            counts = use_counts([read_trace(prior[8:])], n, header['experts'])
+            profile = read_trace(prior[8:])
+            have = tuple(profile.header[x] for x in ('layers', 'experts', 'top_k'))
+            want = tuple(header[x] for x in ('layers', 'experts', 'top_k'))
+            if have != want:  # its expert ids would be read as another model's
+                raise SystemExit(f'{prior[8:]}: {have[0]} layers x {have[1]} experts, top-{have[2]}; the measured '
+                                 f'traces have {want[0]} x {want[1]}, top-{want[2]}')
+            counts = use_counts([profile], n, header['experts'])
+            prior_id = prior  # each profile file is its own prior: results and verdicts carry the whole name
             prior = 'profile'
         for mode in args.modes.split(','):
             for vram in (int(x) for x in args.vram.split(',')):
@@ -1538,7 +1575,8 @@ def main(argv=None):
                         for seed in seeds:
                             for vram_policy in vram_policies:
                                 config = {'vram': vram, 'ram_slots': slots, 'policy': policy, 'mode': mode,
-                                          'prior': prior, 'demotion_allowance': args.demotion_allowance,
+                                          'prior': prior, 'prior_id': prior_id,
+                                          'demotion_allowance': args.demotion_allowance,
                                           'reserve': not args.no_reserve,
                                           'prefetch_after_prefill': args.prefetch_after_prefill,
                                           'vram_budget': args.vram_budget, 'prompt_seed': seed,
@@ -1555,7 +1593,7 @@ def main(argv=None):
     cells = {}
     for result in results:
         c = result['config']
-        cells.setdefault((c['prior'], c['mode'], c['vram'], c['ram_slots'], result['ram_mib'],
+        cells.setdefault((c['prior_id'], c['mode'], c['vram'], c['ram_slots'], result['ram_mib'],
                           format_prompt_seed(c['prompt_seed']), c['vram_policy']), []).append(result)
     verdicts = []
     for (prior, mode, vram, slots, mib, seed, vram_policy), group in cells.items():
@@ -1582,22 +1620,24 @@ def main(argv=None):
         verdict = policy_verdict(reads)
         if verdict:
             verdicts.append({'prior': prior, 'mode': mode, 'vram': vram, 'ram_slots': slots, 'prompt_seed': seed,
-                             **verdict})
+                             'vram_policy': vram_policy, **verdict})
             print(f'Q13: {verdict["policy"]}' + (f' (deviation: {verdict["reads"]} vs {verdict["best_lfu"]} '
                                                 f'{verdict["best_lfu_reads"]} SSD reads)' if verdict['deviation']
                                                 else f' ({verdict["reads"]} SSD reads)'))
     # Q13 over every V and RAM size of one prior and mode: total SSD reads per policy.
     overall = []
-    for prior, mode in dict.fromkeys((r['config']['prior'], r['config']['mode']) for r in results):
+    for prior, mode, vram_policy in dict.fromkeys(
+            (r['config']['prior_id'], r['config']['mode'], r['config']['vram_policy']) for r in results):
         totals = {}
         for result in results:
             c = result['config']
-            if (c['prior'], c['mode']) == (prior, mode):
+            if (c['prior_id'], c['mode'], c['vram_policy']) == (prior, mode, vram_policy):
                 totals[c['policy']] = totals.get(c['policy'], 0) + result['total']['ssd_reads']
         verdict = policy_verdict(totals)
         if verdict:
-            overall.append({'prior': prior, 'mode': mode, 'totals': totals, **verdict})
-            print(f'\nQ13 over every V and RAM size, {mode}, prior {prior} (SSD reads {totals}): {verdict["policy"]}'
+            overall.append({'prior': prior, 'mode': mode, 'vram_policy': vram_policy, 'totals': totals, **verdict})
+            print(f'\nQ13 over every V and RAM size, {mode}, prior {prior}, VRAM policy {vram_policy} '
+                  f'(SSD reads {totals}): {verdict["policy"]}'
                   + (' (deviation from decayed LFU)' if verdict['deviation'] else ''))
     if args.json:
         with open(args.json, 'w') as f:

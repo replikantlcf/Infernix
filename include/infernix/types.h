@@ -308,7 +308,8 @@ enum class FastPath : std::uint8_t {
     // Inkling 2 prompt calls over INT8 KV (full-attention visits): the scores' products on int8 tensor cores over the pool's own key
     // codes, each row's query quantized to int8 per 64 values, where the default route decodes the keys to BF16.
     PromptInt8Scores,
-    // Qwen4-35B-A3B with Q8 dense weights: the wide dense projections of prefill calls (ops::LinearRoutes::Q8DualInt8)
+    // Qwen4-35B-A3B and Qwen3.6-35B-A3B (candidate there: its [2048,4096] output projections) with Q8 dense weights: the wide
+    // dense projections of prefill calls (ops::LinearRoutes::Q8DualInt8)
     // run on int8 tensor cores with each activation as a 16-bit fixed point per 32 values (two int8 limbs under a
     // power-of-two scale: exact for every value within 2^8 of its group's largest) and each 32-value group's exact
     // integer sum times its weight scale added to an FP32 chain, instead of BF16 MMA over weights rounded to BF16.
@@ -322,9 +323,13 @@ enum class FastPath : std::uint8_t {
     // stay exact, so a column's bits depend on its expert's column count in the call, which grouped prompts share;
     // decode and verification keep the exact route.
     ExpertFp8Pair,
+    // Qwen3.6-35B-A3B (Q8 dense weights): the prompt calls' input projections (GDN [12288,2048], attention [9216,2048]) on
+    // q8-dual-int8's int8 tensor cores as Q8DualInt8 takes the output projections ([2048,4096]); the same arithmetic,
+    // its own switch so the two arms measure apart. Prompt calls only; the prefix-cache signature names it.
+    Q8DualInt8Input,
 };
 
-inline constexpr std::array<FastPath, 47> kFastPaths{
+inline constexpr std::array<FastPath, 48> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -350,7 +355,8 @@ inline constexpr std::array<FastPath, 47> kFastPaths{
     FastPath::BlockVerification,   FastPath::UniverTrees,
     FastPath::GdnTreeClosedForm,   FastPath::GumbelSampling,
     FastPath::PrefillGroups,       FastPath::PromptPv16,
-    FastPath::PromptInt8Scores,    FastPath::Q8DualInt8};
+    FastPath::PromptInt8Scores,    FastPath::Q8DualInt8,
+    FastPath::Q8DualInt8Input};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -401,6 +407,7 @@ inline constexpr std::array<FastPath, 47> kFastPaths{
     case FastPath::PromptInt8Scores: return "prompt-int8-scores";
     case FastPath::Q8DualInt8: return "q8-dual-int8";
     case FastPath::ExpertFp8Pair: return "expert-fp8-pair";
+    case FastPath::Q8DualInt8Input: return "q8-dual-int8-input";
     }
     return "unknown";
 }
@@ -614,7 +621,8 @@ struct Diagnostic {
 struct DiagnosticObserver {
     // Receives every diagnostic, from the worker thread, the Engine's helper threads (the startup
     // constraint warm-up, expert offload workers), the destructor, or a core CUDA failure on any
-    // thread, so it must be thread-safe; the product decides which levels to show. Without a
+    // thread, so it must be thread-safe; the product decides which levels to show. A callback on the
+    // worker thread may call the Engine's memory_summary and reset_memory_peaks. Without a
     // callback, Info and above go to stderr. Callback exceptions are ignored so a logging failure
     // cannot disturb execution.
     std::function<void(const Diagnostic& diagnostic)> callback;
@@ -661,6 +669,10 @@ private:
 // rounded state. Device snapshots stay exact.
 enum class HybridHostStatePrecision : std::uint8_t { Fp32, Fp24, Bf16 };
 
+// What a benchmark's requests are, in the route trace (Engine::mark_route_trace_phase): its CUDA-graph priming requests,
+// a test's warm-up repetitions, or its measured ones.
+enum class RouteTracePhase : std::uint32_t { Prime = 0, Warmup = 1, Measured = 2 };
+
 // Prefix-cache tuning. Every field is optional: Engine construction derives the unset ones from
 // max_concurrency, prefill_chunk and whether a Host tier exists (ContextCacheOptions::host_capacity_bytes,
 // sized automatically when unset, 0 disables it), and Engine::options() reports the effective values.
@@ -682,6 +694,7 @@ struct HybridPrefixCacheOptions {
     // and restored from it at startup, but only when it was written for the same artifact, KV and
     // state formats and `persistent_identity` (the product binary's build). Empty disables it.
     std::filesystem::path persistent_file;
+    // Empty: the running executable's path, size and time stand for the build.
     std::string persistent_identity;
     // Lets the product abandon the save at shutdown (infernix-serve: Ctrl+C during the stop).
     PrefixCacheSaveControl persistent_save;
@@ -831,7 +844,8 @@ struct EngineOptions {
     // artifact's) the cache is seeded from the model's built-in calibrated expert order instead (half the
     // frames on the 122B), and only a given file is saved.
     std::filesystem::path expert_state_path;
-    // --expert-state off: no file and no seed, so the expert cache starts empty (cold benchmarks).
+    // --expert-state off: no file and no seed, so the expert cache starts empty (cold benchmarks); it wins over
+    // expert_state_path, which is then neither read nor written.
     bool expert_state_off = false;
     // Offloaded experts' stripe (tools/flash_next/expert_stripe.py): the tail of every routed
     // expert record on a second drive, read beside each record's head in the artifact when the SSD
@@ -840,7 +854,7 @@ struct EngineOptions {
     // Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B): writes the internal per-round route
     // trace (runtime/expert_offload/route_trace.h) to this file, truncating it at startup. Empty
     // (default): no trace is written and the run is numerically unchanged. Programs without
-    // offloaded experts ignore it.
+    // offloaded experts ignore it. Engine::mark_route_trace_phase marks a benchmark's phases in it.
     std::filesystem::path route_trace_path;
     std::size_t grammar_cache_bytes    = 256ULL * 1024 * 1024;
     // Message the model receives when it hits its thinking budget, closed as the chat template
@@ -1205,6 +1219,9 @@ struct ConstrainedDraw {
     std::vector<float> probabilities;
     // The permitted tokens' share of the whole next-token distribution.
     float mass = 0.0F;
+    // Its natural log (at most 0), computed in the log domain: finite where `mass` underflows FP32, so a forced
+    // token's log-probability stays exact however improbable the token (DR-329).
+    float log_mass = 0.0F;
     // For a step with an observe list: the log-probabilities of its tokens in their order, and
     // the step's largest log-probability (both over the whole distribution, temperature 1, from
     // the logits the sampler reads, before penalties). Empty and 0 otherwise.
@@ -1626,6 +1643,10 @@ struct PromptInput {
 struct ChatTokens {
     std::vector<TokenId> ids;
     std::vector<std::uint8_t> generated;
+    // False when the template's assistant turns could not all be located in the rendered chat (a custom template
+    // without the family's turn delimiters): generated is then all 0 and attributes nothing, and a consumer that
+    // scores the model's own tokens must refuse the chat rather than score none of it (DR-780).
+    bool generated_marked = true;
 };
 
 enum class RequestErrorKind : std::uint8_t {
@@ -2495,6 +2516,8 @@ struct EnginePlanVram {
     // LoRA adapter's factors (--lora, Qwen3.5 dense) and an ablation sidecar's direction (--ablate, every model); their
     // per-call workspace is in workspace_bytes. Empty when the start has none.
     std::optional<std::uint64_t> draft_screen_bytes;
+    // --spec dspine's head-write table (the drafter's rank x the vocabulary in BF16), read every round (DR-581).
+    std::optional<std::uint64_t> dspine_head_write_bytes;
     std::optional<std::uint64_t> adapter_bytes;
     // Left free for the display and other programs (--vram-headroom-mib or the automatic headroom).
     std::uint64_t headroom_bytes = 0;

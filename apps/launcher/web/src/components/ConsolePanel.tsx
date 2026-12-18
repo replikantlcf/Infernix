@@ -131,14 +131,19 @@ export function ConsolePanel({
     count: filtered.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 20,
+    // A line keeps its measured height whatever its position is (filters and the log's rollover shift positions).
+    getItemKey: (index) => filtered[index]?.seq ?? index,
     overscan: 24,
   });
 
+  // Follows the newest line, not the count: once the log is full a new line replaces the oldest and the count stays
+  // (RX-879).
+  const newestSeq = filtered.length > 0 ? filtered[filtered.length - 1].seq : -1;
   useEffect(() => {
     if (follow && filtered.length > 0) {
       virtualizer.scrollToIndex(filtered.length - 1, { align: "end" });
     }
-  }, [follow, filtered.length, virtualizer]);
+  }, [follow, filtered.length, newestSeq, virtualizer]);
 
   const onScroll = () => {
     const el = scrollRef.current;

@@ -32,6 +32,60 @@ def _sharded(path: Path) -> bytes:
     return identity
 
 
+def _loads(entry: Path) -> bool:
+    try:
+        with Artifact(entry) as artifact:
+            offset = 0
+            for file in artifact.directory.files[:-1]:
+                offset += file.payload_bytes
+                artifact.read_range(offset, 1)
+        return True
+    except (ArtifactError, OSError):
+        return False
+
+
+def test_an_interrupted_rename_leaves_a_loadable_name(tmp_path, monkeypatch):
+    # RX-1395: the riskiest point, the entry rewritten to name the new parts but not yet moved, keeps the model
+    # loadable at its old name (the old parts were moved away before, so it was not).
+    from tools.artifact import rename as module
+
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    seen = []
+    publish = module._publish
+
+    def watched(source: Path, target: Path) -> bool:
+        if source == old:
+            seen.append(_loads(old))
+        return publish(source, target)
+
+    monkeypatch.setattr(module, "_publish", watched)
+    rename(old, "model.infernix")
+    assert seen == [True] and _loads(tmp_path / "model.infernix") and not old.exists()
+
+
+def test_a_name_taken_by_another_publisher_mid_rename_is_not_replaced(tmp_path, monkeypatch):
+    # RX-1390: the plan checked the names, then another publisher wrote the new entry name: the rename fails,
+    # leaves that file alone and restores the model at its old name.
+    from tools.artifact import rename as module
+
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    publish = module._publish
+    taken = tmp_path / "model.infernix"
+
+    def racing(source: Path, target: Path) -> bool:
+        if target == taken:
+            taken.write_bytes(b"another model")
+        return publish(source, target)
+
+    monkeypatch.setattr(module, "_publish", racing)
+    with pytest.raises(ArtifactError, match="already exists"):
+        rename(old, "model.infernix")
+    assert taken.read_bytes() == b"another model"
+    assert _loads(old) and not (tmp_path / "model.infernix.part-0001").exists()
+
+
 def test_rename_moves_volumes_and_keeps_payload_in_place(tmp_path):
     old = tmp_path / "model.ninfer"
     identity = _sharded(old)
@@ -154,3 +208,93 @@ def test_rejects_a_path_as_the_new_name(tmp_path):
     _sharded(old)
     with pytest.raises(ArtifactError, match="file name"):
         rename(old, "sub/model.infernix")
+
+
+def _set_report(tmp_path: Path, report) -> None:
+    (tmp_path / "model.ninfer.conversion.json").write_text(json.dumps(report))
+
+
+def test_report_paths_match_by_file_identity_and_keep_their_form(tmp_path, monkeypatch):
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    parts = [f"model.ninfer.part-{i:04d}" for i in (1, 2, 3)]
+    # An absolute report named by a relative invocation, and the reverse.
+    for invocation, output, files in (
+        ("model.ninfer", str(old), [str(tmp_path / p) for p in parts]),
+        (str(old), "./model.ninfer", ["./" + p for p in parts]),
+    ):
+        _set_report(tmp_path, {"output": output, "files": [output] + files})
+        monkeypatch.chdir(tmp_path)
+        rename(invocation, "model.infernix")
+        report = json.loads((tmp_path / "model.infernix.conversion.json").read_text())
+        stem = output[: len(output) - len("model.ninfer")]
+        assert report["output"] == stem + "model.infernix"
+        assert report["files"][1:] == [file[: len(file) - len(part)] + part.replace("ninfer", "infernix") for file, part in zip(files, parts)]
+        rename(tmp_path / "model.infernix", "model.ninfer")
+        (tmp_path / "model.ninfer.conversion.json").unlink()
+
+
+def test_a_foreign_report_at_the_new_name_refuses_a_rename_without_its_own_report(tmp_path):
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    (tmp_path / "model.ninfer.conversion.json").unlink()
+    (tmp_path / "model.infernix.conversion.json").write_text('{"other": true}')
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    with pytest.raises(ArtifactError, match="already exists"):
+        rename(old, "model.infernix")
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("report", [{"output": 7, "files": []}, {"output": "x", "files": "model.ninfer"}, {"files": [3]}, {"files": [{"payload_bytes": 1}]}])
+def test_a_malformed_report_refuses_before_anything_moves(tmp_path, report):
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    _set_report(tmp_path, report)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    with pytest.raises(ArtifactError, match="report"):
+        rename(old, "model.infernix")
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_a_failed_removal_of_an_old_name_keeps_the_old_report(tmp_path, monkeypatch):
+    # RX-1427: the new report is published, then an old part's name cannot be removed (a Windows sharing refusal):
+    # the rollback restores the old names, and the report naming them must survive with them.
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    real_unlink = Path.unlink
+
+    def refusing(self, missing_ok=False):
+        if self.name == "model.ninfer.part-0002":
+            raise PermissionError("injected sharing refusal")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refusing)
+    with pytest.raises(PermissionError, match="injected"):
+        rename(old, "model.infernix")
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_a_failed_check_of_the_renamed_set_undoes_the_rename(tmp_path, monkeypatch):
+    import tools.artifact.rename as module
+
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    real = module.Artifact
+
+    def reopen(path):
+        if Path(path).name == "model.infernix":
+            raise ArtifactError("injected failure of the final check")
+        return real(path)
+
+    monkeypatch.setattr(module, "Artifact", reopen)
+    with pytest.raises(ArtifactError, match="injected"):
+        rename(old, "model.infernix")
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before

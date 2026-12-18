@@ -6,12 +6,14 @@
 #include "launcher/route_support.h"
 
 #include <algorithm>
+#include <cctype>
 #include <set>
 
 namespace infernix::launcher {
 namespace {
 
-constexpr std::size_t kActivityLimit = 100;
+constexpr std::size_t kActivityLimit     = 100;
+constexpr std::size_t kActivityHardLimit = 1000;
 
 } // namespace
 
@@ -26,6 +28,7 @@ std::uint64_t Launcher::activity_begin(const Request& request, const ApiCall& ca
         record.path      = request.path;
         record.model     = call.model;
         record.model_key = call.key;
+        record.alias     = call.alias;
         record.stream    = call.stream;
         record.client    = request.remote_addr;
         record.key_name  = call.key_name;
@@ -35,7 +38,18 @@ std::uint64_t Launcher::activity_begin(const Request& request, const ApiCall& ca
         }
         id = record.id;
         activity_.push_back(std::move(record));
-        while (activity_.size() > kActivityLimit) { activity_.pop_front(); }
+        // The oldest finished record goes first: one still running keeps its place, so its usage is still attributed
+        // to its model and client when it ends (up to a hard bound).
+        while (activity_.size() > kActivityLimit) {
+            const auto finished = std::find_if(activity_.begin(), activity_.end(), [](const ProxyRecord& r) {
+                return r.state != "running" && r.state != "waiting";
+            });
+            if (finished == activity_.end() || activity_.size() > kActivityHardLimit) {
+                activity_.pop_front();
+            } else {
+                activity_.erase(finished);
+            }
+        }
     }
     publish("activity", activity_json());
     return id;
@@ -51,7 +65,10 @@ void Launcher::activity_update(std::uint64_t id, const std::string& state, int s
             record.status = status;
             if (error) { record.error = error; }
             if (state == "done" || state == "failed") {
-                record.duration_ms = now_ms() - record.t;
+                // A monotonic clock: a correction of the wall clock must not make a duration negative.
+                record.duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - record.began)
+                                         .count();
                 record.progress    = nullptr;
             }
         }
@@ -61,20 +78,19 @@ void Launcher::activity_update(std::uint64_t id, const std::string& state, int s
 
 void Launcher::absorb_metrics(const Json& metrics) {
     if (!metrics.is_object()) { return; }
-    // The launcher's record of a server row by its label: launcher-<n>, or a client's own label
-    // (the newest record that sent it). The activity lock held.
-    const auto activity_of = [this](const Json& label) -> std::optional<std::uint64_t> {
-        if (!label.is_string()) { return std::nullopt; }
-        const std::string& text = label.get_ref<const std::string&>();
-        if (text.starts_with("launcher-")) {
-            try {
-                return std::stoull(text.substr(9));
-            } catch (const std::exception&) { return std::nullopt; }
+    // The launcher's record of a server row: its proxy_id, the launcher-<n> the proxy sent with the request (never the
+    // client's label, which several requests can share: DR-502). A row without one did not come through the launcher.
+    const auto activity_of = [](const Json& row) -> std::optional<std::uint64_t> {
+        const Json id = row.value("proxy_id", Json(nullptr));
+        if (!id.is_string()) { return std::nullopt; }
+        const std::string& text = id.get_ref<const std::string&>();
+        if (!text.starts_with("launcher-") || text.size() == 9 ||
+            !std::all_of(text.begin() + 9, text.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+            return std::nullopt;
         }
-        for (auto it = activity_.rbegin(); it != activity_.rend(); ++it) {
-            if (it->label == text) { return it->id; }
-        }
-        return std::nullopt;
+        try {
+            return std::stoull(text.substr(9));
+        } catch (const std::exception&) { return std::nullopt; }
     };
     bool changed = false;
     // Running requests' progress.
@@ -83,7 +99,7 @@ void Launcher::absorb_metrics(const Json& metrics) {
         std::lock_guard lock(activity_mutex_);
         std::set<std::uint64_t> active;
         for (const Json& item : live.value("active", Json::array())) {
-            const std::optional<std::uint64_t> id = activity_of(item.value("label", Json(nullptr)));
+            const std::optional<std::uint64_t> id = activity_of(item);
             if (!id) { continue; }
             active.insert(*id);
             for (ProxyRecord& record : activity_) {
@@ -118,10 +134,13 @@ void Launcher::absorb_metrics(const Json& metrics) {
     {
         std::lock_guard lock(activity_mutex_);
         for (const Json& row : metrics.value("requests", Json::array())) {
+            // A row the launcher cannot read (a field of another type) is skipped alone: it does not discard the rows
+            // before it in this poll, which a later poll would then skip as already counted.
+            UsageSample sample;
+            try {
             const std::string seen = instance + ":" + std::to_string(row.value("id", std::uint64_t{0}));
             if (!counted_rows_.insert(seen).second) { continue; }
             counted_order_.push_back(seen);
-            UsageSample sample;
             sample.t = static_cast<std::int64_t>(row.value("time", 0.0) * 1000.0);
             if (sample.t == 0) { sample.t = now_ms(); }
             const std::string finish = row.value("finish", "");
@@ -140,8 +159,7 @@ void Launcher::absorb_metrics(const Json& metrics) {
             sample.decode_s          = row.value("decode_ms", 0.0) / 1000.0;
             sample.config_id         = serving;
             sample.client            = "unknown";
-            const Json label         = row.value("label", Json(nullptr));
-            if (const std::optional<std::uint64_t> id = activity_of(label)) {
+            if (const std::optional<std::uint64_t> id = activity_of(row)) {
                 for (ProxyRecord& record : activity_) {
                     if (record.id != *id) { continue; }
                     if (record.model_key) { sample.config_id = *record.model_key; }
@@ -149,6 +167,7 @@ void Launcher::absorb_metrics(const Json& metrics) {
                 }
             }
             samples.push_back(std::move(sample));
+            } catch (const Json::exception&) {}
         }
         // Bounded: the server repeats at most its last 128 rows, so the oldest marks can go.
         while (counted_order_.size() > 4096) {
@@ -184,6 +203,7 @@ Json Launcher::activity_json() const {
                               {"path", r.path},
                               {"model", r.model ? Json(*r.model) : Json(nullptr)},
                               {"model_key", r.model_key ? Json(*r.model_key) : Json(nullptr)},
+                              {"alias", r.alias ? Json(*r.alias) : Json(nullptr)},
                               {"stream", r.stream},
                               {"status", r.status},
                               {"state", r.state},

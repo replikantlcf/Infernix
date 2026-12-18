@@ -1205,6 +1205,26 @@ int test_explicit_rejections() {
                       }).param == "text.format.name",
                       "malformed output schema is rejected");
 
+    // RX-501: metadata limits count characters (code points), not UTF-8 bytes.
+    const std::string e_acute = "\xC3\xA9";
+    const auto metadata_code  = [&](const std::string& key, const std::string& text) {
+        Json with_metadata        = base;
+        with_metadata["metadata"] = Json::object({{key, text}});
+        const ApiError error = api_error([&] { (void)parse_openai_responses_create_request(with_metadata, limits()); });
+        return error.status == 0 ? std::string() : error.message; // a refusal here carries no code
+    };
+    const auto repeat = [](const std::string& unit, int count) {
+        std::string out;
+        for (int i = 0; i < count; ++i) { out += unit; }
+        return out;
+    };
+    failures += check(metadata_code(repeat(e_acute, 64), repeat(e_acute, 512)).empty(),
+                      "a 64-character key and 512-character value of two-byte characters was refused");
+    failures += check(!metadata_code(repeat(e_acute, 65), "v").empty(), "a 65-character multibyte metadata key was accepted");
+    failures += check(!metadata_code("k", repeat(e_acute, 513)).empty(), "a 513-character multibyte metadata value was accepted");
+    failures += check(!metadata_code(repeat("a", 65), "v").empty(), "a 65-character ASCII metadata key was accepted");
+    failures += check(!metadata_code("k", repeat("a", 513)).empty(), "a 513-character ASCII metadata value was accepted");
+
     value               = base;
     value["background"] = true;
     failures += check(api_code([&] {
@@ -1343,6 +1363,18 @@ int test_deferred_tools_and_hosted_search() {
                           (void)parse_openai_responses_create_request(twice, limits());
                       }) == "duplicate_tool_name",
                       "two tool_search tools were accepted");
+    // DR-259: a deferred top-level tool named like a namespace of deferred tools would be one hosted catalog path that
+    // loads both: refused. Listed (not deferred) under that name, it is no catalog entry and stays accepted.
+    Json colliding = hosted_search_body();
+    colliding["tools"].push_back(deferred_function("crm", "A top-level tool named like the namespace."));
+    failures += check(api_code([&] {
+                          (void)parse_openai_responses_create_request(colliding, limits());
+                      }) == "duplicate_tool_name",
+                      "a deferred tool and a deferred namespace of one name were accepted for a hosted search");
+    Json listed = hosted_search_body();
+    listed["tools"].push_back(Json{{"type", "function"}, {"name", "crm"}, {"parameters", Json{{"type", "object"}}}});
+    failures += check(parse_openai_responses_create_request(listed, limits()).prompt.tool_search->paths.size() == 2,
+                      "a listed tool named like a deferred namespace was refused");
 
     const OpenAIToolSearchExecution loaded = execute_openai_tool_search(
         request, ToolCall{.id = "tsc_1", .name = "tool_search",
@@ -1564,6 +1596,22 @@ int test_client_tool_search_and_additional_tools() {
                           (void)parse_openai_responses_create_request(no_call_id, limits());
                       }).param == "input",
                       "a client tool_search_call without call_id was accepted");
+    // DR-164: an output pairs only with a call of its own execution owner. A server-tagged output naming a client
+    // call's call_id, and a client-tagged output without call_id after a hosted call, are refused.
+    Json server_answer                        = answered;
+    server_answer["input"][2]["execution"]    = "server";
+    failures += check(api_code([&] {
+                          (void)parse_openai_responses_create_request(server_answer, limits());
+                      }) == "invalid_tool_history",
+                      "a server tool_search_output answered a client tool_search_call");
+    Json client_after_hosted                  = answered;
+    client_after_hosted["input"][1]["execution"] = "server";
+    client_after_hosted["input"][1].erase("call_id");
+    client_after_hosted["input"][2].erase("call_id");
+    failures += check(api_code([&] {
+                          (void)parse_openai_responses_create_request(client_after_hosted, limits());
+                      }) == "invalid_tool_history",
+                      "a client tool_search_output without call_id took a hosted call's place");
     Json empty_tools                       = additional;
     empty_tools["input"][1]["tools"] = Json::array();
     failures += check(api_error([&] {
@@ -1599,6 +1647,22 @@ int test_previous_response_call_graph() {
     failures += check(resolved.generation.preserve_thinking == true &&
                           !resolved.preserve_thinking_semantic_change,
                       "parent continuation inherits prompt semantics");
+    {
+        // DR-688: an explicit false after a parent without the setting (off in effect) is no change; true is one.
+        OpenAIResponsesStore unset_store(4, 1ULL << 20);
+        StoredOpenAIResponse unset = stored_parent(append_openai_response_context({}, {text_turn(infernix::ChatRole::User, "hi")}));
+        unset.preserve_thinking.reset();
+        unset_store.put(std::move(unset));
+        for (const bool explicit_value : {false, true}) {
+            const OpenAIResponsesCreateRequest child = parse_openai_responses_create_request(
+                Json{{"model", "m"}, {"previous_response_id", "resp_parent"}, {"input", "again"},
+                     {"preserve_thinking", explicit_value}},
+                limits());
+            const OpenAIResponsesResolvedPrompt changed = resolve_openai_responses_prompt(child.prompt, unset_store);
+            failures += check(changed.preserve_thinking_semantic_change == explicit_value,
+                              "preserve_thinking change against an unset parent is misreported");
+        }
+    }
 
     Json partial     = reordered_body;
     partial["input"] = Json::array(
@@ -1810,6 +1874,21 @@ int test_streamed_function_calls() {
                           cut_finish.response.output_history.empty() &&
                           parse_event(cut_finish.events_before_terminal.back()).at("item").at("status") == "incomplete",
                       "a cut streamed call was dropped, completed or stored");
+
+    // DR-108: a message a cut call follows was closed completed when the call began; the final output keeps that.
+    OpenAIResponsesEventStream text_then_cut("resp_text_then_cut", 1, request, {});
+    (void)text_then_cut.start();
+    (void)text_then_cut.content_delta("Let me check.");
+    (void)text_then_cut.tool_call_delta({.index = 0, .name = "weather", .arguments = R"({"city":"Pa)"});
+    GenerationOutcome text_then_cut_outcome;
+    text_then_cut_outcome.text          = "Let me check.";
+    text_then_cut_outcome.finish_reason = infernix::FinishReason::OutputLimit;
+    const OpenAIResponsesStreamFinish text_then_cut_finish = text_then_cut.finish(text_then_cut_outcome);
+    const Json& text_then_cut_output                       = text_then_cut_finish.response.body.at("output");
+    failures += check(text_then_cut_output.size() == 2 && text_then_cut_output[0].at("type") == "message" &&
+                          text_then_cut_output[0].at("status") == "completed" &&
+                          text_then_cut_output[1].at("status") == "incomplete",
+                      "a message closed before a cut call was reported incomplete");
     return failures;
 }
 
@@ -2299,12 +2378,65 @@ int test_input_tokens_validates_tool_choice() {
     Json undeclared           = base;
     undeclared["tool_choice"] = {{"type", "function"}, {"name", "missing"}};
     Json required             = Json{{"model", "m"}, {"input", "next"}, {"tool_choice", "required"}};
-    const ApiError named      = api_error([&] { (void)parse_openai_responses_input_tokens_request(undeclared, limits()); });
-    const ApiError empty      = api_error([&] { (void)parse_openai_responses_input_tokens_request(required, limits()); });
+    // The choice is checked once the history's loaded tools are known, which is where create checks it too.
+    OpenAIResponsesStore store(8, 1ULL << 20);
+    const auto counted = [&](const Json& body) {
+        return api_error([&] {
+            (void)resolve_openai_responses_prompt(parse_openai_responses_input_tokens_request(body, limits()), store);
+        });
+    };
+    const ApiError named = counted(undeclared);
+    const ApiError empty = counted(required);
     int failures = check(named.status == 400 && named.param == "tool_choice",
                          "input_tokens counted a tool choice naming an undeclared tool");
     failures += check(empty.status == 400 && empty.param == "tool_choice",
                       "input_tokens counted a required tool choice with no callable tools");
+
+    // RX-568: a tool declared only by an additional_tools Item of the input can be named.
+    const Json additional = {
+        {"type", "additional_tools"},
+        {"role", "developer"},
+        {"tools", Json::array({{{"type", "function"}, {"name", "history_tool"}, {"parameters", {{"type", "object"}}}}})}};
+    Json named_history = {{"model", "m"},
+                          {"input", Json::array({additional,
+                                                 Json{{"type", "message"}, {"role", "user"}, {"content", "x"}}})},
+                          {"tool_choice", {{"type", "function"}, {"name", "history_tool"}}}};
+    failures += check(counted(named_history).status == 0, "a tool declared only in the input's history could not be named");
+    named_history["tool_choice"] = {{"type", "function"}, {"name", "still_missing"}};
+    failures += check(counted(named_history).param == "tool_choice", "an undeclared name passed beside loaded history");
+    const ApiError created = api_error([&] {
+        Json body = named_history;
+        body["tool_choice"] = {{"type", "function"}, {"name", "history_tool"}};
+        (void)resolve_openai_responses_prompt(parse_openai_responses_create_request(body, limits()).prompt, store);
+    });
+    failures += check(created.status == 0, "create refused a tool named from its input's loaded history");
+
+    // RX-530: two different loaded definitions of one name conflict whether or not `tools` also declares it; a
+    // definition equal up to member order and a written default `strict:false` is the same one (DR-184, DR-200).
+    const auto loaded_lookup = [](Json parameters, std::optional<bool> strict = std::nullopt) {
+        Json tool = {{"type", "function"}, {"name", "lookup"}, {"parameters", std::move(parameters)}};
+        if (strict) { tool["strict"] = *strict; }
+        return Json{{"type", "additional_tools"}, {"role", "developer"}, {"tools", Json::array({tool})}};
+    };
+    const Json one = Json::parse(R"({"type":"object","properties":{"z":{"type":"string"},"a":{"type":"string"}}})");
+    const Json two = Json::parse(R"({"type":"object","properties":{"a":{"type":"string"},"z":{"type":"string"}}})");
+    const Json other = Json::parse(R"({"type":"object","properties":{"q":{"type":"string"}}})");
+    for (const bool declared : {false, true}) {
+        const auto history = [&](const Json& second, std::optional<bool> second_strict) {
+            Json body = {{"model", "m"},
+                         {"input", Json::array({loaded_lookup(one), loaded_lookup(second, second_strict),
+                                                Json{{"type", "message"}, {"role", "user"}, {"content", "x"}}})}};
+            if (declared) {
+                body["tools"] = Json::array({Json{{"type", "function"}, {"name", "lookup"}, {"parameters", one}}});
+            }
+            return counted(body);
+        };
+        const std::string where = declared ? " (declared in tools)" : " (not declared in tools)";
+        failures += check(history(other, std::nullopt).code == "invalid_tool_history",
+                          "two different loaded definitions did not conflict" + where);
+        failures += check(history(two, std::nullopt).status == 0, "a reordered schema was a different definition" + where);
+        failures += check(history(two, false).status == 0, "an explicit strict:false was a different definition" + where);
+    }
     return failures;
 }
 
@@ -2477,8 +2609,62 @@ int test_loaded_tool_redefinition_and_pdf_result_breakpoint() {
     return failures;
 }
 
+// DR-013, DR-034, DR-183: tool wire kinds across stored history.
+int test_tool_wire_kinds_across_history() {
+    int failures = 0;
+    // DR-013: a child Response that does not redeclare a namespaced custom tool its stored ancestor loaded still
+    // returns its call as that custom_tool_call, in its namespace.
+    OpenAIResponsesStore store(8, 1ULL << 20);
+    StoredOpenAIResponse parent = stored_parent(append_openai_response_context({}, {text_turn(infernix::ChatRole::User, "hi")}));
+    parent.tool_identities.emplace("crm__raw", OpenAIResponsesFunctionIdentity{.name = "raw", .wire_namespace = "crm", .custom = true});
+    store.put(std::move(parent));
+    OpenAIResponsesCreateRequest child = parse_openai_responses_create_request(
+        Json{{"model", "m"}, {"previous_response_id", "resp_parent"}, {"input", "again"}}, limits());
+    const OpenAIResponsesResolvedPrompt resolved = resolve_openai_responses_prompt(child.prompt, store);
+    inherit_tool_identities(child, resolved);
+    GenerationOutcome outcome;
+    outcome.finish_reason = infernix::FinishReason::StopToken;
+    // DR-183: the generated arguments carry an extra key; the stored history keeps the Item's form.
+    outcome.tool_calls.push_back(
+        infernix::GeneratedToolCall{.name = "crm__raw", .arguments_json = R"({"input":"x","extra":1})"});
+    const std::vector<OpenAIResponsesRound> rounds{
+        OpenAIResponsesRound{.outcome = &outcome, .call_ids = {"call_raw"}, .searches = {}}};
+    const BuiltOpenAIResponse built =
+        make_openai_response_object("resp_child", 1, child, {}, rounds, outcome, std::nullopt);
+    const nlohmann::json& item = built.body.at("output").at(0);
+    failures += check(item.at("type") == "custom_tool_call" && item.at("name") == "raw" &&
+                          item.at("namespace") == "crm" && item.at("input") == "x",
+                      "a call of a tool a stored ancestor loaded lost its custom kind or namespace");
+    const ChatTurn& stored = built.output_history.at(0);
+    failures += check(stored.tool_calls.size() == 1 && stored.tool_calls[0].wire_kind == ToolWireKind::Custom &&
+                          stored.tool_calls[0].arguments_json == Json{{"input", "x"}}.dump(),
+                      "the stored custom call differs from the Item it returned");
+
+    // DR-034: a custom_tool_call_output does not answer a function_call of the same call_id, named or not.
+    const Json function_tool{{"type", "function"}, {"name", "now"}, {"parameters", Json{{"type", "object"}}}};
+    for (const bool named : {false, true}) {
+        Json output{{"type", "custom_tool_call_output"}, {"call_id", "call_1"}, {"output", "12:00"}};
+        if (named) { output["name"] = "now"; }
+        const Json body{{"model", "m"},
+                        {"tools", Json::array({function_tool})},
+                        {"input", Json::array({Json{{"type", "message"}, {"role", "user"}, {"content", "time?"}},
+                                               Json{{"type", "function_call"}, {"call_id", "call_1"}, {"name", "now"},
+                                                    {"arguments", "{}"}},
+                                               output})}};
+        const std::string code = api_code([&] {
+            const OpenAIResponsesCreateRequest request = parse_openai_responses_create_request(body, limits());
+            (void)resolve_openai_responses_prompt(request.prompt, store);
+        });
+        // Named, the output also declares a custom tool of the function's name, which is refused as such.
+        failures += check(code == "invalid_tool_history" || (named && code == "duplicate_tool_name"),
+                          "a custom_tool_call_output answered a function_call (" + code + ")");
+    }
+    return failures;
+}
+
 int main() try {
     int failures = 0;
+    failures += test_tool_wire_kinds_across_history();
     failures += test_loaded_tool_redefinition_and_pdf_result_breakpoint();
     failures += test_constrained_decoding();
     failures += test_basic_request_and_resolution();

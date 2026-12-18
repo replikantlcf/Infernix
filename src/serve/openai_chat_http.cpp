@@ -46,11 +46,15 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     const bool new_answer = request.generation.continuation == infernix::PromptContinuationMode::NewAssistantTurn;
     const auto remember_reasoning = [this, conversation, new_answer](const GenerationOutcome& outcome,
                                                                      const std::vector<std::string>& ids) {
-        if (!outcome.tool_calls.empty()) {
-            reasoning_store_.remember_tool_calls(ids, outcome.reasoning);
-        } else if (new_answer) {
-            reasoning_store_.remember_answer(conversation, outcome.text, outcome.reasoning);
-        }
+        // The cache is optional: a write that fails (an allocation) costs the next turn its restored reasoning, not
+        // the answer that is already built.
+        try {
+            if (!outcome.tool_calls.empty()) {
+                reasoning_store_.remember_tool_calls(ids, outcome.reasoning);
+            } else if (new_answer) {
+                reasoning_store_.remember_answer(conversation, outcome.text, outcome.reasoning);
+            }
+        } catch (...) {}
     };
 
     const std::uint64_t req_id = ++request_seq_;
@@ -61,7 +65,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                                 .label                  = request_label(req),
                                 .reasoning              = reasoning,
                                 .client_request_id      = client_header_id(req, "x-request-id"),
-                                .session_id             = client_header_id(req, "x-session-id")};
+                                .session_id             = client_header_id(req, "x-session-id"),
+                                .proxy_id               = client_header_id(req, "x-infernix-proxy-id")};
     PreparedRequest prepared;
     try {
         infernix::GenerationObservationOptions observation{
@@ -224,7 +229,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                         send_error);
                 }
 
-                if (!record_stream_generation(*lifecycle, outcome, stream->cancelled)) { return false; }
+                if (!record_stream_generation(*lifecycle, outcome, stream->cancelled, stop_requested_.load())) { return false; }
                 std::vector<std::string> terminal;
                 try {
                     // An answer with no streamed delta (an empty one, or tool calls sent whole) opens here.

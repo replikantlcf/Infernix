@@ -1,6 +1,7 @@
 #include "launcher/updates.h"
 
 #include "launcher/args.h"
+#include "launcher/downloads.h"
 #include "launcher/hf_hub.h"
 #include "launcher/process.h"
 #include "launcher/sha256.h"
@@ -12,7 +13,9 @@
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <functional>
 #include <memory>
+#include <random>
 #include <regex>
 #include <stdexcept>
 
@@ -52,6 +55,8 @@ struct DownloadTarget {
     std::uint64_t* done = nullptr;
     std::mutex* mutex = nullptr;
     const std::atomic<bool>* cancel = nullptr;
+    std::function<void()> progress;                       // tells the listeners the byte count moved
+    std::chrono::steady_clock::time_point last_publish{}; // throttles it
 };
 
 size_t write_file(char* data, size_t size, size_t count, void* user) {
@@ -65,16 +70,43 @@ size_t write_file(char* data, size_t size, size_t count, void* user) {
 }
 
 int download_progress(void* user, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-    return static_cast<DownloadTarget*>(user)->cancel->load() ? 1 : 0;
+    auto* target = static_cast<DownloadTarget*>(user);
+    const auto now = std::chrono::steady_clock::now();
+    if (target->progress && now - target->last_publish >= std::chrono::seconds(1)) {
+        target->last_publish = now;
+        target->progress();
+    }
+    return target->cancel->load() ? 1 : 0;
+}
+
+// Whether the zip is the one that was checked: its SHA-256 when the release gave one, else the size it listed.
+// `cancelled` is set when `cancel` stopped the read (the answer is then false but is no mismatch).
+bool zip_matches(const std::filesystem::path& zip, const Json& asset, const std::atomic<bool>& cancel, bool& cancelled) {
+    cancelled = false;
+    if (asset.is_object() && asset.contains("sha256") && asset["sha256"].is_string()) {
+        const std::optional<std::string> digest = sha256_file(zip, nullptr, cancel);
+        cancelled                               = !digest && cancel.load();
+        return digest && *digest == asset["sha256"].get<std::string>();
+    }
+    const std::uint64_t listed = asset.is_object() ? asset.value("bytes", std::uint64_t{0}) : 0;
+    if (listed == 0) { return true; }
+    std::error_code error;
+    const std::uintmax_t got = std::filesystem::file_size(zip, error);
+    return !error && got == listed;
 }
 
 bool writable(const std::filesystem::path& dir) {
-    const std::filesystem::path probe = dir / ".infernix-update-write-test";
+    // A name of its own, created only if nothing is there: a file of the user's is never opened, truncated or removed.
+    static std::atomic<std::uint64_t> sequence{0};
+    std::random_device device;
+    const std::filesystem::path probe =
+        dir / (".infernix-update-write-test-" + std::to_string(device()) + "-" + std::to_string(sequence.fetch_add(1)));
+    std::error_code ignored;
+    if (std::filesystem::exists(probe, ignored)) { return false; }
     {
-        std::ofstream out(probe, std::ios::binary | std::ios::trunc);
+        std::ofstream out(probe, std::ios::binary);
         if (!out) { return false; }
     }
-    std::error_code ignored;
     std::filesystem::remove(probe, ignored);
     return true;
 }
@@ -96,6 +128,76 @@ std::optional<std::filesystem::path> release_root(const std::filesystem::path& d
 }
 
 } // namespace
+
+std::vector<std::string> prepare_update_rollback(const std::filesystem::path& release,
+                                                 const std::filesystem::path& install,
+                                                 const std::filesystem::path& backup) {
+    std::error_code error;
+    std::filesystem::remove_all(backup, error);
+    if (error) { throw std::runtime_error("cannot clear " + path_utf8(backup) + ": " + error_text(error)); }
+    std::filesystem::create_directories(backup, error);
+    if (error) { throw std::runtime_error("cannot create " + path_utf8(backup) + ": " + error_text(error)); }
+    std::vector<std::string> added;
+    for (std::filesystem::recursive_directory_iterator it(release, error), end; !error && it != end;
+         it.increment(error)) {
+        if (!it->is_regular_file()) { continue; }
+        const std::filesystem::path relative = std::filesystem::relative(it->path(), release);
+        const std::filesystem::path installed = install / relative;
+        if (!std::filesystem::is_regular_file(installed)) {
+            std::string name = path_utf8(relative);
+            std::replace(name.begin(), name.end(), '/', '\\');
+            added.push_back(std::move(name));
+            continue;
+        }
+        std::filesystem::create_directories((backup / relative).parent_path(), error);
+        if (!error) {
+            std::filesystem::copy_file(installed, backup / relative, std::filesystem::copy_options::overwrite_existing,
+                                       error);
+        }
+        if (error) {
+            throw std::runtime_error("cannot back up " + path_utf8(installed) + " before the update: " + error_text(error));
+        }
+    }
+    if (error) { throw std::runtime_error("cannot read the release at " + path_utf8(release) + ": " + error_text(error)); }
+    return added;
+}
+
+std::string update_hand_over_script(const UpdateHandOver& h) {
+    const auto batch = [](const std::string& text) {
+        std::string out;
+        for (const char c : text) {
+            out.push_back(c);
+            if (c == '%') { out.push_back('%'); }
+        }
+        return out;
+    };
+    const std::string copy_options = " /E /R:" + std::to_string(h.retries) + " /W:" + std::to_string(h.wait_seconds) +
+                                     " /NFL /NDL /NJH /NJS /NP >nul";
+    std::string script =
+        "@echo off\r\n"
+        "chcp 65001>nul\r\n" // the file is UTF-8, which cmd reads only in code page 65001
+        "rem Infernix update: written by infernix-launcher\r\n"
+        "set \"PID=" + std::to_string(h.wait_pid) + "\"\r\n"
+        ":wait\r\n"
+        "tasklist /FI \"PID eq %PID%\" /NH 2>nul | find \" %PID% \" >nul\r\n"
+        "if not errorlevel 1 (\r\n"
+        "  timeout /t 1 /nobreak >nul\r\n"
+        "  goto wait\r\n"
+        ")\r\n" +
+        batch("robocopy \"" + h.release + "\" \"" + h.install + "\"" + copy_options) + "\r\n"
+        "if errorlevel 8 goto rollback\r\n" +
+        batch("rmdir /s /q \"" + h.backup + "\" 2>nul") + "\r\n";
+    if (!h.start_new.empty()) { script += batch(h.start_new) + "\r\n"; }
+    script += "exit /b 0\r\n"
+              ":rollback\r\n" +
+              batch("robocopy \"" + h.backup + "\" \"" + h.install + "\"" + copy_options) + "\r\n";
+    for (const std::string& added : h.added) {
+        script += batch("del /f /q \"" + h.install + "\\" + added + "\" 2>nul") + "\r\n";
+    }
+    if (!h.start_old.empty()) { script += batch(h.start_old) + "\r\n"; }
+    script += "exit /b 1\r\n";
+    return script;
+}
 
 std::optional<std::string> release_version(std::string_view build_or_tag) {
     static const std::regex pattern(R"((\d{4}\.\d{2}\.\d{2}(?:\.\d+)?))");
@@ -139,6 +241,8 @@ std::optional<Json> parse_release(const std::string& body) {
         }
     }
     const std::string tag = json_or<std::string>(release, "tag_name", "");
+    // A release is its tag: an object without one is no release, and does not replace the last that was read.
+    if (tag.empty()) { return std::nullopt; }
     return Json{{"tag", tag},
                 {"version", release_version(tag).value_or(tag)},
                 {"published_at", json_or<std::string>(release, "published_at", "")},
@@ -218,20 +322,29 @@ void ModelUpdates::check_now() {
     // which names the folder's update.
     struct Place {
         Json newest_job;
+        std::string target_dir;                // as the newest job spells it
         std::map<std::string, Json> installed; // path -> the file's record (bytes, sha256, git_blob)
     };
+    // By the folder itself, not its spelling: one installation reached as `D:\Models\x` and `d:/models/./x` is one.
     std::map<std::pair<std::string, std::string>, Place> places;
     std::vector<const Json*> done;
     for (const Json& job : jobs) {
         if (job.value("state", "") == "done") { done.push_back(&job); }
     }
+    // In the order the jobs finished (their sequence number: a wall clock set back would put an older download after a
+    // newer one); jobs saved before it was recorded (0) keep their list order, first.
     std::stable_sort(done.begin(), done.end(), [](const Json* a, const Json* b) {
-        return a->value("created_at", std::int64_t{0}) < b->value("created_at", std::int64_t{0});
+        return a->value("finish_seq", std::uint64_t{0}) < b->value("finish_seq", std::uint64_t{0});
     });
     for (const Json* job : done) {
-        Place& place = places[std::make_pair(job->value("repo", ""), job->value("target_dir", ""))];
+        const std::string target = job->value("target_dir", "");
+        Place& place = places[std::make_pair(job->value("repo", ""), path_identity(utf8_path(target)))];
         place.newest_job = *job;
+        place.target_dir = target;
         for (const Json& file : job->value("files", Json::array())) {
+            // A file the job skipped as already there was never checked against this revision's: it says nothing of
+            // what is installed (the next job that fetches it does).
+            if (file.value("state", "") == "skipped" && place.installed.contains(file.value("path", ""))) { continue; }
             place.installed[file.value("path", "")] = file;
         }
     }
@@ -244,30 +357,40 @@ void ModelUpdates::check_now() {
             const HfListing listing = hooks_.list_files ? hooks_.list_files(key.first, &cancel_)
                                                         : hf_list_files(key.first, token, &cancel_);
             Json files          = Json::array();
+            Json missing        = Json::array(); // installed files the revision no longer lists (moved, renamed or removed)
             std::uint64_t bytes = 0;
             for (const auto& [path, known] : place.installed) {
                 const auto it = std::find_if(listing.files.begin(), listing.files.end(),
                                              [&](const HfFile& remote) { return remote.path == path; });
-                if (it == listing.files.end()) { continue; }
+                if (it == listing.files.end()) {
+                    // Not deleted or fetched under another name for the user: shown, to be reconciled by hand.
+                    missing.push_back(path);
+                    continue;
+                }
                 // Like with like: an LFS file by its SHA-256, a file kept in git by its blob id, else (or besides) by
-                // its size.
+                // its size. When no digest of the same kind is on both sides (a file moved between git and LFS) an equal
+                // size proves nothing: the file is offered, and the update that fetches it records what it is.
                 const Json known_sha  = known.value("sha256", Json(nullptr));
                 const Json known_blob = known.value("git_blob", Json(nullptr));
+                const bool comparable = (it->sha256 && known_sha.is_string()) ||
+                                        (!it->sha256 && it->git_blob && known_blob.is_string());
                 const bool identity_changed =
                     (it->sha256 && known_sha.is_string() && *it->sha256 != known_sha.get<std::string>()) ||
                     (!it->sha256 && it->git_blob && known_blob.is_string() && *it->git_blob != known_blob.get<std::string>());
-                if (identity_changed || it->size != known.value("bytes", std::uint64_t{0})) {
+                const bool unverifiable = (it->sha256 || it->git_blob) && !comparable;
+                if (identity_changed || unverifiable || it->size != known.value("bytes", std::uint64_t{0})) {
                     files.push_back({{"path", path}, {"bytes", it->size}, {"change", "changed"}});
                     bytes += it->size;
                 }
             }
-            if (files.empty()) { continue; }
+            if (files.empty() && missing.empty()) { continue; }
             updates.push_back({{"job_id", place.newest_job.value("id", "")},
                                {"repo", key.first},
-                               {"target_dir", key.second},
+                               {"target_dir", place.target_dir},
                                {"revision", place.newest_job.value("revision", "")},
                                {"latest_revision", listing.revision},
                                {"files", files},
+                               {"missing_upstream", missing},
                                {"bytes", bytes}});
         } catch (const std::exception& failure) { error = failure.what(); }
     }
@@ -323,12 +446,16 @@ Json InfernixUpdate::state_locked(bool install_dir_writable) const {
 #endif
     const bool newer = !latest_.is_null() && current &&
                        compare_versions(latest_.value("version", ""), *current) > 0;
+    // Whether this build and the release could be compared at all: a git build with no release number cannot.
+    const bool comparable = !latest_.is_null() && current.has_value();
     Json progress = nullptr;
     if (phase_ == "downloading" || phase_ == "ready") { progress = {{"done", done_}, {"total", total_}}; }
     return {{"current", options_.build_id},
             {"current_version", current ? Json(*current) : Json(nullptr)},
             {"latest", latest_},
             {"newer", newer},
+            {"comparable", comparable},
+            {"staged_version", phase_ == "ready" ? Json(staged_version_) : Json(nullptr)},
             {"blocked", blocked ? Json(*blocked) : Json(nullptr)},
             {"state", phase_},
             {"progress", progress},
@@ -351,8 +478,12 @@ void InfernixUpdate::check() {
 void InfernixUpdate::download() {
     {
         std::lock_guard lock(mutex_);
-        if (latest_.is_null() || latest_["asset"].is_null()) { throw std::runtime_error("there is no release to download"); }
+        if (latest_.is_null() || !latest_["asset"].is_object()) { throw std::runtime_error("there is no release to download"); }
         if (phase_ == "downloading" || phase_ == "installing") { return; }
+        // The asset and the release it belongs to, as the user saw them: the transfer fetches these whatever a later
+        // check learns.
+        requested_asset_    = latest_["asset"];
+        requested_version_  = latest_.value("version", "update");
         download_requested_ = true;
         cancel_             = false;
     }
@@ -365,19 +496,31 @@ void InfernixUpdate::run() {
     while (!stopping_) {
         cv_.wait_until(lock, next, [this] { return stopping_ || check_requested_ || download_requested_; });
         if (stopping_) { break; }
-        if (download_requested_) {
-            download_requested_ = false;
+        // An exception ends one action, not the launcher: the phase says so.
+        try {
+            if (download_requested_) {
+                download_requested_ = false;
+                lock.unlock();
+                download_now();
+                lock.lock();
+                continue;
+            }
+            check_requested_ = false;
+            if (phase_ == "downloading" || phase_ == "installing") {
+                // The deadline is past: asked again at once it would return at once, for as long as the install runs.
+                next = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+                continue;
+            }
             lock.unlock();
-            download_now();
+            check_now();
             lock.lock();
-            continue;
+            next = std::chrono::steady_clock::now() + kReleaseCheckEvery;
+        } catch (const std::exception& failure) {
+            if (!lock.owns_lock()) { lock.lock(); }
+            phase_ = "failed";
+            error_ = std::string("the update stopped: ") + failure.what();
+            next   = std::chrono::steady_clock::now() + kReleaseCheckEvery;
         }
-        check_requested_ = false;
-        if (phase_ == "downloading" || phase_ == "installing") { continue; }
-        lock.unlock();
-        check_now();
-        lock.lock();
-        next = std::chrono::steady_clock::now() + kReleaseCheckEvery;
     }
 }
 
@@ -388,6 +531,7 @@ void InfernixUpdate::check_now() {
     }
     publish();
     const HttpResult result = http_get(kReleaseApi, "", 30, &cancel_);
+    std::filesystem::path stale_zip;
     {
         std::lock_guard lock(mutex_);
         checked_at_ = now_ms();
@@ -396,11 +540,24 @@ void InfernixUpdate::check_now() {
             error_ = result.error.empty() ? "GitHub answered HTTP " + std::to_string(result.status)
                                           : "cannot reach GitHub: " + result.error;
         } else if (std::optional<Json> release = parse_release(result.body)) {
+            // A zip that is ready belongs to the release it was fetched for: when the latest release is another (or
+            // its asset is), the zip is dropped, so that what is confirmed and what is installed cannot differ.
+            if (phase_ == "ready" && (release->value("version", "") != staged_version_ || release->value("asset", Json(nullptr)) != staged_asset_)) {
+                stale_zip = zip_;
+                zip_.clear();
+                staged_version_.clear();
+                staged_asset_ = nullptr;
+                phase_        = "idle";
+            }
             latest_ = std::move(*release);
             error_.reset();
         } else {
-            error_ = "unreadable release: GitHub's answer is not a JSON object";
+            error_ = "unreadable release: GitHub's answer is not a release (no tag name)";
         }
+    }
+    if (!stale_zip.empty()) {
+        std::error_code ignored;
+        std::filesystem::remove(stale_zip, ignored);
     }
     publish();
 }
@@ -409,16 +566,22 @@ void InfernixUpdate::download_now() {
     std::string url, name;
     std::optional<std::string> sha;
     std::uint64_t listed = 0; // the asset's size by the release
+    Json asset;               // what was asked for (download()), not what the latest check says now
+    std::string version;
     {
         std::lock_guard lock(mutex_);
-        const Json asset = latest_["asset"];
-        url              = asset.value("url", "");
-        name             = asset.value("name", "update.zip");
-        if (asset["sha256"].is_string()) { sha = asset["sha256"].get<std::string>(); }
+        asset   = requested_asset_; // an object: download() accepts nothing else
+        version = requested_version_;
+        url     = json_or<std::string>(asset, "url", "");
+        name    = json_or<std::string>(asset, "name", "update.zip");
+        if (asset.contains("sha256") && asset["sha256"].is_string()) { sha = asset["sha256"].get<std::string>(); }
         phase_ = "downloading";
-        done_  = 0;
-        total_ = asset.value("bytes", std::uint64_t{0});
-        listed = total_;
+        zip_.clear(); // nothing is staged while another is fetched
+        staged_version_.clear();
+        staged_asset_ = nullptr;
+        done_         = 0;
+        total_        = json_or<std::uint64_t>(asset, "bytes", 0);
+        listed        = total_;
         error_.reset();
     }
     publish();
@@ -430,7 +593,7 @@ void InfernixUpdate::download_now() {
     {
         std::ofstream out(part, std::ios::binary | std::ios::trunc);
         std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), &curl_easy_cleanup);
-        DownloadTarget target{&out, &done_, &mutex_, &cancel_};
+        DownloadTarget target{&out, &done_, &mutex_, &cancel_, [this] { publish(); }, std::chrono::steady_clock::now()};
         if (!out || !curl) {
             failure = "cannot write " + path_utf8(part);
         } else {
@@ -459,17 +622,21 @@ void InfernixUpdate::download_now() {
             }
         }
     }
-    if (failure.empty() && sha) {
-        const std::atomic<bool> never{false};
-        const std::optional<std::string> digest = sha256_file(part, nullptr, never);
-        if (!digest || *digest != *sha) { failure = "the download does not match the release's SHA-256"; }
-    } else if (failure.empty() && listed != 0) {
-        // No digest (an older release): at least the size the release lists, so a transfer cut short is not installed.
-        std::error_code size_error;
-        const std::uintmax_t got = std::filesystem::file_size(part, size_error);
-        if (size_error || got != listed) {
-            failure = "the download has " + std::to_string(size_error ? 0 : got) + " bytes, the release lists " +
-                      std::to_string(listed);
+    if (failure.empty()) {
+        // The release's SHA-256, else (an older release) at least the size it lists, so a transfer cut short is not
+        // installed. The read ends when the launcher stops, and says so (it is no mismatch).
+        bool cancelled = false;
+        if (!zip_matches(part, asset, cancel_, cancelled)) {
+            if (cancelled) {
+                failure = "the launcher was stopping";
+            } else if (sha) {
+                failure = "the download does not match the release's SHA-256";
+            } else {
+                std::error_code size_error;
+                const std::uintmax_t got = std::filesystem::file_size(part, size_error);
+                failure = "the download has " + std::to_string(size_error ? 0 : got) + " bytes, the release lists " +
+                          std::to_string(listed);
+            }
         }
     }
     if (failure.empty()) {
@@ -481,8 +648,10 @@ void InfernixUpdate::download_now() {
     {
         std::lock_guard lock(mutex_);
         if (failure.empty()) {
-            phase_ = "ready";
-            zip_   = zip;
+            phase_          = "ready";
+            zip_            = zip;
+            staged_version_ = version; // the release the zip was fetched for, whatever a check has learnt since
+            staged_asset_   = asset;
         } else {
             phase_ = "failed";
             error_ = "the update could not be downloaded: " + failure;
@@ -497,11 +666,13 @@ void InfernixUpdate::install() {
 #else
     std::filesystem::path zip;
     std::string version;
+    Json asset;
     {
         std::lock_guard lock(mutex_);
         if (phase_ != "ready" || zip_.empty()) { throw std::runtime_error("download the update first"); }
         zip     = zip_;
-        version = latest_.value("version", "update");
+        version = staged_version_; // the release the zip is, not the latest the last check saw
+        asset   = staged_asset_;
         phase_  = "installing";
     }
     publish();
@@ -514,6 +685,15 @@ void InfernixUpdate::install() {
         publish();
         throw std::runtime_error(message);
     };
+    // The file that is unpacked is the file that was checked: it sat in the work folder since (a restore, a cleaner or
+    // the user can replace it), so it is checked again now.
+    {
+        bool cancelled = false;
+        if (!zip_matches(zip, asset, cancel_, cancelled)) {
+            fail(cancelled ? "the update was stopped while the zip was being checked"
+                           : "the downloaded zip changed after it was checked: download the update again");
+        }
+    }
     // Unpack with Windows' own tar (bsdtar reads zip).
     const std::filesystem::path unpacked = options_.work_dir / ("infernix-" + version);
     std::error_code ignored;
@@ -530,39 +710,25 @@ void InfernixUpdate::install() {
     const std::optional<std::filesystem::path> root = release_root(unpacked);
     if (!root) { fail("the release zip holds no infernix-launcher.exe"); }
 
-    // The hand-over: wait for this process to exit, copy the release over the install folder
-    // (copy, not mirror: the memory file, logs and chats stay), start the new launcher.
-    const auto batch = [](const std::string& text) {
-        std::string out;
-        for (const char c : text) {
-            out.push_back(c);
-            if (c == '%') { out.push_back('%'); }
-        }
-        return out;
-    };
-    const std::string source = path_utf8(*root);
+    // The hand-over: the files the release replaces are copied aside first (DR-002); the script waits for this process
+    // to exit, copies the release over the install folder (copy, not mirror: the memory file, logs and chats stay) and
+    // starts the new launcher, or on a failed copy restores the old files and starts the old launcher.
+    const std::filesystem::path backup = options_.work_dir / ("rollback-" + version);
+    UpdateHandOver hand_over;
+    try {
+        hand_over.added = prepare_update_rollback(*root, options_.install_dir, backup);
+    } catch (const std::exception& error) { fail(error.what()); }
     const std::string target = path_utf8(options_.install_dir);
     // The line before the arguments leaves cmd outside its quotes.
     const std::string arguments =
         options_.restart_args.empty() ? std::string() : " " + batch_command_line(options_.restart_args);
-    const std::string script =
-        "@echo off\r\n"
-        "chcp 65001>nul\r\n" // the file is UTF-8, which cmd reads only in code page 65001
-        "rem Infernix update: written by infernix-launcher\r\n"
-        "set \"PID=" + std::to_string(GetCurrentProcessId()) + "\"\r\n"
-        ":wait\r\n"
-        "tasklist /FI \"PID eq %PID%\" /NH 2>nul | find \" %PID% \" >nul\r\n"
-        "if not errorlevel 1 (\r\n"
-        "  timeout /t 1 /nobreak >nul\r\n"
-        "  goto wait\r\n"
-        ")\r\n" +
-        batch("robocopy \"" + source + "\" \"" + target + "\" /E /R:10 /W:2 /NFL /NDL /NJH /NJS /NP >nul") + "\r\n"
-        "if errorlevel 8 (\r\n" +
-        batch("  echo The update could not copy its files into \"" + target + "\".") + "\r\n"
-        "  pause\r\n"
-        "  exit /b 1\r\n"
-        ")\r\n" +
-        batch("start \"\" /D \"" + target + "\" \"" + target + "\\infernix-launcher.exe\"" + arguments) + "\r\n";
+    hand_over.wait_pid  = GetCurrentProcessId();
+    hand_over.release   = path_utf8(*root);
+    hand_over.install   = target;
+    hand_over.backup    = path_utf8(backup);
+    hand_over.start_new = "start \"\" /D \"" + target + "\" \"" + target + "\\infernix-launcher.exe\"" + arguments;
+    hand_over.start_old = hand_over.start_new; // the same file, restored
+    const std::string script = update_hand_over_script(hand_over);
     const std::filesystem::path script_path = options_.work_dir / "apply-update.bat";
     try {
         write_file_atomic(script_path, script);

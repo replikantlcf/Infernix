@@ -146,7 +146,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
     const auto start = std::chrono::steady_clock::now();
     // One read per distinct block: a block serves every missing row it holds, however often each
     // appears in the call.
-    std::sort(misses_.begin(), misses_.end());
+    miss_order_.sort(misses_);
     offsets_.clear();
     first_miss_.clear();
     for (std::size_t m = 0; m < misses_.size(); ++m) {
@@ -272,7 +272,10 @@ NgramVolume::ReadProbe NgramVolume::probe_reads(std::size_t reads, double max_se
 }
 
 std::filesystem::path default_ngram_volume(const std::filesystem::path& artifact) {
-    return std::filesystem::path(artifact.string() + ".ngram");
+    // The suffix goes onto the native path: a narrow string would lose characters the system code page lacks.
+    std::filesystem::path sidecar = artifact;
+    sidecar += ".ngram";
+    return sidecar;
 }
 
 namespace {
@@ -304,6 +307,9 @@ NgramTableConfig resolve(const std::filesystem::path& path, const PleConfig& ple
     // read a file through the cache, Windows completes its unbuffered reads about one at a time (~12K
     // reads/s; F9, Basalt #57).
     std::array<std::byte, kHeaderFieldsBytes> header{};
+    // The file's length as the header was read from it: a partial download with an intact header is refused here,
+    // in the plan, as the volume's own open refuses it at startup (RX-1075).
+    std::uint64_t physical_bytes = 0;
     {
         std::unique_ptr<ReadOnlyFile> file;
         try {
@@ -314,7 +320,14 @@ NgramTableConfig resolve(const std::filesystem::path& path, const PleConfig& ple
         const std::span<std::byte> aligned(page.data() + (4096 - base % 4096) % 4096, 4096);
         if (file->read_direct(0, aligned) < header.size()) { fail("short n-gram volume header"); }
         std::memcpy(header.data(), aligned.data(), header.size());
+        physical_bytes = file->current_bytes();
     }
+    const auto require_whole = [&](std::uint64_t expected) {
+        if (physical_bytes != expected) {
+            fail("the n-gram volume holds " + std::to_string(physical_bytes) + " bytes of its table's " +
+                 std::to_string(expected) + " (an incomplete copy?)");
+        }
+    };
     const std::byte* p = header.data();
     if (std::memcmp(p, kMagic, 8) != 0 || read_le<std::uint32_t>(p + 8) != kVersion) {
         fail("not an n-gram volume (v1)");
@@ -364,7 +377,10 @@ NgramTableConfig resolve(const std::filesystem::path& path, const PleConfig& ple
     }
     // Its own volume (the artifact's format and volume id): the artifact's table and, for FP8 and
     // NVFP4, its scale.
-    if (out.format == ple.table.format && out.volume_id == ple.table.volume_id) { return ple.table; }
+    if (out.format == ple.table.format && out.volume_id == ple.table.volume_id) {
+        require_whole(ple.table.file_bytes);
+        return ple.table;
+    }
     if (artifact_own_only) {
         fail("the artifact's default n-gram sidecar is not its own table (it holds " + format_name(out.format) +
              " rows of volume " + id_hex(out.volume_id) + "; the artifact's is " + format_name(ple.table.format) +
@@ -379,6 +395,7 @@ NgramTableConfig resolve(const std::filesystem::path& path, const PleConfig& ple
         out.blocks != (out.rows + out.rows_per_block - 1) / out.rows_per_block) {
         fail("the n-gram volume's geometry differs from this model's table");
     }
+    require_whole(out.file_bytes);
     if (out.format == NgramRowFormat::Fp8E4m3) {
         // Its header's scale, or a published volume's known one.
         std::uint16_t scale = read_le<std::uint16_t>(p + kScaleOffset);

@@ -6,6 +6,7 @@
 #include "serve/request_events.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -69,6 +70,10 @@ ApiError internal_error(std::string message, std::string code) {
 } // namespace
 
 void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& res) {
+    // The decision's one --pending-timeout-ms window (DR-665): its evidence reads and its questions' pending waits
+    // share it instead of each taking a fresh one.
+    const std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
     DecideRequest request;
     std::vector<std::optional<DecideSchedule>> schedules;
     try {
@@ -88,7 +93,7 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
         // One evidence snapshot for the decision (RX-57): each URL and file part is read once here, and every
         // question's request carries those bytes. A failed read fails the decision, not one question.
         if (request.has_parts()) {
-            service_->resolve_media_sources(request.parts, [&req] { return client_disconnected(req); });
+            service_->resolve_media_sources(request.parts, [&req] { return client_disconnected(req); }, deadline);
         }
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());
@@ -112,6 +117,7 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
     for (std::size_t q = 0; q < runs.size(); ++q) {
         runs[q].generation =
             question_request(request, request.questions[q], decide_labels_, schedules[q]);
+        runs[q].generation.pending_deadline = deadline;
     }
 
     const auto prepare = [&](QuestionRun& run) {
@@ -124,6 +130,7 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
             .label                  = request_label(req),
             .client_request_id      = client_header_id(req, "x-request-id"),
             .session_id             = client_header_id(req, "x-session-id"),
+            .proxy_id               = client_header_id(req, "x-infernix-proxy-id"),
         };
         try {
             run.prepared.emplace(service_->prepare(
@@ -177,6 +184,16 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
             } else {
                 run.answer = decide_answer(question, outcome.readout->logprobs);
             }
+            // The generation completed, but its answer could not be read from it: the request's record says so
+            // beside the completed generation, as a response that failed to render is recorded elsewhere.
+            const bool typed_error = run.answer && run.answer->value("type", std::string()) == "error";
+            if (run.error || typed_error) {
+                const std::string message = run.error ? run.error->message : run.answer->value("message", std::string());
+                if (outcome.finish_reason != infernix::FinishReason::Cancelled) {
+                    run.lifecycle->response_failure(
+                        make_internal_request_failure(RequestFailurePhase::ResponseRender, message));
+                }
+            }
         } catch (const ApiException& exception) {
             run.lifecycle->failure(make_generation_request_failure(exception.error()));
             run.error = exception.error();
@@ -207,7 +224,7 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
     std::uint64_t output_tokens = 0;
     std::uint64_t computed      = 0;
     std::uint64_t cached        = 0;
-    const ApiError* first_error = nullptr;
+    std::optional<ApiError> first_error;
     bool any_answer             = false;
     for (std::size_t q = 0; q < runs.size(); ++q) {
         QuestionRun& run      = runs[q];
@@ -217,17 +234,19 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
         computed += run.computed_tokens;
         cached += run.cached_tokens;
         if (run.answer) {
+            // A typed error answer (a run that did not validate) stays that question's answer, as before: only a
+            // question that threw makes the request fail as a whole.
+            any_answer = true;
             answers[id] = std::move(*run.answer);
-            any_answer  = true;
         } else if (run.error) {
             answers[id] = error_answer(run.error->code.empty() ? run.error->type : run.error->code,
                                        run.error->message);
-            if (first_error == nullptr) { first_error = &*run.error; }
+            if (!first_error) { first_error = *run.error; }
         } else {
             answers[id] = error_answer("cancelled", "the client disconnected first");
         }
     }
-    if (!any_answer && first_error != nullptr) {
+    if (!any_answer && first_error) {
         // Nothing was answered: the request failed as a whole, with the first question's cause.
         write_openai_error(res, *first_error);
         return;

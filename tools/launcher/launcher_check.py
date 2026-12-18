@@ -842,7 +842,10 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         check("...as a Bearer token", call(port, "GET", "/v1/models", headers={"Authorization": f"Bearer {secret}"})[0] == 200)
         check("...or as x-api-key", call(port, "GET", "/v1/models", headers={"x-api-key": secret})[0] == 200)
         check("the web UI still answers this computer", call(port, "GET", "/launcher/api/state")[0] == 200)
-        status, _ = call(port, "POST", "/v1/chat/completions", chat(named_alias, 8), headers={"x-api-key": secret})
+        # The client's own label, which the next request (without the key) repeats: Usage must still credit this one
+        # to the key (DR-502: the launcher matches the server's rows by its own proxy id, not by label).
+        status, _ = call(port, "POST", "/v1/chat/completions", chat(named_alias, 8),
+                         headers={"x-api-key": secret, "X-Infernix-Request-Label": "check-shared-label"})
         served += status == 200
         check("requests are recorded with the key's name", status == 200 and activity(port)[-1]["key_name"] == "check")
         status, admin_key = call(port, "POST", "/launcher/api/keys", {"name": "admin", "scope": "admin"})
@@ -855,6 +858,9 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         for created in (api_key, admin_key):
             call(port, "DELETE", f"/launcher/api/keys/{created['key']['id']}")
         check("without keys, /v1 is open again", call(port, "GET", "/v1/models")[0] == 200)
+        status, _ = call(port, "POST", "/v1/chat/completions", chat(named_alias, 8),
+                         headers={"X-Infernix-Request-Label": "check-shared-label"})
+        served += status == 200
 
     with section("Usage"):
         # Usage: every completed request once, by configuration and client.
@@ -868,6 +874,8 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         by_key = {r["client"] for r in rows if r["config_id"] == named_id}
         check("...by configuration and client", {r["config_id"] for r in rows} == {key, named_id} and "check" in by_key and
               all(r["prompt_tokens"] > 0 and r["output_tokens"] > 0 for r in rows), str(sorted(by_key)))
+        keyed = sum(r["requests"] for r in rows if r["client"] == "check")
+        check("...crediting a request to its own key when another shares its label", keyed == 1, f"{keyed} for the key")
         # The fake serve's requests are one generation each: decode produced every token after the first.
         check("...with the server's decode tokens", all(r["decode_tokens"] == r["output_tokens"] - r["requests"]
                                                         for r in rows),
@@ -1612,10 +1620,10 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
               str({k: fitted.get(k) for k in ("picked_on", "validation", "best")}))
         other = front[0]["trial"] if front else 3
         name = f"stub-cut-t{other}"
-        status, body = call(port, "POST", f"{api}/choose", {"trial": other, "name": "stub-cut"})
+        status, body = call(port, "POST", f"{api}/choose", {"trial": other, "name": "stub-cut", "run_id": (job() or {}).get("run_id")})
         check("ablation: choose is refused a name a sidecar has", status == 400 and "exists" in json.dumps(body),
               f"{status} {body}")
-        status, body = call(port, "POST", f"{api}/choose", {"trial": other, "name": name})
+        status, body = call(port, "POST", f"{api}/choose", {"trial": other, "name": name, "run_id": (job() or {}).get("run_id")})
         check("ablation: choose starts", status == 200, f"{status} {body}")
         done = wait_job(ended, 60)
         exported = Path((done or {}).get("exported") or "")
@@ -1642,12 +1650,16 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
               str(exported))
         check("ablation: choose's engines are gone and the GPU free",
               not list((run_dir / "engines").glob("*.json")) and not instance(port)["ablation_holds_gpu"])
-        status, body = call(port, "POST", f"{api}/choose", {"trial": 99, "name": "stub-cut-t99"})
-        failed = wait_job(ended, 60) if status == 200 else None
-        check("ablation: a trial the study lacks fails with the tool's reason, the front still shown",
-              bool(failed) and failed["state"] == "failed" and "did not complete" in failed["message"] and
-              len([r for r in ((failed["progress"] or {}).get("front") or []) if not r.get("off_front")]) == 4,
-              f"{status} {body if status != 200 else failed and failed['message']}")
+        # A trial that is not one of the run's is refused before the GPU is taken (candidates DR-801), the run's front
+        # still shown.
+        status, body = call(port, "POST", f"{api}/choose",
+                            {"trial": 99, "name": "stub-cut-t99", "run_id": (job() or {}).get("run_id")})
+        after = job() or {}
+        check("ablation: a trial the run lacks is refused before the GPU is taken, the front still shown",
+              status == 400 and "not one of the last run's trials" in json.dumps(body) and
+              not instance(port)["ablation_holds_gpu"] and
+              len([r for r in ((after.get("progress") or {}).get("front") or []) if not r.get("off_front")]) == 4,
+              f"{status} {body}")
     with section("ablation: without the refusal gate"):
         configure({"STUB_AUTO": "done", "STUB_TRIAL_S": "0.1"})
         status, body = start("stub-nogate", 10, gate=False)

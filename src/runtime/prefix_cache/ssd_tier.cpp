@@ -26,7 +26,9 @@ constexpr std::uint32_t kWriteJobs = 2;
 // refused scans once in two seconds, not ten times a second.
 constexpr std::chrono::milliseconds kWriteRetry{100};
 constexpr std::chrono::milliseconds kWriteRetryMax{2000};
-// After this many failed writes the tier stops writing (reads go on).
+// After this many failed writes in a row the tier stops writing (reads go on). A write that lands resets the run
+// (DR-864): transient failures spread over a long session never add up to a stop; Counters::write_failures keeps
+// the total.
 constexpr std::uint64_t kWriteFailureLimit = 3;
 // Consecutive slabs join one I/O up to this size: several in flight reach a drive's sequential rate.
 constexpr std::size_t kMaxIoBytes = 8U << 20U;
@@ -161,10 +163,22 @@ SsdTierStats ssd_tier_stats(const SsdTier* tier, const PrefixIndexStats& index, 
     return out;
 }
 
+namespace {
+
+// The directory's write budget (none at 0 bytes an hour), returned as constructed (no copy or move of the budget).
+std::optional<SsdWriteBudget> write_budget(std::uint64_t bytes_per_hour, const std::filesystem::path& directory) {
+    if (bytes_per_hour == 0) { return std::nullopt; }
+    return std::optional<SsdWriteBudget>(std::in_place, bytes_per_hour, directory / kBudgetFile,
+                                         SsdWriteBudget::WallClock::now(), SsdWriteBudget::Clock::now());
+}
+
+} // namespace
+
 SsdTier::SsdTier(const std::filesystem::path& directory, std::uint32_t slabs, std::size_t slab_bytes,
                  std::function<std::byte*(std::uint32_t)> host_slab, std::uint64_t write_bytes_per_hour, bool codec,
                  const std::filesystem::path& kept_file)
-    : file_(directory, static_cast<std::uint64_t>(slabs) * slab_bytes, DirectScratchFile::Options{.kept_file = kept_file}),
+    : budget_(write_budget(write_bytes_per_hour, directory)),
+      file_(directory, static_cast<std::uint64_t>(slabs) * slab_bytes, DirectScratchFile::Options{.kept_file = kept_file}),
       slab_bytes_(slab_bytes), kept_(!kept_file.empty()), host_slab_(std::move(host_slab)) {
     if (slab_bytes == 0 || slab_bytes % DirectScratchFile::kAlignment != 0 || slab_bytes % kCodecRowBytes != 0 ||
         !host_slab_) {
@@ -174,11 +188,7 @@ SsdTier::SsdTier(const std::filesystem::path& directory, std::uint32_t slabs, st
         slab_hash_.assign(slabs, 0U);
         unverified_.assign(slabs, 0U);
     }
-    if (write_bytes_per_hour != 0) {
-        budget_.emplace(write_bytes_per_hour, directory / kBudgetFile, SsdWriteBudget::WallClock::now(),
-                        SsdWriteBudget::Clock::now());
-        last_budget_save_ = std::chrono::steady_clock::now();
-    }
+    if (budget_) { last_budget_save_ = std::chrono::steady_clock::now(); }
     if (codec) {
         // Decoding is on a promotion's path: enough threads to keep up with a fast drive's reads.
         workers_ = std::make_unique<Workers>(cpu_share(4, 2, 8));
@@ -218,7 +228,12 @@ void SsdTier::note_error(const std::exception& error) noexcept {
 
 void SsdTier::give_staging(Staging staging) noexcept {
     if (!staging) { return; }
-    if (spare_staging_.size() < kSpareStaging) { spare_staging_.push_back(std::move(staging)); }
+    if (spare_staging_.size() >= kSpareStaging) { return; }
+    try {
+        spare_staging_.push_back(std::move(staging));
+    } catch (...) {
+        // A spare buffer is optional: if the list cannot grow, `staging` is freed on return (this is noexcept).
+    }
 }
 
 void SsdTier::codec_done(std::uint64_t tag) {
@@ -415,7 +430,7 @@ void SsdTier::issue_write(PrefixCacheIndex& index, std::uint64_t tag, Job& job) 
         // A transfer the file refuses fails like one the drive fails: the entries stay as they were.
         index.abort_ssd_write(job.job);
         release_budget(job);
-        ++counters_.write_failures;
+        write_failed();
         note_error(error);
         write_finished(job);
         if (job.staging) {
@@ -461,7 +476,7 @@ void SsdTier::apply_codec(PrefixCacheIndex& index) {
             } catch (const std::exception& error) {
                 // An encoded write that cannot be issued fails like a refused transfer.
                 note_error(error);
-                ++counters_.write_failures;
+                write_failed();
                 index.abort_ssd_write(job.job);
                 release_budget(job);
                 write_finished(job);
@@ -544,8 +559,9 @@ void SsdTier::apply(PrefixCacheIndex& index) {
                     ++manifest_revision_;
                 }
                 index.complete_ssd_write(job.job);
+                consecutive_write_failures_ = 0;
             } else {
-                ++counters_.write_failures;
+                write_failed();
                 index.abort_ssd_write(job.job);
             }
             if (job.staging) {
@@ -577,21 +593,42 @@ bool SsdTier::budget_still_blocked(const PrefixCacheIndex& index) const noexcept
     return budget_->available_bytes(SsdWriteBudget::Clock::now()) < retry;
 }
 
-bool SsdTier::compute_wanted(const PrefixCacheIndex& index) const noexcept {
+bool SsdTier::compute_wanted(const PrefixCacheIndex& index, bool count_budget) const noexcept {
     const std::uint64_t room   = index.host_lossless_slabs() + write_slabs_in_flight_;
     const std::uint64_t target = write_back_target(index);
-    return counters_.write_failures < kWriteFailureLimit && writes_in_flight_ < kWriteJobs &&
-           !(packed_write_busy_ && 2U * room >= target) && !budget_still_blocked(index) && room < target;
+    return consecutive_write_failures_ < kWriteFailureLimit && writes_in_flight_ < kWriteJobs &&
+           !(packed_write_busy_ && 2U * room >= target) && !(count_budget && budget_still_blocked(index)) &&
+           room < target;
+}
+
+std::chrono::steady_clock::time_point SsdTier::budget_ready_at(const PrefixCacheIndex& index) const noexcept {
+    const auto now               = SsdWriteBudget::Clock::now();
+    const std::uint64_t per_hour = budget_->bytes_per_hour();
+    const std::uint64_t retry    = std::min(blocked_available_ + blocked_retry_bytes_, per_hour);
+    const std::uint64_t level    = budget_->available_bytes(now);
+    (void)index;
+    if (level >= retry || per_hour == 0) { return now; }
+    // The level refills at bytes_per_hour; at least 50 ms on, so a rounding short of the threshold never spins.
+    const double seconds = static_cast<double>(retry - level) * 3600.0 / static_cast<double>(per_hour);
+    const auto wait      = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double>(std::max(seconds, 0.05)));
+    return now + wait;
 }
 
 void SsdTier::publish_due(const PrefixCacheIndex& index) noexcept {
+    // A write the budget alone holds back is still wanted, at the time the budget has refilled: an idle Engine waits
+    // for that time rather than for a wake no new arrival may bring (RX-1157).
+    const bool wanted          = compute_wanted(index, true);
+    const bool budget_held     = !wanted && budget_ && compute_wanted(index, false);
+    std::chrono::steady_clock::time_point at = next_write_attempt_;
+    if (budget_held) { at = std::max(at, budget_ready_at(index)); }
     // The time first: a reader that sees `wanted` then reads the attempt it belongs to, or a later one.
-    retry_at_.store(next_write_attempt_.time_since_epoch().count(), std::memory_order_relaxed);
-    wanted_.store(compute_wanted(index), std::memory_order_relaxed);
+    retry_at_.store(at.time_since_epoch().count(), std::memory_order_relaxed);
+    wanted_.store(wanted || budget_held, std::memory_order_relaxed);
 }
 
 void SsdTier::start_write_backs(PrefixCacheIndex& index) {
-    if (counters_.write_failures >= kWriteFailureLimit) { return; }
+    if (consecutive_write_failures_ >= kWriteFailureLimit) { return; }
     if (budget_ && budget_still_blocked(index)) { return; }
     const auto began = std::chrono::steady_clock::now();
     struct Timed {
@@ -633,7 +670,7 @@ void SsdTier::start_write_backs(PrefixCacheIndex& index) {
     // needed: with slack the tier waits for the packed write.
     // The failure limit is tested at every start: a write the file refuses at once (issue_write) fails here,
     // inside the loop, and its candidate is offered again.
-    while (counters_.write_failures < kWriteFailureLimit && writes_in_flight_ < kWriteJobs &&
+    while (consecutive_write_failures_ < kWriteFailureLimit && writes_in_flight_ < kWriteJobs &&
            index.host_lossless_slabs() + write_slabs_in_flight_ < target) {
         const bool slack = 2U * (index.host_lossless_slabs() + write_slabs_in_flight_) >= target;
         if (packed_write_busy_ && slack) { break; }

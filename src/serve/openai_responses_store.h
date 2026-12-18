@@ -12,11 +12,25 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace infernix::serve {
+
+struct OpenAIResponsesFunctionIdentity {
+    std::string name;
+    std::optional<std::string> wire_namespace;
+    // A free-form `custom` tool: served to the model as a function with one string parameter,
+    // `input`, and returned on the wire as custom_tool_call Items carrying that text.
+    bool custom = false;
+    // The `tool_search` tool: served to the model as a function; its calls are tool_search_call
+    // Items.
+    bool tool_search = false;
+
+    bool operator==(const OpenAIResponsesFunctionIdentity&) const = default;
+};
 
 struct OpenAIResponseContextNode {
     OpenAIResponseContextNode()                                            = default;
@@ -45,6 +59,8 @@ struct StoredOpenAIResponse {
     std::vector<nlohmann::json> input_items;
     OpenAIResponseContext context;
     std::optional<bool> preserve_thinking;
+    // Its request's tool identities, its ancestors' included (DR-013).
+    std::unordered_map<std::string, OpenAIResponsesFunctionIdentity> tool_identities;
 };
 
 class OpenAIResponsesStore {
@@ -54,6 +70,8 @@ public:
     // get() refreshes LRU recency. Returned immutable records remain valid if
     // another request evicts or deletes their public store entry.
     std::shared_ptr<const StoredOpenAIResponse> get(const std::string& id);
+    // The record without refreshing its recency: for a request that may still be refused (RX-518).
+    [[nodiscard]] std::shared_ptr<const StoredOpenAIResponse> peek(const std::string& id) const;
     void put(StoredOpenAIResponse response);
     // Before a stored request runs: throws the capacity error (400 response_store_capacity_exceeded) when its
     // input alone (the context it extends, its input turns and items) exceeds the store's byte budget, so a

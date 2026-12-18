@@ -35,6 +35,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import re
 import shutil
 import socket
 import subprocess
@@ -57,16 +58,52 @@ def read_requests(path: Path) -> list[dict]:
     for item in requests:
         if not isinstance(item, dict) or not isinstance(item.get("label"), str) or not isinstance(item.get("body"), dict):
             raise ValueError(f"{path}: every request needs a string label and an object body")
-        if item["label"] in labels:
-            raise ValueError(f"{path}: label {item['label']!r} repeats")
-        labels.add(item["label"])
+        label = item["label"]
+        # The label travels as the X-Infernix-Request-Label header and comes back in the request log: a blank one
+        # is logged as null, and spaces around one are trimmed from the header, so neither could be found again.
+        if not label or label != label.strip() or not (label.isascii() and label.isprintable()):
+            raise ValueError(f"{path}: label {label!r} must be non-blank printable ASCII without outer spaces")
+        if label in labels:
+            raise ValueError(f"{path}: label {label!r} repeats")
+        labels.add(label)
     return requests
 
 
-def digests_from_log(path: Path, labels: list[str]) -> dict[str, tuple[str, int]]:
-    """Each label's (SHA-256 of its generated token ids, token count), from one server's request log. A label must
-    finish exactly once."""
-    out: dict[str, tuple[str, int]] = {}
+# Termination modes of a request that ran to a result (request_events.h finish_reason_name); a cancelled request's
+# partial tokens are no verified output.
+FINISHED = ("output_limit", "context_capacity", "stop_token", "stop_string")
+# What this tool sets itself on every process: a further argument must not override it.
+OWNED_OPTIONS = ("--port", "--host", "--request-log-jsonl", "--request-log-max-mib", "--request-log-keep",
+                 "--reproducible", "--lossless", "--expert-state")
+
+
+def check_owned_options(extra: Sequence[str]) -> None:
+    for token in extra:
+        if token.split("=", 1)[0] in OWNED_OPTIONS:
+            raise ValueError(f"{token}: the digest check sets this itself (the port, the request log and its rotation, "
+                             "the route and the expert state), so a further argument may not override it")
+
+
+def prefix_hits_from_log(path: Path, labels: list[str]) -> dict[str, int]:
+    """Each label's prompt tokens restored from the prefix cache (request_done.result.prefix_cache_hit_tokens): what
+    says whether a warm-up actually gave a compared request a warm prefix (RX-1402)."""
+    out: dict[str, int] = {}
+    wanted = set(labels)
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        label = (record.get("request") or {}).get("label")
+        if record.get("event") == "request_done" and label in wanted:
+            hits = (record.get("result") or {}).get("prefix_cache_hit_tokens", 0)
+            out[label] = hits if type(hits) is int and hits >= 0 else 0
+    return out
+
+
+def digests_from_log(path: Path, labels: list[str]) -> dict[str, tuple[str, int, str]]:
+    """Each label's (SHA-256 of its generated token ids, token count, finish reason), from one server's request
+    log. A label must finish exactly once."""
+    out: dict[str, tuple[str, int, str]] = {}
     wanted = set(labels)
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
@@ -77,19 +114,24 @@ def digests_from_log(path: Path, labels: list[str]) -> dict[str, tuple[str, int]
             ids = (record.get("result") or {}).get("generated_token_ids")
             if not isinstance(ids, list):
                 raise ValueError(f"{path}: request {label!r} has no generated_token_ids")
+            if not all(type(token) is int and 0 <= token < 1 << 31 for token in ids):
+                raise ValueError(f"{path}: request {label!r}: generated_token_ids are not non-negative token ids")
+            reason = (record.get("result") or {}).get("finish_reason")
+            if reason not in FINISHED:
+                raise ValueError(f"{path}: request {label!r} did not finish normally (finish_reason {reason!r})")
             if label in out:
                 raise ValueError(f"{path}: request {label!r} finished twice")
             payload = json.dumps(ids, separators=(",", ":")).encode()
-            out[label] = (hashlib.sha256(payload).hexdigest(), len(ids))
+            out[label] = (hashlib.sha256(payload).hexdigest(), len(ids), reason)
     missing = [label for label in labels if label not in out]
     if missing:
         raise ValueError(f"{path}: no request_done for {missing}")
     return out
 
 
-def compare(a: dict[str, tuple[str, int]], b: dict[str, tuple[str, int]], labels: list[str]) -> list[str]:
-    """The labels whose digests differ."""
-    return [label for label in labels if a[label][0] != b[label][0]]
+def compare(a: dict[str, tuple[str, int, str]], b: dict[str, tuple[str, int, str]], labels: list[str]) -> list[str]:
+    """The labels whose digests or finish reasons differ."""
+    return [label for label in labels if (a[label][0], a[label][2]) != (b[label][0], b[label][2])]
 
 
 def served_model(port: int) -> str:
@@ -169,9 +211,15 @@ def read_models(path: Path) -> list[dict]:
                 or not isinstance(item.get("args", []), list)
                 or not all(isinstance(token, str) for token in item.get("args", []))):
             raise ValueError(f"{path}: every model needs a label and a model path (args, if given, a list of strings)")
-        if item["label"] in labels:
-            raise ValueError(f"{path}: label {item['label']!r} repeats")
-        labels.add(item["label"])
+        # The label names the run's directory under --out: one safe path component, distinct from the others even
+        # where the file system ignores case (Windows), or two runs would share logs.
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", item["label"]) or item["label"].endswith("."):
+            raise ValueError(f"{path}: model label {item['label']!r} must be letters, digits, '.', '_' or '-' "
+                             "(it names a directory)")
+        if item["label"].casefold() in labels:
+            raise ValueError(f"{path}: label {item['label']!r} repeats (labels differing only in case name one "
+                             "directory)")
+        labels.add(item["label"].casefold())
     return models
 
 
@@ -225,6 +273,9 @@ def main() -> int:
     ap.add_argument("--route", choices=("reproducible", "lossless", "both"), default="reproducible",
                     help="the route both processes run on (both: each artifact on each route)")
     ap.add_argument("--b-warmup", type=Path, help="requests process B serves first (JSON list)")
+    ap.add_argument("--b-require-warm-prefix", action="store_true",
+                    help="fail a run in which a compared request of B restored no prefix from the cache (with "
+                         "--b-warmup: the warm-prefix case was not exercised)")
     ap.add_argument("--b-concurrent", action="store_true", help="B sends the compared requests at once")
     ap.add_argument("--expert-state", help="a state file each process starts from (a copy); default off")
     ap.add_argument("--b-cold", action="store_true", help="process B starts without the expert state")
@@ -234,6 +285,8 @@ def main() -> int:
     args = ap.parse_args()
     if {args.port, args.port + 1} & {8080, 8081}:
         ap.error("--port must leave 8080 and 8081 alone (the tool uses --port and --port + 1)")
+    if args.b_require_warm_prefix and not args.b_warmup:
+        ap.error("--b-require-warm-prefix needs --b-warmup (the requests that warm B's prefix cache)")
     try:
         requests = read_requests(args.requests)
         warmup = read_requests(args.b_warmup) if args.b_warmup else []
@@ -241,6 +294,9 @@ def main() -> int:
         if set(labels) & {item["label"] for item in warmup}:
             raise ValueError("a warm-up label repeats a compared label")
         models = read_models(args.models) if args.models else [{"label": "", "model": args.model}]
+        for entry in models:
+            for extra in (args.a, args.b, entry.get("args", [])):
+                check_owned_options(extra)
     except (OSError, ValueError) as error:
         print(f"reproducible_digest: {error}", file=sys.stderr)
         return 2
@@ -260,6 +316,7 @@ def main() -> int:
                                     [*both, *args.b], args.port + 1, warmup, requests, args.b_concurrent, args.b_cold)
                 a = digests_from_log(log_a, labels)
                 b = digests_from_log(log_b, labels)
+                b_hits = prefix_hits_from_log(log_b, labels)
             except (OSError, ValueError, RuntimeError) as error:
                 print(f"reproducible_digest: {title or 'run'}: {error}", file=sys.stderr)
                 failed.append(title)
@@ -270,9 +327,17 @@ def main() -> int:
             for label in labels:
                 mark = "DIFFERENT" if label in differ else "same"
                 print(f"{title + '  ' if title else ''}{label:24s} {a[label][1]:5d} / {b[label][1]:5d} tokens  "
-                      f"{a[label][0][:16]}  {b[label][0][:16]}  {mark}")
+                      f"{a[label][0][:16]}  {b[label][0][:16]}  B reused {b_hits.get(label, 0):6d}  {mark}")
             print(f"{title + ': ' if title else ''}{len(labels) - len(differ)} of {len(labels)} requests give the same "
                   "digest in both processes")
+            cold = [label for label in labels if b_hits.get(label, 0) == 0]
+            if warmup and cold:
+                # The same digest from a request that restored nothing did not test the warm prefix (RX-1402).
+                print(f"{title + ': ' if title else ''}B restored no cached prefix for {len(cold)} of {len(labels)} "
+                      f"compared requests ({', '.join(cold[:5])}{', ...' if len(cold) > 5 else ''}): those checked "
+                      "no warm prefix")
+                if args.b_require_warm_prefix:
+                    failed.append(title or "run")
     runs = len(models) * len(routes)
     if runs > 1:
         print(f"{runs - len(differed) - len(failed)} of {runs} runs the same; different: {', '.join(differed) or '-'}; "

@@ -15,7 +15,8 @@ py -3.11 tools/freq_corpus/prepare_corpus.py --raw RAW_DIR --tokenizer tokenizer
 `RAW_DIR` holds the parquet shards in one folder per dataset (`allenai__WildChat-1M`, `CohereLabs__aya_dataset`,
 `OpenAssistant__oasst2`, `nvidia__OpenCodeInstruct`, `nvidia__OpenMathInstruct-2`, `openai__gsm8k`) and a `MANIFEST.json`
 of their revisions and licences. The script writes `train.jsonl`, `heldout.jsonl` (one conversation in ten, by the hash of
-its id), `groundtruth.counts.i64` (each token's count in all usable assistant text) and `corpus.manifest.json`. Budgets
+its id), `groundtruth.counts.i64` (each token's count in the train split's assistant text: the held-out split, on which a rank
+is judged, never breaks its ties) and `corpus.manifest.json`. Budgets
 keep NInfer's stratum shares, and a run is deterministic.
 
 ## 2. Measure
@@ -28,7 +29,11 @@ infernix_token_ranking MODEL.infernix --corpus CORPUS_DIR/train.jsonl --output O
 
 `V` is the model's vocabulary size. The tool scores with `ScoreOptions::argmax_only`, which finds each position's top
 token on the GPU, and writes `PREFIX.counts.i64` (int64 LE; row 0 the totals, rows 1 to 5 the strata) and
-`PREFIX.manifest.json`. It saves every five minutes and resumes from `PREFIX.state.json` when run again.
+`PREFIX.manifest.json`, both only once the whole corpus was read and at least one position was ranked. It saves
+`PREFIX.checkpoint` (one file: the counts, the progress and what they were measured from) every five minutes and
+resumes from it when run again; a checkpoint of another artifact, vocabulary, context or corpus prefix is refused, and
+a second run on the same `PREFIX` is refused while one holds `PREFIX.lock`. Corpus messages may have the roles `user`,
+`assistant`, `system` and `developer`; any other role stops the run.
 
 Where a chat template writes the reasoning block only on the last assistant turn (Qwen3.6's), the tool counts only the
 turns that open with it. The earlier turns are history in a form the model never writes, and its top token there is
@@ -42,8 +47,9 @@ py -3.11 tools/freq_corpus/build_rank.py --train OUT/ranking.train.counts.i64 --
 ```
 
 Each stratum's counts become frequencies, mixed with more weight on English and code (English 50 %, Chinese 20 %, code
-15 %, other languages 12 %, maths 3 %). Tokens are ordered by that mix, then by their corpus-text counts, then by id, with
-the tokenizer's special tokens first. `--train` takes several counts files, so `extend_corpus.py` can add a stratum to a
+15 %, other languages 12 %, maths 3 %). Tokens are ordered by that mix, then by their train-text counts, then by id, with
+the tokenizer's special tokens first (those of `tokenizer.json` and of the `tokenizer_config.json` beside it, as the
+converter reads them). `--train` takes several counts files, so `extend_corpus.py` can add a stratum to a
 finished measurement. The script writes `rank.order.i32` and `coverage.report.json`, the share of the held-out split's
 positions each shortlist length holds. On Inkling 2, `python -m tools.convert --token-rank rank.order.i32` stores the order for
 `--lm-head-draft`.

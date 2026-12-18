@@ -61,6 +61,15 @@ int metrics_negotiation_and_state() {
     failures += check(negotiated("text/plain, application/json") == MetricsFormat::Prometheus,
                       "equal exact ranges, text first");
     failures += check(negotiated("application/json;q=abc") == MetricsFormat::Prometheus, "a malformed quality");
+    // RX-514: only the representations the server emits can match: text is version 0.0.4, JSON has no version.
+    failures += check(negotiated("text/plain;version=1.0.0, application/json;q=0.5") == MetricsFormat::Json,
+                      "a text range for another version selected the 0.0.4 text");
+    failures += check(negotiated("text/plain;version=0.0.4;q=0.5, application/json;q=0.4") == MetricsFormat::Prometheus,
+                      "the Prometheus text version range did not match");
+    failures += check(negotiated("application/json;version=0.0.4") == MetricsFormat::Prometheus,
+                      "a JSON range with a version parameter matched");
+    failures += check(negotiated("text/plain;charset=utf-8;q=0.2, application/json;charset=UTF-8;q=0.9") == MetricsFormat::Json,
+                      "the charset parameter must not block a match");
     failures += check(select_metrics_format("prometheus", "application/json") == MetricsFormat::Prometheus,
                       "the format query overrides Accept");
     failures += check(select_metrics_format("json", "text/plain") == MetricsFormat::Json, "format=json");
@@ -279,6 +288,7 @@ int main() {
     context.id       = 41;
     context.protocol = "openai_chat_completions";
     context.label    = "launcher-7"; // the client's X-Infernix-Request-Label
+    context.proxy_id = "launcher-41"; // the launcher's X-Infernix-Proxy-Id (DR-502)
 
     GenerationOutcome outcome;
     outcome.prompt_tokens                       = 1200;
@@ -431,8 +441,9 @@ int main() {
         failures += check(near(cut_row["prefill_tok_s"].get<double>(), 1380.0 / 0.09),
                           "the row's prefill rate is both passes over both passes' time");
     }
-    // The launcher matches rows to its clients by the label it sent.
     failures += check(row["label"] == "launcher-7", "row carries the request's label");
+    // The launcher matches rows to its records by the proxy id it sent: labels can repeat (DR-502).
+    failures += check(row["proxy_id"] == "launcher-41", "row carries the launcher's proxy id");
 
     // The file may not grow a text field: this key set is the whole row contract (the label is the
     // client's own header value, validated printable ASCII of at most 128 bytes).
@@ -443,7 +454,7 @@ int main() {
         "ablated", "ablation_gate", "decode_ms", "decode_tok_s", "decode_tokens", "drafts_accepted", "drafts_offered",
         "duration_s", "expert_hits", "expert_lookups", "finish", "hit_rate", "id", "label",
         "ngram_accepted", "ngram_drafts", "output_tokens", "pause_max_ms", "prefill_tok_s", "prefilled_tokens",
-        "prompt_ms", "prompt_tokens", "protocol", "reused", "time", "tpot_ms", "ttft_ms"};
+        "prompt_ms", "prompt_tokens", "protocol", "proxy_id", "reused", "time", "tpot_ms", "ttft_ms"};
     failures += check(keys == expected_keys, "row must carry no prompt or output text");
     failures += check(root["live"]["active"].is_array() && root["live"]["active"].empty(),
                       "live.active is an empty array with nothing in flight");
@@ -557,7 +568,7 @@ int main() {
         const Clock::time_point t0 = Clock::now();
         LiveRequests live;
         live.begin(12, {"launcher-3", "anthropic_messages"}, 50, t0);
-        live.begin(9, {"launcher-7", "openai_chat_completions"}, 1200, t0);
+        live.begin(9, {"launcher-7", "openai_chat_completions", "", "", "launcher-9"}, 1200, t0);
         live.begin(15, {"", "decide"}, 30, Clock::time_point{}); // no start time: now
 
         auto active = live.rows(t0 + std::chrono::milliseconds(250));
@@ -593,7 +604,8 @@ int main() {
         with_live.active              = active;
         const Json live_root          = Json::parse(render_metrics_json(with_live));
         const Json& first             = live_root["live"]["active"][0];
-        failures += check(first["id"] == 9 && first["label"] == "launcher-7" &&
+        failures += check(first["id"] == 9 && first["label"] == "launcher-7" && first["proxy_id"] == "launcher-9" &&
+                              live_root["live"]["active"][2]["proxy_id"].is_null() &&
                               first["protocol"] == "openai_chat_completions" && first["phase"] == "decode" &&
                               first["prompt_tokens"] == 1200 && first["cached_tokens"] == 1000 &&
                               first["processed_tokens"] == 1200 && first["output_tokens"] == 3 &&
@@ -607,7 +619,7 @@ int main() {
         std::sort(active_keys.begin(), active_keys.end());
         const std::vector<std::string> expected_active_keys{
             "cached_tokens", "elapsed_ms",    "id",           "label",        "output_tokens",
-            "phase",         "processed_tokens", "prompt_tokens", "protocol"};
+            "phase",         "processed_tokens", "prompt_tokens", "protocol", "proxy_id"};
         failures += check(active_keys == expected_active_keys, "live.active rows carry no request text");
 
         live.end(9);
@@ -618,6 +630,23 @@ int main() {
         live.end(12);
         live.end(15);
         failures += check(live.rows(t0).empty(), "every request ended");
+    }
+
+    // DR-187: a hosted-tool request between rounds is queued, not still decoding the finished round.
+    {
+        using Clock = LiveRequests::Clock;
+        const Clock::time_point t0 = Clock::now();
+        LiveRequests live;
+        live.begin(31, {"agent", "openai_responses"}, 900, t0);
+        live.progress(31, {.engine_request_id = 7, .prompt_tokens = 900, .generated_tokens = 40});
+        failures += check(live.rows(t0)[0].phase == ActiveRequestPhase::Decode, "an admitted round was not decoding");
+        live.requeue(31);
+        const auto rows = live.rows(t0);
+        failures += check(rows.size() == 1 && rows[0].phase == ActiveRequestPhase::Queued && rows[0].output_tokens == 0 &&
+                              rows[0].engine_request_id == 0U && rows[0].engine_request_ids == std::vector<std::uint64_t>{7},
+                          "a request between hosted-tool rounds showed the finished round's decode state");
+        live.progress(31, {.engine_request_id = 8, .prompt_tokens = 1200});
+        failures += check(live.rows(t0)[0].phase == ActiveRequestPhase::Prefill, "the next round was not admitted as prefill");
     }
 
     // GET /monitor: the Engine's view of each request it holds, joined with the server's request by

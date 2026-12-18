@@ -592,6 +592,23 @@ void test_library() {
             check(contains(q35_args, {"--max-context", "auto"}) && supports_context_auto(q35_model),
                   "the 35B's context is the server's to size");
             check(contains(q35_args, {"--spec", "auto"}), "the 35B drafts with what it bundles");
+            // DR-935: the NVFP4 artifact (24.19 GiB) stays resident on a 32 GB card, but not on a 24 GB one, where the
+            // Engine refuses --max-context auto: the defaults take the offloaded family's finite context there.
+            {
+                ScannedModel placed = q35_model;
+                placed.bytes        = 25'973'000'000ULL;
+                place_expert_banks(placed, 34'190'000'000ULL);
+                check(!placed.offloaded_experts, "DR-935: the NVFP4 35B stays resident on a 32 GB card");
+                place_expert_banks(placed, std::nullopt);
+                check(!placed.offloaded_experts, "DR-935: unknown VRAM changes no placement");
+                place_expert_banks(placed, 25'757'000'000ULL);
+                LibraryScan placed_scan;
+                placed_scan.models.push_back(placed);
+                const Args placed_args = default_args(serve_table(), placed_scan, placed);
+                check(placed.offloaded_experts && contains(placed_args, {"--max-context", "262144"}) &&
+                          !contains(placed_args, {"--max-context", "auto"}) && !supports_context_auto(placed),
+                      "DR-935: on a 24 GB card the NVFP4 35B defaults to a finite context, not auto");
+            }
             const std::vector<std::string> specs = spec_values(q35_model);
             check(std::find(specs.begin(), specs.end(), "dflash2") != specs.end() &&
                       std::find(specs.begin(), specs.end(), "mtp") != specs.end(),
@@ -932,6 +949,16 @@ void write_test_entry(const std::filesystem::path& path, const Json& directory) 
     std::ofstream(path, std::ios::binary) << entry;
 }
 
+// A continuation file as the reader requires it: the part magic, its number and the artifact's id (write_test_entry's
+// 1..16) in its first 32 bytes (the launcher checks them before it lets a model replace the running one).
+void write_test_part(const std::filesystem::path& path, std::uint64_t index, std::size_t bytes) {
+    std::string part(bytes, 'x');
+    std::memcpy(part.data(), "NINPRT\0\x03", 8);
+    for (int i = 0; i < 8; ++i) { part[8 + i] = static_cast<char>((index >> (8 * i)) & 0xFF); }
+    for (int i = 0; i < 16; ++i) { part[16 + i] = static_cast<char>(i + 1); }
+    std::ofstream(path, std::ios::binary) << part;
+}
+
 // <artifact>.ngram is the model's own volume (launched without --ngram-volume) only when it holds the artifact's
 // table, as infernix-serve requires of that sibling (candidates RX-329); another table there is left to be named.
 void test_library_own_volume() {
@@ -939,7 +966,7 @@ void test_library_own_volume() {
     std::error_code ignored;
     std::filesystem::remove_all(root, ignored);
     std::filesystem::create_directories(root);
-    { std::ofstream(root / "Next-00002-of-00002.infernix", std::ios::binary) << std::string(4096 + 2000, 'x'); }
+    write_test_part(root / "Next-00002-of-00002.infernix", 1, 4096 + 2000);
     write_test_entry(root / "Next-00001-of-00002.infernix", flash_next_directory());
     const std::filesystem::path sibling = root / "Next-00001-of-00002.infernix.ngram";
     const std::uint8_t own_id[16]   = {0x59, 0xE5, 0xD7, 0x7E, 0x80, 0x2A, 0xC9, 0x5D,
@@ -956,7 +983,9 @@ void test_library_own_volume() {
         check(model != scan.models.end(), "the test artifact is scanned");
         return model != scan.models.end() ? model->own_ngram_volume : std::nullopt;
     };
-    check(own_volume(volume_header(160, own_id, 0, 0)).has_value(), "the artifact's own table beside it is its own");
+    // (These volumes are a header and a few bytes, far short of the table's size: DR-828, a truncated sibling is not
+    // usable. test_launcher_b.cpp has the complete sibling that is its own.)
+    check(!own_volume(volume_header(160, own_id, 0, 0)).has_value(), "the artifact's own table, truncated, beside it is not its own");
     check(!own_volume(volume_header(160, own_id, 0, 3 /* BF16 */)).has_value() &&
               !own_volume(volume_header(90, own_id, 0, 0)).has_value(),
           "the artifact's volume id in another format beside it is not its own");
@@ -976,7 +1005,7 @@ void test_library_part_paths() {
     std::filesystem::create_directories(models);
     const std::filesystem::path outside = root / "outside.bin";
     { std::ofstream(outside, std::ios::binary) << std::string(4096 + 100, 'x'); }
-    { std::ofstream(models / "Next-00002-of-00002.infernix", std::ios::binary) << std::string(4096 + 2000, 'x'); }
+    write_test_part(models / "Next-00002-of-00002.infernix", 1, 4096 + 2000);
     Json directory     = flash_next_directory();
     directory["files"] = Json::array({{{"path", nullptr}, {"payload_bytes", 1000}},
                                       {{"path", "Next-00002-of-00002.infernix"}, {"payload_bytes", 2000}},
@@ -1052,6 +1081,12 @@ void test_router() {
     check(a1 && a1->port() == 1001, "the first request loads its model");
     auto a2 = router.acquire("a", nullptr, refusal);
     check(a2 && a2->instance() == a1->instance(), "a request for the loaded model is admitted at once");
+    // RX-1230: a client that has already gone takes no lease, even for the loaded model.
+    {
+        Router::Refusal gone;
+        const auto none = router.acquire("a", [] { return true; }, gone);
+        check(!none && gone.status == 499, "a closed client's request for the loaded model was forwarded");
+    }
 
     // Waits (up to 30 s) for what another thread does next, rather than sleeping a fixed time a loaded machine can
     // outlast before that thread runs.
@@ -1210,6 +1245,56 @@ void test_router() {
         check(router.request_load_if_idle("attached:9"), "an idle router admits the attach");
         check(settle([&] { return snapshot().back() == "load:attached:9"; }), "...and loads it");
     }
+    router.shutdown();
+}
+
+// RX-1425: a failing change notice (the launcher's observer builds JSON) or a throwing cancellation probe leaves no
+// phantom waiter behind: a request for another model is still served, not timed out behind an epoch that never pops.
+void test_router_observer_failure() {
+    using namespace std::chrono_literals;
+    std::atomic<bool> fail_notice{false};
+    std::atomic<std::uint32_t> instance{0};
+    Router router(Router::Hooks{
+        .load =
+            [&](const std::string& key) {
+                Router::Loaded loaded;
+                loaded.instance      = ++instance;
+                loaded.port          = 2000 + static_cast<int>(loaded.instance);
+                loaded.alias         = key;
+                loaded.stop_seconds  = 0.01;
+                loaded.start_seconds = 0.01;
+                return loaded;
+            },
+        .stop = [] {},
+        .changed =
+            [&] {
+                if (fail_notice.exchange(false)) { throw std::bad_alloc(); }
+            },
+        .switched        = [](const Router::Switch&) {},
+        .drain_timeout_s = [] { return 1; },
+        .load_timeout_s  = [] { return 1; },
+        .idle_unload_min = [](const std::string&) { return 0; },
+    });
+    Router::Refusal refusal;
+    fail_notice = true;
+    {
+        std::shared_ptr<Router::Lease> a;
+        try {
+            a = router.acquire("a", nullptr, refusal);
+        } catch (const std::exception&) {}
+        check(a && a->port() > 0, "a failed change notice failed the request it announced");
+    }
+    {
+        bool threw = false;
+        try {
+            (void)router.acquire("b", [] () -> bool { throw std::runtime_error("probe"); }, refusal);
+        } catch (const std::runtime_error&) { threw = true; }
+        check(threw, "a throwing cancellation probe was not passed to its caller");
+    }
+    const auto started = std::chrono::steady_clock::now();
+    const auto c       = router.acquire("c", nullptr, refusal);
+    check(c && std::chrono::steady_clock::now() - started < 20s,
+          "a request for another model waited behind a failed request's phantom waiter");
     router.shutdown();
 }
 
@@ -2796,6 +2881,20 @@ void test_store_durability() {
 // With a second NVIDIA card the inference GPU is the one with the most VRAM, listed first (the
 // dashboard shows the first, default launch parameters and load advice size from it); the others
 // keep NVML's order, and equals keep it too.
+// DR-632: a leftover engine is ended by its id only while the process still started when the marker said; this very
+// process stands in for "another program that got the id": with a stamp of 0 or any other value it must be left alone
+// (ending it would end this test).
+void test_leftover_engine_stamp() {
+#ifdef _WIN32
+    const std::uint32_t self = GetCurrentProcessId();
+#else
+    const std::uint32_t self = static_cast<std::uint32_t>(getpid());
+#endif
+    const std::string program = path_utf8(g_self.filename());
+    check(end_leftover_process(self, program, 0, 1s), "a marker without a creation stamp leaves the process alone");
+    check(end_leftover_process(self, program, 1, 1s), "a different creation stamp means the id was reused");
+}
+
 void test_gpu_order() {
     const auto gpu = [](std::uint32_t index, const char* name, std::uint64_t gib) {
         GpuReading reading;
@@ -2951,6 +3050,7 @@ int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
 #endif
+    test_leftover_engine_stamp();
     test_gpu_order();
     test_models_list_body();
     test_switch_summary();
@@ -2976,6 +3076,7 @@ int main(int argc, char** argv) {
     test_library_sidecars();
     test_old_sidecar_conversion();
     test_router();
+    test_router_observer_failure();
     test_router_cancel();
     test_router_abandoned_and_refused_switches();
     test_downloads();

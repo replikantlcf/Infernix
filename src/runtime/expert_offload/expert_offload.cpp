@@ -602,26 +602,31 @@ std::optional<CpuRateReading> ExpertOffload::measure_cpu_rate() {
     CpuRateReading reading;
     int attempts = 0;
     bool quiet   = true;
+    bool unverified = false; // the last attempt's CPU load could not be measured (host_load.h)
     double first_share = 0.0, last_share = 0.0;
     for (;;) {
         const HostCpuTimes before = host_cpu_times();
         const double experts      = rate(1, 0);
         const double columns      = rate(kNarrowColumns, (kRateRepeats + 1) * kRateRounds) * kNarrowColumns;
-        const double others       = other_process_cpu_share(before, host_cpu_times());
+        const std::optional<double> measured_share = other_process_cpu_share(before, host_cpu_times());
+        const double others                        = measured_share.value_or(0.0);
         if (attempts == 0) { first_share = others; }
         last_share = others;
         ++attempts;
         reading.experts = std::max(reading.experts, experts);
         reading.columns = std::max(reading.columns, columns);
-        quiet           = others < kQuietShare;
-        if (quiet || std::chrono::steady_clock::now() - began >= kRetryBudget) { break; }
+        quiet           = measured_share && others < kQuietShare;
+        unverified      = !measured_share; // the load cannot be told, and measuring again would not tell it
+        if (quiet || unverified || std::chrono::steady_clock::now() - began >= kRetryBudget) { break; }
         std::this_thread::sleep_for(kRetryPause);
     }
     pinned.restore();
     CUDA_CHECK(cudaStreamDestroy(std::exchange(stream, nullptr)));
     reading.note = tier_ ? "measured on the SSD tier's RAM copies" : "measured";
     char share[160];
-    if (attempts > 1) {
+    if (unverified) {
+        std::snprintf(share, sizeof(share), "; the CPU load of other processes could not be measured");
+    } else if (attempts > 1) {
         std::snprintf(share, sizeof(share), " after %d attempts: other processes used %.0f %% of the CPU at first, %.0f %% last",
                       attempts, 100.0 * first_share, 100.0 * last_share);
     } else {
@@ -629,6 +634,7 @@ std::optional<CpuRateReading> ExpertOffload::measure_cpu_rate() {
     }
     reading.note += share;
     reading.busy_share = quiet ? -1.0 : last_share;
+    reading.unverified = unverified;
     return reading;
 }
 
@@ -680,7 +686,11 @@ void ExpertOffload::measure_cpu_rate_settled() {
                    DiagnosticLevel::Warning);
     }
     if (measured && temporary_switches::flag("INFERNIX_TMP_CPU_PROBE_DETAIL")) { cpu_probe_detail(); }
-    if (measured && rates.busy_share >= 0.0) {
+    if (measured && rates.unverified) {
+        diagnostic("the CPU load of other processes could not be measured, so the CPU expert team's rates are not "
+                   "known to have been taken on a quiet machine; they are used for this session and not saved",
+                   DiagnosticLevel::Warning);
+    } else if (measured && rates.busy_share >= 0.0) {
         diagnostic("the CPU expert team's rates were measured while other processes kept the CPU busy (" +
                        std::to_string(static_cast<int>(100.0 * rates.busy_share + 0.5)) +
                        " %); the decode miss split follows them for this session and may leave decode slower; start "
@@ -1181,9 +1191,11 @@ bool ExpertOffload::take_frames(std::uint64_t bytes, cudaStream_t compute) {
 void ExpertOffload::give_frames(std::uint64_t bytes, cudaStream_t compute) {
     const std::lock_guard<std::mutex> lock(vram_mutex_);
     const std::uint32_t frames = residency_->frames();
+    // The release first, then the grow into it: growth_limit read before the rebase took the freed bytes for
+    // reserve already given back (RX-1363, as Qwen4's shrink_kv).
+    if (control_) { control_->account_fixed(-static_cast<std::int64_t>(bytes)); }
     (void)residency_->resize(frames + static_cast<std::uint32_t>(bytes / residency_->frame_bytes()), compute, *vram_,
                              growth_limit());
-    if (control_) { control_->account_fixed(-static_cast<std::int64_t>(bytes)); }
     frames_now_ = residency_->frames();
     pool_now_   = residency_->pool_bytes();
 }
@@ -1368,6 +1380,7 @@ void ExpertOffload::warm_start(cudaStream_t compute) {
 
 void ExpertOffload::save_state() noexcept {
     if (options_.expert_state.empty() || !residency_ || residency_->frames() == 0) { return; }
+    if (state_schedule_.unchanged(residency_->stats().routed)) { return; }
     state_schedule_.attempted = Clock::now(); // a failed save is retried after the interval, not every call
     try {
         const std::uint64_t routed = residency_->stats().routed;

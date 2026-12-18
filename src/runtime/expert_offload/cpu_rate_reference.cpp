@@ -108,9 +108,10 @@ std::optional<CpuRateReference> load_cpu_rate_reference(const std::filesystem::p
 }
 
 void save_cpu_rate_reference(const std::filesystem::path& path, const std::string& key, const SettledCpuRates& rates) {
-    if (path.empty() || rates.readings.empty() || rates.confirmed || rates.busy_share >= 0.0 ||
-        key.find_first_of("\t\n\r") != std::string::npos || !std::isfinite(rates.experts) || !std::isfinite(rates.columns) ||
-        rates.experts <= 0.0 || rates.columns <= 0.0) {
+    // The quiet readings' best, never a busy reading's (DR-467): a reference stands for the quiet machine.
+    if (path.empty() || rates.readings.empty() || rates.confirmed || rates.busy_share >= 0.0 || rates.unverified ||
+        key.find_first_of("\t\n\r") != std::string::npos || !std::isfinite(rates.quiet_experts) ||
+        !std::isfinite(rates.quiet_columns) || rates.quiet_experts <= 0.0 || rates.quiet_columns <= 0.0) {
         return;
     }
     try {
@@ -118,13 +119,20 @@ void save_cpu_rate_reference(const std::filesystem::path& path, const std::strin
         std::vector<std::string> kept;
         {
             std::ifstream in(file);
+            // A registry that exists and cannot be read is kept as it is: replacing it with this key's row alone
+            // would drop every other key's reference (DR-681).
+            if (!in.is_open()) {
+                std::error_code error;
+                if (std::filesystem::exists(file, error) || error) { return; }
+            }
             std::string line;
             while (std::getline(in, line)) {
                 if (!line.empty() && line.rfind(key + '\t', 0) != 0) { kept.push_back(line); }
             }
+            if (in.bad()) { return; } // a read error part-way: the rows read are not the whole registry
         }
         char numbers[96];
-        std::snprintf(numbers, sizeof(numbers), "\t%.0f\t%.0f\t", rates.experts, rates.columns);
+        std::snprintf(numbers, sizeof(numbers), "\t%.0f\t%.0f\t", rates.quiet_experts, rates.quiet_columns);
         kept.push_back(key + numbers + today());
         TemporarySibling temporary(file);
         {

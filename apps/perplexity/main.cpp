@@ -4,6 +4,7 @@
 #include "evaluation.h"
 #include "output_paths.h"
 
+#include "artifact/reader.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
 #include "product/loop_options.h"
@@ -386,14 +387,36 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
         const auto given = [](const char* role, const std::optional<std::filesystem::path>& path) {
             return infernix::perplexity::NamedPath{role, path.value_or(std::filesystem::path{})};
         };
-        const infernix::perplexity::NamedPath outputs[] = {given("--save-top-tokens", options.save_top_tokens),
-                                                          given("--save-tokens", options.save_tokens)};
-        const infernix::perplexity::NamedPath inputs[] = {
+        std::vector<infernix::perplexity::NamedPath> outputs{given("--save-top-tokens", options.save_top_tokens),
+                                                             given("--save-tokens", options.save_tokens)};
+        // The files written through (<path>.tmp) and, in a named output directory, the report's own.
+        for (const std::optional<std::filesystem::path>* path : {&options.save_top_tokens, &options.save_tokens}) {
+            if (*path) { outputs.push_back({"a staging file of an output", path->value().string() + ".tmp"}); }
+        }
+        if (options.output) {
+            for (infernix::perplexity::NamedPath& file : infernix::perplexity::report_files(*options.output)) {
+                outputs.push_back(std::move(file));
+            }
+        }
+        std::vector<infernix::perplexity::NamedPath> inputs = {
             {"the artifact", options.artifact},       given("--corpus", options.corpus),
             given("--text", options.text),            given("--kl-reference", options.kl_reference),
             given("--ngram-volume", options.ngram_volume), {"--lora", options.lora},
             {"--loop-adapter", options.loop_adapter}, {"--ablate", options.ablate},
             {"--expert-stripe", options.expert_stripe}};
+        // What the load reads without naming it (RX-1254): the n-gram sidecar beside the artifact (Qwen4's default
+        // --ngram-volume, models::qwen4::default_ngram_volume) and the artifact's continuation files.
+        {
+            std::filesystem::path sidecar = options.artifact;
+            sidecar += ".ngram";
+            inputs.push_back({"the artifact's n-gram sidecar", sidecar});
+            try {
+                const infernix::artifact::Reader artifact(options.artifact);
+                for (std::size_t file = 1; file < artifact.directory().files.size(); ++file) {
+                    inputs.push_back({"a continuation file of the artifact", artifact.file_path(file)});
+                }
+            } catch (const std::exception&) {} // an artifact that cannot be read is refused by the load
+        }
         infernix::perplexity::refuse_output_collisions(outputs, inputs);
     }
     infernix::EngineOptions engine_options;
@@ -437,6 +460,15 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     CorpusSelection corpus = options.corpus
                                  ? infernix::perplexity::load_corpus(*options.corpus, options.quick)
                                  : infernix::perplexity::load_custom_text(*options.text);
+    // No output may be a document of the corpus either (candidates DR-476): the documents are named by the manifest.
+    {
+        std::vector<infernix::perplexity::NamedPath> outputs;
+        for (const auto* path : {&options.save_top_tokens, &options.save_tokens}) {
+            if (*path) { outputs.push_back({path == &options.save_tokens ? "--save-tokens" : "--save-top-tokens", **path}); }
+        }
+        const std::vector<infernix::perplexity::NamedPath> documents = infernix::perplexity::corpus_documents(corpus);
+        infernix::perplexity::refuse_output_collisions(outputs, documents);
+    }
     std::vector<EvaluationStream> streams;
     streams.reserve(corpus.streams.size());
     std::uint64_t total_scored_tokens = 0;
@@ -534,6 +566,13 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
                                              std::to_string(window_index) + " of " +
                                              stream.source.id + " scored different tokens");
                 }
+                // The reference's stored target log-probabilities must agree with its own top tokens for the
+                // tokens this window scores (candidates DR-485).
+                infernix::perplexity::check_reference_targets(
+                    *reference,
+                    std::span<const infernix::TokenId>(stream.tokens.data() + window.target_begin,
+                                                       window.target_end - window.target_begin),
+                    kl_reference->header().top_k, *options.kl_reference);
                 score_options.candidates_per_position = kl_reference->header().top_k;
                 score_options.candidates              = reference->top_ids;
             }
@@ -588,6 +627,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
             ++completed_windows;
             json window_report            = aggregate_json(window_score);
             window_report["index"]        = window_index;
+            window_report["input_hash"]   = input_hash; // FNV-1a of the window's input tokens
             window_report["input_begin"]  = window.input_begin;
             window_report["input_end"]    = window.input_end;
             window_report["target_begin"] = window.target_begin;
@@ -644,6 +684,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
         stream_report["domain"]          = stream.source.domain;
         stream_report["path"]            = stream.source.path.string();
         stream_report["input_tokens"]    = stream.tokens.size();
+        stream_report["token_fingerprint"] = infernix::perplexity::token_fingerprint(stream.tokens);
         stream_report["unscored_tokens"] = 1;
         stream_report["seconds"]         = stream_seconds;
         stream_report["windows"]         = std::move(window_reports);
@@ -655,14 +696,13 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     if (top_tokens) { top_tokens->finish(); }
     if (kl_reference) { kl_reference->finish(); }
     if (options.save_tokens) {
-        std::ofstream file(*options.save_tokens);
-        file << json{{"corpus_id", corpus.corpus_id},
-                     {"mode", corpus.mode},
-                     {"context", options.context},
-                     {"stride", options.stride},
-                     {"windows", std::move(saved_windows)}}
-                    .dump();
-        if (!file) { throw std::runtime_error("cannot write " + options.save_tokens->string()); }
+        infernix::perplexity::write_file_staged(*options.save_tokens,
+                                                json{{"corpus_id", corpus.corpus_id},
+                                                     {"mode", corpus.mode},
+                                                     {"context", options.context},
+                                                     {"stride", options.stride},
+                                                     {"windows", std::move(saved_windows)}}
+                                                    .dump());
     }
     logger->info("scoring complete | {} tokens | {} windows | PPL {:.6g} | {} | {}",
                  infernix::product::format_pretty_count(overall.scored_tokens), completed_windows,
@@ -708,11 +748,14 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"ablate_sidecar",
            load.ablate_sidecar.empty() ? nlohmann::json(nullptr) : nlohmann::json(load.ablate_sidecar)},
           {"q8_weights", options.q8_weights},
+          // The loop evaluation settings (they change the score): the Engine's resolved values.
+          {"loop_passes", engine.options().loop_passes},
+          {"loop_default_passes", engine.options().loop_default_passes},
+          {"loop_cd_omega", engine.options().loop_cd_omega},
           {"fast_paths", load.fast_paths},
           {"fast_path_configuration", load.fast_path_configuration},
           {"stride_tokens", options.stride},
           {"prefill_chunk_tokens", engine.options().prefill_chunk},
-          {"score_tile_tokens", 1024},
           {"kv_dtype", kv_name(options.kv)},
           {"kv_window_dtype", infernix::product::kv_window_dtype_name(options.kv_window)},
           {"logits_dtype", infernix::product::logits_dtype_name(options.logits_dtype)}}},

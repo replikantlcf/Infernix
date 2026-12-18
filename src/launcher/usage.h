@@ -1,8 +1,8 @@
 #pragma once
 
 // Usage accounting: tokens and requests per local day, configuration and client, from the server's
-// own per-request rows (GET /metrics?format=json, matched to the launcher's requests by their
-// X-Infernix-Request-Label). Kept in infernix-launcher-usage.json beside the memory file, written
+// own per-request rows (GET /metrics?format=json, matched to the launcher's requests by the
+// X-Infernix-Proxy-Id it sent). Kept in infernix-launcher-usage.json beside the memory file, written
 // at most every 30 seconds and when the launcher stops.
 
 #include "launcher/util.h"
@@ -35,6 +35,9 @@ struct UsageSample {
 
 // "2026-10-31" (local time).
 [[nodiscard]] std::string local_day(std::int64_t ms);
+// The calendar day `days` after (or before, when negative) a "YYYY-MM-DD" day: calendar arithmetic, so a range of days
+// keeps its length across a daylight-saving change. Throws std::invalid_argument for a day of another form.
+[[nodiscard]] std::string add_days(const std::string& day, int days);
 
 class UsageBook {
 public:

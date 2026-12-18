@@ -99,6 +99,12 @@ std::vector<ChatTurn> normalize_call_graph(std::vector<ChatTurn> turns) {
                 invalid_tool_history("function_call_output identity does not match call_id '" +
                                      result.tool_call_id + "'");
             }
+            // A custom output for a function call (or the reverse), or a search output of the other execution owner,
+            // is not that call's result, with or without an asserted name (DR-034, DR-164).
+            if (result.tool_result_wire_kind && call.wire_kind && *result.tool_result_wire_kind != *call.wire_kind) {
+                invalid_tool_history("the output for call_id '" + result.tool_call_id +
+                                     "' is of another kind than its call");
+            }
             if (results[position->second]) {
                 invalid_tool_history("duplicate function_call_output for call_id '" +
                                      result.tool_call_id + "'");
@@ -152,14 +158,17 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
     if (request.previous_response_id) {
         parent_record = store.get(*request.previous_response_id);
         if (!parent_record) { response_not_found(*request.previous_response_id); }
-        resolved.parent = parent_record->context;
+        resolved.parent               = parent_record->context;
+        resolved.inherited_identities = parent_record->tool_identities;
     }
 
     const std::optional<bool> parent_preserve =
         parent_record ? parent_record->preserve_thinking : std::nullopt;
     if (resolved.generation.preserve_thinking) {
+        // The parent's stored value is its effective one (the server's default applied); unset is the templates' own
+        // default, off. An explicit false after an unset parent changes nothing (DR-688).
         resolved.preserve_thinking_semantic_change =
-            parent_record && *resolved.generation.preserve_thinking != parent_preserve;
+            parent_record && *resolved.generation.preserve_thinking != parent_preserve.value_or(false);
     } else if (parent_record) {
         resolved.generation.preserve_thinking = parent_preserve;
     }
@@ -181,22 +190,25 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
     // A tool that a tool_search_output or additional_tools Item loaded stays callable in later
     // turns: it is declared for parsing and constraints without a place in the tool list.
     std::vector<ToolDefinition>& tools = resolved.generation.tools;
-    std::unordered_set<std::string> loaded_names;
+    // The first definition each name was loaded with, whether or not the request also declares the name.
+    std::unordered_map<std::string, const ToolDefinition*> first_loaded;
     for (const ChatTurn& turn : resolved.generation.messages) {
         for (const ToolDefinition& loaded : turn.loaded_tools) {
-            const auto declared = std::find_if(
-                tools.begin(), tools.end(),
-                [&](const ToolDefinition& tool) { return tool.name == loaded.name; });
-            if (declared != tools.end()) {
+            const auto earlier = first_loaded.find(loaded.name);
+            if (earlier != first_loaded.end()) {
                 // Every loaded block stays in the prompt, so a later different declaration of
                 // the name would show the model a schema the constraint does not enforce.
-                if (loaded_names.contains(loaded.name) &&
-                    !same_loaded_tool_definition(*declared, loaded)) {
+                if (!same_loaded_tool_definition(*earlier->second, loaded)) {
                     invalid_tool_history("tool '" + loaded.name +
                                          "' is loaded with different definitions in the input");
                 }
-            } else {
-                loaded_names.insert(loaded.name);
+                continue;
+            }
+            first_loaded.emplace(loaded.name, &loaded);
+            const auto declared = std::find_if(
+                tools.begin(), tools.end(),
+                [&](const ToolDefinition& tool) { return tool.name == loaded.name; });
+            if (declared == tools.end()) {
                 ToolDefinition declaration = loaded;
                 declaration.deferred       = true;
                 declaration.cache_boundary_after.reset();
@@ -204,8 +216,14 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
             }
         }
     }
+    // The named or required tool choice, now that the history has loaded its tools (RX-568).
+    validate_declared_tool_choice(resolved.generation);
     apply_openai_prompt_cache_policy(resolved.generation, request.cache_policy);
     return resolved;
+}
+
+void inherit_tool_identities(OpenAIResponsesCreateRequest& request, const OpenAIResponsesResolvedPrompt& resolved) {
+    for (const auto& [name, identity] : resolved.inherited_identities) { request.tool_identities.try_emplace(name, identity); }
 }
 
 } // namespace infernix::serve

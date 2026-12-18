@@ -512,15 +512,16 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
 }
 
 std::shared_ptr<RequestLifetime>
-GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy, bool admitted) const {
+GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy, bool admitted,
+                                            std::optional<Clock::time_point> shared_deadline) const {
     return acquire_lifetime(request_capacity_, deadline_policy, "inference request queue is full",
-                            admitted);
+                            admitted, shared_deadline);
 }
 
 std::shared_ptr<RequestLifetime>
 GenerationService::acquire_lifetime(const std::shared_ptr<RequestCapacity>& capacity,
                                     DeadlinePolicy deadline_policy, const char* full_message,
-                                    bool admitted) const {
+                                    bool admitted, std::optional<Clock::time_point> shared_deadline) const {
     const auto started = Clock::now();
     {
         std::lock_guard lock(capacity->mutex);
@@ -533,10 +534,11 @@ GenerationService::acquire_lifetime(const std::shared_ptr<RequestCapacity>& capa
         ++capacity->active;
     }
     try {
-        const Clock::time_point deadline =
-            deadline_policy == DeadlinePolicy::UnboundedStartup
-                ? Clock::time_point::max()
-                : started + std::chrono::milliseconds(options_.pending_timeout_ms);
+        Clock::time_point deadline = deadline_policy == DeadlinePolicy::UnboundedStartup
+                                         ? Clock::time_point::max()
+                                         : started + std::chrono::milliseconds(options_.pending_timeout_ms);
+        // A decision's questions end by its one deadline (DR-665), never later than their own.
+        if (shared_deadline) { deadline = std::min(deadline, *shared_deadline); }
         return std::make_shared<RequestLifetime>(capacity, started, deadline);
     } catch (...) {
         std::lock_guard lock(capacity->mutex);
@@ -564,11 +566,10 @@ PreparedRequest GenerationService::prepare_continuation(
                         DeadlinePolicy::ClientPendingTimeout, /*admitted=*/true);
 }
 
-void GenerationService::resolve_media_sources(std::vector<ContentPart>& parts,
-                                              std::function<bool()> is_cancelled) const {
+void GenerationService::resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()> is_cancelled,
+                                              Clock::time_point deadline) const {
     // Without vision each question's preparation refuses the media (vision_disabled) before reading anything.
     if (!options_.enable_vision) { return; }
-    const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
     std::size_t remaining_media_bytes = std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);
     read_media_sources_once(parts, [&](const infernix::product::media_acquire::Source& source) {
         return acquire_source_bytes(source, deadline, is_cancelled, remaining_media_bytes,
@@ -607,7 +608,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     // A conversation that ends in a repeated tool step (tool_loop_guard.h): the guarded request instead, which does not
     // fire again. A token constraint owns every output step, so it is left alone.
     if (options_.tool_loop_guard && request.token_constraint.empty()) {
-        if (std::optional<GuardedRequest> guarded = apply_tool_loop_guard(request)) {
+        if (std::optional<GuardedRequest> guarded = apply_tool_loop_guard(request, options_.sampling_overrides.presence_penalty)) {
             PreparedRequest out = prepare_impl(guarded->request, consumer_mode, std::move(observation),
                                                std::move(is_cancelled), cache_participation, deadline_policy, admitted);
             out.tool_loop = guarded->loop;
@@ -646,7 +647,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
             }
         }
     }
-    prepared.lifetime = acquire_request_lifetime(deadline_policy, admitted);
+    prepared.lifetime = acquire_request_lifetime(deadline_policy, admitted, request.pending_deadline);
     prepared.started  = prepared.lifetime->started;
 
     try {
@@ -676,7 +677,10 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
             request.continuation == infernix::PromptContinuationMode::NewAssistantTurn &&
             !lowered_has_media && request.readout_tokens.empty() &&
             request.token_constraint.empty() && !request.ignore_eos && request.max_tokens > 0) {
-            prepared.next_turn = input;
+            // Optional: a copy refused for memory leaves only the warming out, never the request (RX-1259).
+            try {
+                prepared.next_turn = input;
+            } catch (const std::bad_alloc&) { prepared.next_turn.reset(); }
         }
         const PreparationControl control{
             .deadline     = prepared.lifetime->deadline,
@@ -753,7 +757,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
     }
     // The prompt Messages would run: the guard's note counts (tool_loop_guard.h).
     if (options_.tool_loop_guard && request.token_constraint.empty()) {
-        if (std::optional<GuardedRequest> guarded = apply_tool_loop_guard(request)) {
+        if (std::optional<GuardedRequest> guarded = apply_tool_loop_guard(request, options_.sampling_overrides.presence_penalty)) {
             return count_prompt_tokens(guarded->request, std::move(is_cancelled));
         }
     }
@@ -856,9 +860,13 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     // total include it.
     outcome.timings = result.timings;
     outcome.timings.prepare_seconds += prepared.service_prepare_seconds;
+    // A request that emitted no token has no first-token time (zero, as the Engine reports it): the serve's
+    // preparation alone is no time to first token (RX-1067).
     outcome.timings.first_token_seconds =
-        outcome.timings.prepare_seconds +
-        std::max(0.0, result.timings.first_token_seconds - result.timings.prepare_seconds);
+        result.timings.first_token_seconds > 0.0
+            ? outcome.timings.prepare_seconds +
+                  std::max(0.0, result.timings.first_token_seconds - result.timings.prepare_seconds)
+            : 0.0;
     outcome.timings.total_seconds += prepared.service_prepare_seconds;
     outcome.engine_timing               = result.engine_timing;
     outcome.first_output_timing         = std::move(result.first_output_timing);
@@ -956,12 +964,19 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
         if (request.apply_chat_template) {
             // The prompt /v1/chat/completions would prefill for the same turns, generation prompt
             // included: the same semantics, translation and Engine::prepare.
-            const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request.chat, options_);
+            // The turns as chat would send them: a conversation ending in a repeated tool step gets the guard's note and
+            // thinking there, so the same history scores the same prompt (docs/serving.md, Teacher-forced scoring).
+            std::optional<GuardedRequest> guarded;
+            if (options_.tool_loop_guard && request.chat.token_constraint.empty()) {
+                guarded = apply_tool_loop_guard(request.chat, options_.sampling_overrides.presence_penalty);
+            }
+            const GenerationRequest& chat_turns = guarded ? guarded->request : request.chat;
+            const ResolvedPromptSemantics semantics = resolve_prompt_semantics(chat_turns, options_);
             outcome.enable_thinking                 = semantics.enable_thinking;
             // --dynamic-ablation's form, as the frontend renders it: off for effort none, or thinking off without one.
             prompt_thinking = semantics.reasoning_effort ? *semantics.reasoning_effort != infernix::ReasoningEffort::None
                                                          : semantics.enable_thinking != false;
-            infernix::PromptInput input = to_prompt_input(request.chat, semantics, [](const ContentPart&) -> infernix::OwnedMedia {
+            infernix::PromptInput input = to_prompt_input(chat_turns, semantics, [](const ContentPart&) -> infernix::OwnedMedia {
                 throw std::invalid_argument("scoring takes text only");
             });
             const PreparationControl control{

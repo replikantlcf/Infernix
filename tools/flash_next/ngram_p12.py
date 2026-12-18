@@ -37,6 +37,8 @@ import argparse
 import hashlib
 import json
 import math
+import os
+import secrets
 from pathlib import Path
 import struct
 import sys
@@ -251,7 +253,8 @@ def write_volume(source: Volume, width: int, out: Path, volume_id: bytes, progre
     out = Path(out)
     if out.exists():
         raise FileExistsError(f"n-gram volume already exists: {out}")
-    temporary = out.with_name(out.name + ".tmp")
+    # A stage of this invocation's own: another job's stage (or leftover) is never opened or removed here.
+    temporary = out.with_name(f"{out.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     batch_rows = 1 << 16
     try:
         with temporary.open("xb") as stream:
@@ -277,7 +280,16 @@ def write_volume(source: Volume, width: int, out: Path, volume_id: bytes, progre
                 stream.write(block_array.tobytes())
         if temporary.stat().st_size != BLOCK_BYTES * (1 + blocks):
             raise ValueError("n-gram volume size differs from its geometry")
-        temporary.replace(out)
+        # Publish without replacing: a volume another job put at `out` meanwhile wins (os.link and the
+        # Windows os.rename both refuse an existing destination).
+        try:
+            os.link(temporary, out)
+        except FileExistsError:
+            raise FileExistsError(f"n-gram volume already exists: {out}") from None
+        except OSError:
+            if os.name != "nt":
+                raise
+            os.rename(temporary, out)
     finally:
         temporary.unlink(missing_ok=True)
     return {"rows": rows, "row_bytes": row_bytes, "rows_per_block": rows_per_block,
@@ -296,16 +308,27 @@ def histogram_dict(histogram: np.ndarray) -> dict:
     return {str(value): int(count) for value, count in enumerate(histogram) if count}
 
 
-def require_bf16_source(source: Volume, action: str) -> None:
-    # The engine resolves an untagged volume (tag 0) by its row size, where BF16 rows are the first
-    # inference; accept an even-sized untagged row as BF16 the same way.
-    if not (source.tag == TAG_BF16 or (source.tag == 0 and source.row_bytes % 2 == 0)):
-        raise ValueError(f"{source.path}: {action} needs a BF16 volume (tag 3, or untagged even-sized rows), "
-                         f"this one is {source.format} with {source.row_bytes}-byte rows")
+def require_bf16_source(source: Volume, action: str, source_width: int | None = None) -> None:
+    # An untagged volume (tag 0) does not say its format: an FP8 row of an even size reads as BF16 words just as well
+    # (DR-134). Such a source needs its width in BF16 values (--source-width), which its rows must hold exactly; a
+    # tagged BF16 source needs none (one given must agree).
+    if source.tag == TAG_BF16:
+        if source_width is not None and source.row_bytes != 2 * source_width:
+            raise ValueError(f"{source.path}: its BF16 rows hold {source.row_bytes // 2} values, not --source-width "
+                             f"{source_width}")
+        return
+    if source.tag != 0:
+        raise ValueError(f"{source.path}: {action} needs a BF16 volume, this one is {source.format}")
+    if source_width is None:
+        raise ValueError(f"{source.path}: {action} reads an untagged volume only as BF16 rows of a stated width: "
+                         f"give --source-width (its rows are {source.row_bytes} bytes)")
+    if source.row_bytes != 2 * source_width:
+        raise ValueError(f"{source.path}: its {source.row_bytes}-byte rows are not {source_width} BF16 values "
+                         f"(--source-width); it is not the BF16 volume of that model")
 
 
-def census(source: Volume, chunk_rows: int = 1 << 15) -> dict:
-    require_bf16_source(source, "--census")
+def census(source: Volume, chunk_rows: int = 1 << 15, source_width: int | None = None) -> dict:
+    require_bf16_source(source, "--census", source_width)
     width = source.row_bytes // 2
     codec_histogram = np.zeros(width + 1, np.int64)  # the codec's rule, b in [0, 240]
     contrast_histogram = np.zeros(width + 1, np.int64)  # b in [1, 240]
@@ -343,8 +366,9 @@ def census(source: Volume, chunk_rows: int = 1 << 15) -> dict:
     }
 
 
-def verify(source: Volume, volume: Volume, rows: str, chunk_rows: int = 1 << 15) -> dict:
-    require_bf16_source(source, "--verify")
+def verify(source: Volume, volume: Volume, rows: str, chunk_rows: int = 1 << 15,
+           source_width: int | None = None) -> dict:
+    require_bf16_source(source, "--verify", source_width)
     if volume.tag != TAG_BF16_P12:
         raise ValueError(f"{volume.path}: --verify needs a BF16 P12 volume (tag 6), this one is {volume.format}")
     width = source.row_bytes // 2
@@ -353,6 +377,8 @@ def verify(source: Volume, volume: Volume, rows: str, chunk_rows: int = 1 << 15)
                          f"{width}-value row")
     if volume.rows != source.rows:
         raise ValueError(f"{volume.path}: {volume.rows} rows differ from the source's {source.rows}")
+    if rows != "all" and int(rows) <= 0:  # a check that reads no row certifies nothing
+        raise ValueError("--rows must be 'all' or a positive number of rows")
     checked = 0
     bad = 0
     if rows == "all":
@@ -423,6 +449,9 @@ def main() -> None:
     parser.add_argument("--verify", action="store_true", help="compare the P12 volume with the source row by row")
     parser.add_argument("--stats", action="store_true", help="the P12 volume's escape histogram and geometry")
     parser.add_argument("--rows", default="200000", help="rows --verify checks: 'all' or a sample size")
+    parser.add_argument("--source-width", type=int,
+                        help="the source rows' width in BF16 values; required for an untagged source (Qwen3.8-Flash-Next 160, "
+                             "Qwen4-35B-A3B 128)")
     args = parser.parse_args()
     writing = args.out is not None and not (args.verify or args.stats)
     if sum((args.census, args.verify, args.stats, writing)) != 1:
@@ -432,13 +461,13 @@ def main() -> None:
 
     source = Volume(args.source)
     if args.census:
-        result = census(source)
+        result = census(source, source_width=args.source_width)
         print(json.dumps(result, indent=2))
         if result["codec"]["rows_over_budget"]:
             sys.exit(1)
         return
     if writing:
-        require_bf16_source(source, "--out")
+        require_bf16_source(source, "--out", args.source_width)
         width = source.row_bytes // 2
         if width > 255 or width % 2:
             parser.error(f"{args.source}: a BF16 P12 row needs an even width up to 255, this one is {width}")
@@ -456,7 +485,7 @@ def main() -> None:
         return
     volume = Volume(args.out)
     if args.verify:
-        result = verify(source, volume, args.rows)
+        result = verify(source, volume, args.rows, source_width=args.source_width)
         print(json.dumps(result, indent=2))
         if result["row_mismatches"]:
             sys.exit(1)

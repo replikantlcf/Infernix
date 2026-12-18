@@ -1140,7 +1140,7 @@ int test_context_capacity_guard() {
             runs += begins ? 1 : 0;
             if (ends && chat.ids[i] != kImEnd) { runs_end_on_im_end = false; }
         }
-        const bool marked = markers_clean && runs == 2 && runs_end_on_im_end;
+        const bool marked = markers_clean && runs == 2 && runs_end_on_im_end && chat.generated_marked;
         if (!marked) {
             for (std::size_t i = 0; i < chat.ids.size(); ++i) {
                 std::cerr << chat.ids[i] << (i < chat.generated.size() && chat.generated[i] != 0 ? "*" : "") << ' ';
@@ -1327,6 +1327,13 @@ int test_assistant_continuation() {
                       }),
                       "assistant continuation accepted an absent enable_thinking (the template's default, on)");
     options.enable_thinking = false;
+    // DR-689: a final assistant's structured call is a completed call the continuation prefix would drop.
+    fi::ChatMessage with_call = chat_message(infernix::ChatRole::Assistant, "prefix");
+    with_call.tool_calls.push_back({.id = "call_1", .name = "record", .arguments_json = "{}"});
+    failures += check(throws_invalid_argument([&] {
+                          (void)render_chat({chat_message(infernix::ChatRole::User, "question"), with_call}, options);
+                      }),
+                      "assistant continuation dropped a final assistant's completed tool call");
     const auto literal      = render_chat(
         {chat_message(infernix::ChatRole::User, "question"),
               chat_message(infernix::ChatRole::Assistant, "<think>quoted <|im_end|><|image_pad|>")},
@@ -3353,12 +3360,36 @@ int test_thinking_tokens_without_budget(const Frontend& frontend) {
     (void)session.preview_model(tokens, 64, infernix::FinishReason::OutputLimit);
     (void)session.commit_preview();
     const infernix::ThinkingBudgetStats stats = session.thinking_stats();
-    return check(!stats.configured_budget &&
-                     stats.model_thinking_tokens >= thought.size() + 1U &&
-                     stats.model_thinking_tokens < tokens.size() &&
-                     stats.model_thinking_tokens == session.reasoning_tokens() &&
-                     stats.injected_tokens == 0 && !stats.applied,
-                 "thinking tokens were not counted without a thinking budget");
+    int failures = check(!stats.configured_budget &&
+                             stats.model_thinking_tokens >= thought.size() + 1U &&
+                             stats.model_thinking_tokens < tokens.size() &&
+                             stats.model_thinking_tokens == session.reasoning_tokens() &&
+                             stats.injected_tokens == 0 && !stats.applied,
+                         "thinking tokens were not counted without a thinking budget");
+    // DR-367: the canonical count (the n-gram archive's) is the split output's reasoning count, and raw output, which
+    // shows no reasoning, keeps it.
+    // RX-956: raw output has one channel, so a reasoning stop could never match: refused, not ignored.
+    {
+        infernix::StopPolicy reasoning_stop;
+        reasoning_stop.strings.push_back(
+            infernix::StopString{.text = "loop", .channel = infernix::OutputChannel::Reasoning});
+        bool refused = false;
+        try {
+            (void)frontend.make_output_session(prompt, reasoning_stop, infernix::OutputOptions{.raw = true});
+        } catch (const std::invalid_argument&) { refused = true; }
+        failures += check(refused, "a reasoning stop string was accepted with raw output");
+    }
+    auto raw = frontend.make_output_session(prompt, {}, infernix::OutputOptions{.raw = true});
+    (void)raw.preview_model(tokens, 64, infernix::FinishReason::OutputLimit);
+    (void)raw.commit_preview();
+    failures += check(session.canonical_reasoning_tokens() == session.reasoning_tokens() &&
+                          raw.reasoning_tokens() == 0 &&
+                          raw.canonical_reasoning_tokens() == session.canonical_reasoning_tokens(),
+                      ("raw output changed the canonical thinking count (" +
+                       std::to_string(raw.canonical_reasoning_tokens()) + " raw, " +
+                       std::to_string(session.canonical_reasoning_tokens()) + " split)")
+                          .c_str());
+    return failures;
 }
 
 int test_reasoning_close_resolves_at_terminal(const Frontend& frontend) {
@@ -4421,6 +4452,59 @@ int test_media_live_bytes_follow_last_payload_reference() {
     return failures;
 }
 
+// RX-975: a request's cache hits count against its media budget before its misses allocate. Live capacity equals the
+// request's vision budget (5 tokens; a 64x64 still is 4 tokens and 12,288 bytes, a 32x32 one 1 token and 3,072
+// bytes). A warm still plus a new one (8 tokens) is refused at once; the old code let the miss wait for live bytes its
+// own hit held, without end. A warm still plus a small new one (5 tokens) is served.
+int test_media_hits_count_against_the_request_budget() {
+    constexpr std::size_t kStill = 16 * infernix::models::qwen3_5::kPreparedStillPatchSamples;
+    fi::ProcessorOptions options;
+    options.max_vision_tokens = 5;
+    fi::Processor processor(fixture_tokenizer(), thinking_toggle_template(), options,
+                            std::make_shared<fi::MediaPreprocessCache>(1ULL << 20, kStill + kStill / 4));
+    const auto message_of = [](std::vector<std::vector<std::uint8_t>> images) {
+        fi::ChatMessage message;
+        message.role = infernix::ChatRole::User;
+        for (auto& bytes : images) {
+            message.parts.push_back(fi::ChatPart::image(fi::MediaData{
+                .bytes = std::move(bytes), .media_type = "image/x-portable-pixmap", .source_name = "budget.ppm"}));
+        }
+        return std::vector<fi::ChatMessage>{std::move(message)};
+    };
+    std::vector<std::uint8_t> other = gradient_ppm();
+    other.back() ^= 0xFFU; // another 64x64 still
+    // Bounded: the old code's wait has no end, and a hung check must fail rather than hang the suite.
+    const auto within = [](auto&& work) {
+        auto done = std::async(std::launch::async, std::forward<decltype(work)>(work));
+        if (done.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+            std::fprintf(stderr, "FAIL: a request with a cache hit waited for its own media bytes\n");
+            std::fflush(stderr);
+            std::_Exit(1);
+        }
+        return done.get();
+    };
+    int failures = check(within([&] {
+                             (void)processor.process(message_of({gradient_ppm()}));
+                             return true;
+                         }),
+                         "the first still is prepared");
+    failures += check(within([&] {
+                          try {
+                              (void)processor.process(message_of({gradient_ppm(), other}));
+                          } catch (const fi::ProcessorError&) { return true; }
+                          return false;
+                      }),
+                      "a warm still and a new one over the vision budget are refused");
+    failures += check(within([&] {
+                          try {
+                              (void)processor.process(message_of({gradient_ppm(), block_ppm(32, 32, 9)}));
+                          } catch (const std::exception&) { return false; }
+                          return true;
+                      }),
+                      "a warm still and a small new one within the budget are served");
+    return failures;
+}
+
 int test_media_cache_singleflight() {
     auto cache = std::make_shared<fi::MediaPreprocessCache>(1ULL << 20, 2ULL << 20);
     fi::MediaCacheKey key;
@@ -4959,6 +5043,14 @@ int test_chat_template_role_support_probe() {
     failures += check(mentioned.role_support() == kAllRolesSupported,
                       "a template that only mentions the guard phrase lowered roles it could have "
                       "rendered under their real role");
+    // DR-890: a template that drops a late developer turn without raising does not support the position, so
+    // preparation lowers it instead of sending a request whose instruction vanished.
+    const auto drops_late_developer = fi::CompiledChatTemplate::resolve(
+        "{% for m in messages %}{% if m.role != 'developer' or loop.first %}{{ m.role }}:{{ m.content }};{% endif %}"
+        "{% endfor %}");
+    failures += check(!drops_late_developer.role_support().late_developer &&
+                          drops_late_developer.role_support().leading_developer,
+                      "a template that silently drops a late developer turn was taken to support it");
     // A template with no System role at all is stating its own rule about instructions rather than
     // placing one, so preparation reports it as unsupported without lowering anything.
     const auto no_system = fi::CompiledChatTemplate::resolve(
@@ -5006,6 +5098,24 @@ int test_chat_template_framing_probe() {
                           qwen4.reasoning_format().separator().empty() && !qwen4.reasoning_format().line_break() &&
                           qwen4.calls_joined(),
                       "a Qwen4-framed template was not read as \"<think>\" ... \"</think>\" with calls joined directly");
+    // DR-961: a template that joins calls directly only when tools are declared is framed for the request that
+    // declares them, the only one the constrained call grammar serves.
+    constexpr std::string_view kJoinedWithTools =
+        "{%- for message in messages -%}"
+        "{%- if message.role == 'assistant' -%}"
+        "{{- '<|im_start|>assistant\\n<think>' -}}"
+        "{%- if message.reasoning_content is defined -%}{{- message.reasoning_content -}}{%- endif -%}"
+        "{{- '</think>' + message.content -}}"
+        "{%- if message.tool_calls is defined -%}{%- for call in message.tool_calls -%}"
+        "{{- '<tool_call>\\n<function=' + call.function.name + '>\\n</function>\\n</tool_call>' -}}"
+        "{%- if not tools -%}{{- '\\n' -}}{%- endif -%}"
+        "{%- endfor -%}{%- endif -%}"
+        "{{- '<|im_end|>\\n' -}}"
+        "{%- else -%}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' -}}{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think>' -}}{%- endif -%}";
+    failures += check(fi::CompiledChatTemplate::resolve(kJoinedWithTools).calls_joined(),
+                      "a template that joins calls directly when tools are declared was probed without them");
     constexpr std::string_view kNoReasoning =
         "{%- for message in messages -%}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' -}}"
         "{%- endfor -%}{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}";
@@ -5142,16 +5252,21 @@ int test_checkpoint_template_prepare_lowers_instruction_roles() {
                           data.token_ids.size(),
                       "count_tokens failed where the same guarded generation request succeeded");
     std::vector<infernix::TokenId> tokenized;
+    infernix::ChatTokens guarded_chat;
     try {
-        tokenized = guarded
-                        .tokenize_chat(role_history_input({infernix::ChatRole::System, infernix::ChatRole::User,
-                                                           infernix::ChatRole::Assistant, infernix::ChatRole::System}))
-                        .ids;
+        guarded_chat = guarded.tokenize_chat(role_history_input(
+            {infernix::ChatRole::System, infernix::ChatRole::User, infernix::ChatRole::Assistant,
+             infernix::ChatRole::System}));
+        tokenized = guarded_chat.ids;
     } catch (const std::exception& error) {
         std::cerr << "tokenize_chat: " << error.what() << '\n';
     }
     failures += check(tokenized == data.token_ids,
                       "tokenize_chat failed or differed where the same guarded generation request succeeded");
+    // DR-780: this template's turns are not ChatML's, so its assistant turn cannot be located: the mask says so.
+    failures += check(!guarded_chat.generated_marked &&
+                          std::count(guarded_chat.generated.begin(), guarded_chat.generated.end(), 1) == 0,
+                      "tokenize_chat claimed a generated-token mask for a template whose assistant turn it cannot find");
     const auto developer_prepared =
         guarded.prepare(role_history_input({infernix::ChatRole::System, infernix::ChatRole::User,
                                             infernix::ChatRole::Assistant,
@@ -5409,6 +5524,7 @@ int main() try {
     failures += test_media_cache_reuses_immutable_payload();
     failures += test_media_payload_outlives_frontend_cache();
     failures += test_media_live_bytes_follow_last_payload_reference();
+    failures += test_media_hits_count_against_the_request_budget();
     failures += test_media_cache_singleflight();
     failures += test_media_cache_producer_failures();
     failures += test_processor_waiter_survives_cancelled_producer();

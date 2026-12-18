@@ -3,18 +3,20 @@ routes and fast paths and for other engines on the same weights.
 
   python -m tools.quality.engine_compare plan CONFIG.json
   python -m tools.quality.engine_compare run CONFIG.json [--only ID,...]
-  python -m tools.quality.engine_compare report CONFIG.json
+  python -m tools.quality.engine_compare report CONFIG.json [--check]
 
 One CONFIG describes one weight set at one context: the artifact holding those exact weights, the text, and what
 to measure. `run` executes the steps not yet done, in order (a step is done when its PREFIX.json and its rows exist and
 its identity matches), logging each to WORK/logs; the fast-path steps appear once the default arms have reported which
-paths they run. `report` writes WORK/report.md and WORK/report.json.
+paths they run. `report` writes WORK/report.md and WORK/report.json (strict JSON: a ratio over a zero floor is null,
+its status beside it) and exits 0 even when a request-invariance or CUDA-graph check failed, which the report records;
+`report --check` exits 1 for such a failure.
 
 A work directory belongs to the inputs that produced it: its first run writes WORK/manifest.json (the artifact's files
 by path, size and modification time, the text's SHA-256, infernix-certify's build id from `--version`, or its file
 where that id is `-dirty` or absent, the context, chunks, logits, KV format, companions and twin seeds), and each
-finished step WORK/identity/STEP.json (the manifest's digest, the step's arguments and the files they name outside
-WORK). A later run or report under a CONFIG that differs refuses with the reason and leaves the run as it is (use
+finished step WORK/identity/STEP.json (the manifest's digest, the step's arguments, the files they name outside
+WORK and the generated reference it was measured against: its metadata's SHA-256 and its base file's size and time). A later run or report under a CONFIG that differs refuses with the reason and leaves the run as it is (use
 another work directory); a step whose own arguments or files changed is refused the same way. The budget and the
 bootstrap's resamples are the report's and may change. A run whose reference base file was removed is archived: it
 still reports, but does not resume. A directory from before run identities reports only with `report --unverified`,
@@ -156,6 +158,26 @@ def _work(config: dict) -> Path:
     return Path(config["work"])
 
 
+def _kill_tree(process: subprocess.Popen) -> None:
+    """Kill a child and everything it started (an adapter's engine): its process group on POSIX (started with
+    start_new_session), its process tree on Windows (taskkill /T). The child itself is killed whatever happens."""
+    pid = getattr(process, "pid", None)
+    try:
+        if pid is None:
+            pass
+        elif os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=60, check=False)
+        else:
+            import signal
+
+            os.killpg(pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if process.poll() is None:
+        process.kill()
+
+
 def _base(config: dict) -> Path:
     return _work(config) / "reference.kld"
 
@@ -171,14 +193,28 @@ def _file_identity(path: str | Path) -> dict:
 
 
 def _artifact_files(artifact: str) -> list[Path]:
-    """The artifact's files: every part of a numbered multi-part artifact, else the one file."""
+    """The artifact's files: every part of a numbered multi-part artifact, else the one file; each with the
+    continuation volumes the artifact writer names `<file>.part-NNNN` (docs/maintainer/artifact-container.md)."""
     path = Path(artifact)
     match = re.search(r"-(\d{5})-of-(\d{5})(\.[^.]+)$", path.name)
     if not match:
-        return [path]
-    stem = path.name[:match.start()]
-    count = int(match.group(2))
-    return [path.with_name(f"{stem}-{i:05d}-of-{count:05d}{match.group(3)}") for i in range(1, count + 1)]
+        files = [path]
+    else:
+        stem = path.name[:match.start()]
+        count = int(match.group(2))
+        files = [path.with_name(f"{stem}-{i:05d}-of-{count:05d}{match.group(3)}") for i in range(1, count + 1)]
+    out = []
+    for file in files:
+        out.append(file)
+        index = 1
+        while file.with_name(f"{file.name}.part-{index:04d}").is_file():
+            out.append(file.with_name(f"{file.name}.part-{index:04d}"))
+            index += 1
+    return out
+
+
+# What a run writes under WORK: the reference base, arm metadata and rows, summaries, logs and rows dumps.
+GENERATED_SUFFIXES = {".kld", ".json", ".csv", ".txt", ".log", ".rows"}
 
 
 def _named_files(argv: list[str], work: Path | None = None, primary: str | None = None) -> list[dict]:
@@ -192,8 +228,8 @@ def _named_files(argv: list[str], work: Path | None = None, primary: str | None 
     for a in argv:
         if not isinstance(a, str) or len(a) <= 2 or not Path(a).is_file():
             continue
-        if inside is not None and Path(a).resolve().is_relative_to(inside):
-            continue
+        if inside is not None and Path(a).resolve().is_relative_to(inside) and Path(a).suffix in GENERATED_SUFFIXES:
+            continue  # a file of a kind the run writes; a companion model placed in WORK is tracked
         parts = [Path(a)] if main is not None and Path(a).resolve() == main else _artifact_files(a)
         out += [_file_identity(p) for p in parts]
     return out
@@ -203,7 +239,9 @@ def _certify_identity(certify: str) -> dict:
     """infernix-certify by its build id (git describe of a clean tree: a rebuild of the same commit is the same tool),
     or by its file where the id is -dirty (uncommitted sources) or not reported."""
     try:
-        build = subprocess.run([certify, "--version"], capture_output=True, text=True, timeout=60).stdout.strip()
+        result = subprocess.run([certify, "--version"], capture_output=True, text=True, timeout=60)
+        # the version text of a failed run (an error message, a wrapper's banner) is no build id
+        build = result.stdout.strip() if result.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         build = ""
     if build and not build.endswith("-dirty"):
@@ -226,14 +264,37 @@ def _digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _reference_fingerprint(config: dict) -> dict:
+    """The generated reference every arm is scored against (RX-704): its metadata's SHA-256 and its base file by size
+    and modification time. The base is None once an archived run removed it."""
+    base = _base(config)
+    sidecar = Path(str(base) + ".json")
+    stat = base.stat() if base.is_file() else None
+    return {"sidecar_sha256": hashlib.sha256(sidecar.read_bytes()).hexdigest() if sidecar.is_file() else None,
+            "base": {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns} if stat else None}
+
+
 def step_identity(config: dict, step: Step) -> dict:
-    """A step's identity: the run's manifest, its own resolved arguments and the files they name."""
+    """A step's identity: the run's manifest, its own resolved arguments and the files they name, and the reference
+    the run measures against (a replaced reference makes every measurement against the earlier one stale)."""
     certify = config["certify"]
     files = _named_files([a for a in step.argv if a != certify], _work(config), config["artifact"])
     if step.engine is not None and step.engine.get("kind") == "positions":
         # An imported arm runs nothing: its rows are the files themselves, read again at report time (RX-142).
         files += [_file_identity(step.engine["prefix"] + suffix) for suffix in (".positions.csv", ".json")]
-    return {"manifest": _digest(manifest(config)), "argv": step.argv, "files": files, "engine": step.engine}
+    return {"manifest": _digest(manifest(config)), "argv": step.argv, "files": files, "engine": step.engine,
+            "reference": _reference_fingerprint(config)}
+
+
+def _same_identity(recorded: dict, current: dict) -> bool:
+    """Whether a recorded identity is the current one. An archived run's removed base is not a different reference:
+    its metadata still identifies it (and the run no longer resumes)."""
+    if recorded == current:
+        return True
+    reference = recorded.get("reference")
+    if current.get("reference", {}).get("base") is None and isinstance(reference, dict):
+        return {**recorded, "reference": {**reference, "base": None}} == current
+    return False
 
 
 def _identity_path(config: dict, step: Step) -> Path:
@@ -248,7 +309,10 @@ def _payload(config: dict, step: Step) -> bool:
     if meta is None:
         return False
     if step.role == "engine":
-        return True
+        # what the engine's kind publishes: its printout, or the rows the report loads
+        if "positions" in meta:
+            return Path(str(meta["positions"]) + ".positions.csv").exists()
+        return "printout" in meta and Path(meta["printout"]).exists()
     # An arm's rows, all that its metadata declares (RX-131: a CSV cut short beside success metadata is measured again).
     path = Path(str(_work(config) / step.id) + ".positions.csv")
     if not path.exists():
@@ -264,7 +328,7 @@ def _done(config: dict, step: Step) -> bool:
     if not _payload(config, step):
         return False
     path = _identity_path(config, step)
-    return path.exists() and json.loads(path.read_text(encoding="utf-8")) == step_identity(config, step)
+    return path.exists() and _same_identity(json.loads(path.read_text(encoding="utf-8")), step_identity(config, step))
 
 
 def _differences(old: dict, new: dict) -> list[str]:
@@ -296,7 +360,7 @@ def resume_problems(config: dict, steps: list[Step], resuming: bool, unverified:
             problems.append(f"{step.id}: finished without an identity (identity/{step.id}.json)")
             continue
         old = json.loads(identity.read_text(encoding="utf-8"))
-        if old != step_identity(config, step):
+        if not _same_identity(old, step_identity(config, step)):
             problems.append(f"{step.id}: measured with other {', '.join(_differences(old, step_identity(config, step)))}")
     if resuming and not _base(config).exists() and Path(str(_base(config)) + ".json").exists():
         problems.append(f"the reference base {_base(config)} was removed: the run is archived (it reports) and does not "
@@ -363,7 +427,9 @@ def plan(config: dict) -> tuple[list[Step], list[str]]:
         steps.append(_arm(config, f"P-twin-s{seed}", "P", ["--lossless", "--noise-seed", str(seed)], "twin"))
         steps[-1].minutes = MINUTES["twin"]
     if config["arms"] == "default":
-        return _default_plan(config, steps), notes
+        steps = _default_plan(config, steps)
+        _require_distinct_ids(steps)
+        return steps, notes
     steps.append(_arm(config, "P-reproducible-bf16", "P", ["--reproducible", "--kv-dtype", "bf16"], "reproducible"))
     if kv != "bf16":
         steps.append(_arm(config, f"P-reproducible-{kv}", "P", reproducible, "reproducible"))
@@ -418,7 +484,20 @@ def plan(config: dict) -> tuple[list[Step], list[str]]:
         steps.append(_arm(config, f"D-path-{name}", "D", reproducible + flags + spec, "path", c, base=base, path=name))
     for engine in config["engines"]:
         steps.append(_engine_step(config, engine))
+    _require_distinct_ids(steps)
     return steps, notes
+
+
+def _require_distinct_ids(steps: list[Step]) -> None:
+    """Two engines whose names differ only in punctuation ("Engine A", "Engine/A") resolve to one step id, and so to
+    one log, row file and identity record: refuse before any step runs."""
+    seen: dict[str, Step] = {}
+    for step in steps:
+        if step.id in seen:
+            names = [s.engine["name"] for s in (seen[step.id], step) if s.engine is not None]
+            raise ValueError(f"two steps resolve to the id {step.id}" + (f" (engines {', '.join(names)})" if names else "")
+                             + ": rename one")
+        seen[step.id] = step
 
 
 def _default_plan(config: dict, steps: list[Step]) -> list[Step]:
@@ -466,8 +545,11 @@ def _engine_step(config: dict, engine: dict) -> Step:
         # {base} the reference's path, {base_wsl} the same as WSL sees it (an engine that runs in WSL).
         from tools.quality.engines.basalt import wsl_path
 
-        argv = [part.format(base=_base(config), base_wsl=wsl_path(_base(config)), context=config["context"],
-                            chunks=config["chunks"]) for part in engine["argv"]]
+        # exactly these placeholders: other braces (a JSON argument such as vLLM's engine kwargs) are literal text
+        values = {"{base}": str(_base(config)), "{base_wsl}": wsl_path(_base(config)), "{context}": str(config["context"]),
+                  "{chunks}": str(config["chunks"])}
+        argv = [re.sub("|".join(re.escape(k) for k in values), lambda m: values[m.group(0)], part)
+                for part in engine["argv"]]
     elif kind == "positions":
         argv = []
     else:
@@ -493,6 +575,11 @@ def _run_engine(config: dict, step: Step, log) -> int:
             "settings": engine.get("settings", ""), "logits": logits}
     # The engine's own environment (a patched build's switches, e.g. LLAMA_KLD_ROUND_BF16).
     env = dict(os.environ, **{key: str(value) for key, value in engine.get("env", {}).items()})
+    if engine["kind"] != "positions":
+        # the step runs because it is not done: whatever its outputs hold is an earlier attempt's, not this one's
+        for suffix in (".json", ".summary.txt", ".positions.csv", ".rows.json", ".rows.positions.csv",
+                       ".rows.summary.txt"):
+            Path(str(prefix) + suffix).unlink(missing_ok=True)
     started = time.monotonic()
     if engine["kind"] == "llama-perplexity":
         if "base_chunks" in engine:
@@ -533,21 +620,30 @@ def _run_engine(config: dict, step: Step, log) -> int:
                   "--out", str(prefix) + ".rows", "--label", engine["name"], "--chunks", str(config["chunks"]),
                   "--round-logits", "bf16" if config["logits"] == "bf16" else "none", *engine.get("scorer_args", [])]
         meta["scorer_args"] = engine.get("scorer_args", [])
-        producer = subprocess.Popen(step.argv, stdout=subprocess.PIPE, stderr=log, env=env)
-        consumer = subprocess.Popen(scorer, stdin=producer.stdout, stdout=log, stderr=log)
-        producer.stdout.close()
+        # Its own process group (POSIX): the adapter starts its own engine, which a kill of the adapter alone would
+        # leave running into the next arm (RX-1373).
+        producer = subprocess.Popen(step.argv, stdout=subprocess.PIPE, stderr=log, env=env,
+                                    start_new_session=os.name != "nt")
+        consumer = None
         try:
+            consumer = subprocess.Popen(scorer, stdin=producer.stdout, stdout=log, stderr=log)
+            producer.stdout.close()
             code = consumer.wait(timeout=step.minutes * 60)
             if code != 0:
-                producer.kill()
                 return code
             code = producer.wait(timeout=600)
+            if code != 0:
+                return code
         except subprocess.TimeoutExpired:
-            producer.kill()
-            consumer.kill()
             return 124
-        if code != 0:
-            return code
+        finally:
+            # every path leaves both children reaped, so the next arm starts on a quiet machine
+            producer.stdout.close()
+            for child in (producer, consumer):
+                if child is not None:
+                    if child.poll() is None:
+                        _kill_tree(child)
+                    child.wait()
         meta["positions"] = str(prefix) + ".rows"
     else:  # positions an engine's own tool wrote (an adapter's conversion)
         meta["positions"] = engine["prefix"]
@@ -600,6 +696,12 @@ def run(config: dict, dry_run: bool = False, only: set[str] | None = None) -> in
                                           timeout=step.minutes * 60).returncode
             except subprocess.TimeoutExpired:
                 code = 124
+        if code == 0 and not _payload(config, step):
+            # a zero exit that left no usable metadata or rows is a failed step: sealing it would leave it pending
+            # forever, and the report could not read it
+            code = 3
+            with (work / "logs" / f"{step.id}.log").open("ab") as log:
+                log.write(b"the step exited 0 but its outputs are missing or incomplete\n")
         _log(config, {"step": step.id, "event": "end", "code": code, "seconds": round(time.monotonic() - started, 1)})
         if code == 0:
             _identity_path(config, step).write_text(json.dumps(step_identity(config, step), indent=2) + "\n",
@@ -651,6 +753,23 @@ def _over_floor(value: float, floor: float) -> float:
     return float("nan") if value == 0 else float("inf")
 
 
+def _ratio_status(ratio: float, floor: float) -> str:
+    if floor != 0:
+        return "ratio" if np.isfinite(ratio) else "undefined"
+    return "zero_over_zero" if np.isnan(ratio) else "above_zero_floor"
+
+
+def _strict(value):
+    """The value as strict JSON: a nonfinite float becomes null (the document says why beside it)."""
+    if isinstance(value, (float, np.floating)):
+        return float(value) if np.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _strict(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_strict(v) for v in value]
+    return value
+
+
 def verdict(increment: dict, floor: dict[str, float], budget: float, outputs: bool | None,
             statistics: bool) -> dict:
     """The decision rule on a path's paired increment (llama_kld.paired of the path's arm against its base). "no
@@ -667,7 +786,8 @@ def verdict(increment: dict, floor: dict[str, float], budget: float, outputs: bo
               "disagreement": budget * floor["disagreement"], "ln_ppl_ratio": budget * floor["mean_kld"]}
     ratios = {m: (upper[m] / (limits[m] / budget) if limits[m] > 0 else float("inf")) for m in upper}
     within = all(upper[m] <= limits[m] for m in upper)
-    return {"label": "rounding-level" if within else "changes outputs", "upper": upper, "limits": limits, "ratios": ratios}
+    return {"label": "rounding-level" if within else "changes outputs", "upper": upper, "limits": limits, "ratios": ratios,
+            "ratio_status": {m: "zero_floor" if limits[m] <= 0 else "ratio" for m in upper}}
 
 
 def _identity(outputs: bool | None, statistics: bool) -> str:
@@ -779,14 +899,29 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool 
                       f"{100 * floor['disagreement']:.3f} %); brackets divide the row's 95 % interval by the floor.", "",
                       "| Engine / route | Path | Mean KLD / floor | KLD 99.9% / floor | Top-1 disagreement / floor |",
                       "|---|---|---|---|---|"]
+            # The floor is the twins' over their positions: a row scored on other positions (an adapter's stride, or
+            # equal-length but different coverage) has no ratio here; its own section compares it on its positions
+            # (RX-1374).
+            twin_arm = next((arms[s.id] for s in steps if s.role == "twin" and s.id in arms), None)
             for step in defaults:
                 s = stats[step.id]
+                if twin_arm is not None and step.id in arms and not llama_kld.same_positions(arms[step.id], twin_arm):
+                    out.setdefault("default_ratio_status", {})[step.id] = {
+                        m: "other positions" for m in ("mean_kld", "p999_kld", "disagreement")}
+                    path = "prompt" if step.protocol == "P" else "decode"
+                    lines.append(f"| {_describe(step, config)} | {path} | n/a (other positions: see its own section) "
+                                 "| n/a | n/a |")
+                    continue
                 ratios = {"mean_kld": tuple(_over_floor(s["mean_kld"][k], floor["mean_kld"]) for k in ("value", "low", "high")),
                           "p999_kld": tuple(_over_floor(s["p999_kld"][k], floor["p999_kld"]) for k in ("value", "low", "high")),
                           # Disagreement's interval: 1 - agreement's, so its low end is the agreement's high end.
                           "disagreement": tuple(_over_floor(1 - s["same_top"][k], floor["disagreement"])
                                                 for k in ("value", "high", "low"))}
                 out.setdefault("default_ratios", {})[step.id] = ratios
+                # JSON has no inf or NaN: a ratio over a zero floor is null here, and its status says whether the
+                # row exceeds a floor of zero or is zero over zero
+                out.setdefault("default_ratio_status", {})[step.id] = {
+                    m: _ratio_status(ratios[m][0], floor[m]) for m in ratios}
                 path = "prompt" if step.protocol == "P" else "decode"
                 lines.append(f"| {_describe(step, config)} | {path} | " + " | ".join(
                     f"{v:.2f}" if np.isnan(lo) else f"{v:.2f} [{lo:.2f}, {hi:.2f}]" for v, lo, hi in ratios.values()) + " |")
@@ -815,8 +950,11 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool 
     # An arm that scores a subset of the positions (an adapter's --stride: an engine that gives a row one request at a
     # time) is set beside every other arm on its own positions, with the twin's ratio there.
     full = max((a.kld.size for a in arms.values()), default=0)
+    widest = next((a for a in arms.values() if a.kld.size == full), None)
+    notes_out: list[str] = []
     for sub_id, sub in arms.items():
-        if sub.kld.size >= full:
+        # By position, not count: an arm of equal length but other positions is a subset of its own (RX-1374).
+        if widest is None or llama_kld.same_positions(sub, widest):
             continue
         sub_step = next(s for s in steps if s.id == sub_id)
         lines += [f"## On the positions of {_describe(sub_step, config)}", "",
@@ -827,7 +965,13 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool 
         for step in steps:
             if step.id not in arms or step.role not in ("twin", "reproducible", "default", "engine"):
                 continue
-            restricted[step.id] = llama_kld.table(llama_kld.restrict(arms[step.id], sub), resamples)
+            try:
+                restricted[step.id] = llama_kld.table(llama_kld.restrict(arms[step.id], sub), resamples)
+            except ValueError:
+                # an arm that does not hold every position of this subset (another sampling stride) is left out of
+                # this comparison; it must not stop the other arms' results
+                notes_out.append(f"{_describe(step, config)} does not hold every position of "
+                                 f"{_describe(sub_step, config)}: not compared on them")
         twin_ids = [s.id for s in steps if s.role == "twin" and s.id in restricted]
         sub_floor = float(np.mean([restricted[t]["mean_kld"]["value"] for t in twin_ids])) if twin_ids else None
         out.setdefault("subsets", {})[sub_id] = restricted
@@ -869,10 +1013,11 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool 
         if meta is not None and meta.get("logits") != config["logits"]:
             lines.append(f"- {step.engine['name']}: scored with its own {meta.get('logits', '?').upper()} logits, not "
                          f"the comparison's {config['logits'].upper()} (its tool scores inside itself).")
-    for note in notes:
+    for note in notes + notes_out:
         lines.append(f"- {note}")
     if len(lines) > body:  # a heading only over checks or notes
         lines[body:body] = ["## Checks", ""]
+    out["notes"] = notes + notes_out
     out["markdown"] = "\n".join(lines) + "\n"
     return out
 
@@ -889,6 +1034,9 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--resamples", type=int, default=llama_kld.RESAMPLES)
             p.add_argument("--unverified", action="store_true",
                            help="report a work directory from before run identities (no manifest.json), saying so")
+            p.add_argument("--check", action="store_true",
+                           help="gate: still write the report, and exit 1 when a recorded check "
+                                "(request invariance, CUDA graphs) failed")
     args = parser.parse_args(argv)
     config = _load_config(args.config)
     if args.command == "plan":
@@ -898,9 +1046,14 @@ def main(argv: list[str] | None = None) -> int:
     result = report(config, args.resamples, args.unverified)
     work = _work(config)
     (work / "report.md").write_text(result["markdown"], encoding="utf-8")
-    (work / "report.json").write_text(json.dumps({k: v for k, v in result.items() if k != "markdown"}, indent=2) + "\n",
-                                      encoding="utf-8")
+    (work / "report.json").write_text(
+        json.dumps(_strict({k: v for k, v in result.items() if k != "markdown"}), indent=2, allow_nan=False) + "\n",
+        encoding="utf-8")
     print(result["markdown"])
+    failed = [c["check"] + " " + " vs ".join(c["arms"]) for c in result["checks"] if not c["passed"]]
+    if args.check and failed:
+        print("failed checks: " + "; ".join(failed), file=sys.stderr)
+        return 1
     return 0
 
 

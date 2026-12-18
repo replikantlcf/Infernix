@@ -7,6 +7,8 @@
 #include <mutex>
 
 #ifdef INFERNIX_HAVE_PDFIUM
+#include <fpdf_annot.h>
+#include <fpdf_formfill.h>
 #include <fpdf_text.h>
 #include <fpdfview.h>
 #endif
@@ -22,6 +24,8 @@ RenderSize render_size(double width_points, double height_points, const RenderPo
     const double area     = width_points * height_points;
     double scale          = std::min(std::sqrt(static_cast<double>(policy.max_pixels) / area), policy.max_points_scale);
     if (policy.min_pixels != 0) { scale = std::max(scale, std::sqrt(static_cast<double>(policy.min_pixels) / area)); }
+    // The scale cap is a hard bound, also against the minimum area: a page that cannot reach it renders none (RX-567).
+    scale = std::min(scale, policy.max_points_scale);
     const auto fit = [&](double points) {
         return std::max(multiple, std::floor(points * scale / multiple) * multiple);
     };
@@ -31,7 +35,8 @@ RenderSize render_size(double width_points, double height_points, const RenderPo
     double height         = fit(height_points);
     constexpr double kMaximumAspect = 200.0; // the Vision processor refuses a more elongated image
     const auto admissible           = [&](double w, double h) {
-        return w * h <= max_pixels && w * h >= min_pixels && std::max(w, h) / std::min(w, h) <= kMaximumAspect;
+        return w * h <= max_pixels && w * h >= min_pixels && std::max(w, h) / std::min(w, h) <= kMaximumAspect &&
+               w <= width_points * policy.max_points_scale && h <= height_points * policy.max_points_scale;
     };
     if (!admissible(width, height)) {
         // Rounding down left the size outside the bounds (a page budget near the minimum, or a narrow page whose
@@ -60,6 +65,58 @@ RenderSize render_size(double width_points, double height_points, const RenderPo
         if (best < 0.0) { return {}; }
     }
     return RenderSize{.width = static_cast<int>(width), .height = static_cast<int>(height)};
+}
+
+namespace {
+
+void append_utf8(std::string& out, char32_t point) {
+    if (point < 0x80) {
+        out += static_cast<char>(point);
+    } else if (point < 0x800) {
+        out += static_cast<char>(0xC0 | (point >> 6));
+        out += static_cast<char>(0x80 | (point & 0x3F));
+    } else if (point < 0x10000) {
+        out += static_cast<char>(0xE0 | (point >> 12));
+        out += static_cast<char>(0x80 | ((point >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (point & 0x3F));
+    } else {
+        out += static_cast<char>(0xF0 | (point >> 18));
+        out += static_cast<char>(0x80 | ((point >> 12) & 0x3F));
+        out += static_cast<char>(0x80 | ((point >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (point & 0x3F));
+    }
+}
+
+// A character the page text drops: a control character other than LF and tab (C0, DEL and C1), a noncharacter (U+FDD0
+// to U+FDEF and the last two code points of every plane) or the byte order mark.
+bool dropped_from_page_text(char32_t point) noexcept {
+    if (point == '\n' || point == '\t') { return false; }
+    return point < 0x20 || (point >= 0x7F && point <= 0x9F) || point == 0xFEFF || (point >= 0xFDD0 && point <= 0xFDEF) ||
+           (point & 0xFFFEU) == 0xFFFEU;
+}
+
+} // namespace
+
+std::string page_text_from_utf16(std::span<const std::uint16_t> units) {
+    const std::size_t length = units.size();
+    std::string out;
+    out.reserve(length);
+    for (std::size_t i = 0; i < length; ++i) {
+        char32_t point = units[i];
+        if (point >= 0xD800 && point <= 0xDBFF && i + 1U < length && units[i + 1U] >= 0xDC00 && units[i + 1U] <= 0xDFFF) {
+            point = 0x10000 + ((point - 0xD800) << 10) + (units[i + 1U] - 0xDC00);
+            ++i;
+        } else if (point >= 0xD800 && point <= 0xDFFF) {
+            point = 0xFFFD;
+        }
+        if (point == '\r') {
+            if (i + 1U < length && units[i + 1U] == '\n') { continue; }
+            point = '\n';
+        }
+        if (dropped_from_page_text(point)) { continue; }
+        append_utf8(out, point);
+    }
+    return out;
 }
 
 #ifdef INFERNIX_HAVE_PDFIUM
@@ -128,13 +185,45 @@ struct DocumentHandle {
     }
 };
 
+// The document's interactive-form environment (DR-571): a filled form field's value is no page content, so without it
+// the field shows neither in the rendered page nor in the page text. Declared after the document it serves (it is
+// released first); PDFium keeps a pointer to `info`, so the handle never moves.
+struct FormHandle {
+    FPDF_FORMFILLINFO info{};
+    FPDF_FORMHANDLE form = nullptr;
+    explicit FormHandle(FPDF_DOCUMENT document) {
+        info.version = 1; // no XFA in this build
+        form         = FPDFDOC_InitFormFillEnvironment(document, &info);
+    }
+    FormHandle(const FormHandle&)            = delete;
+    FormHandle& operator=(const FormHandle&) = delete;
+    ~FormHandle() {
+        if (form != nullptr) { FPDFDOC_ExitFormFillEnvironment(form); }
+    }
+};
+
 struct PageHandle {
-    FPDF_PAGE page = nullptr;
-    explicit PageHandle(FPDF_PAGE value) : page(value) {}
+    FPDF_PAGE page       = nullptr;
+    FPDF_FORMHANDLE form = nullptr;
+    PageHandle(FPDF_PAGE value, FPDF_FORMHANDLE form_handle) : page(value), form(form_handle) {
+        if (page != nullptr && form != nullptr) { FORM_OnAfterLoadPage(page, form); }
+    }
     PageHandle(const PageHandle&)            = delete;
     PageHandle& operator=(const PageHandle&) = delete;
     ~PageHandle() {
-        if (page != nullptr) { FPDF_ClosePage(page); }
+        if (page == nullptr) { return; }
+        if (form != nullptr) { FORM_OnBeforeClosePage(page, form); }
+        FPDF_ClosePage(page);
+    }
+};
+
+struct AnnotationHandle {
+    FPDF_ANNOTATION annotation = nullptr;
+    explicit AnnotationHandle(FPDF_ANNOTATION value) : annotation(value) {}
+    AnnotationHandle(const AnnotationHandle&)            = delete;
+    AnnotationHandle& operator=(const AnnotationHandle&) = delete;
+    ~AnnotationHandle() {
+        if (annotation != nullptr) { FPDFPage_CloseAnnot(annotation); }
     }
 };
 
@@ -174,26 +263,7 @@ void open(DocumentHandle& handle, std::span<const std::uint8_t> bytes) {
     }
 }
 
-void append_utf8(std::string& out, char32_t point) {
-    if (point < 0x80) {
-        out += static_cast<char>(point);
-    } else if (point < 0x800) {
-        out += static_cast<char>(0xC0 | (point >> 6));
-        out += static_cast<char>(0x80 | (point & 0x3F));
-    } else if (point < 0x10000) {
-        out += static_cast<char>(0xE0 | (point >> 12));
-        out += static_cast<char>(0x80 | ((point >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (point & 0x3F));
-    } else {
-        out += static_cast<char>(0xF0 | (point >> 18));
-        out += static_cast<char>(0x80 | ((point >> 12) & 0x3F));
-        out += static_cast<char>(0x80 | ((point >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (point & 0x3F));
-    }
-}
-
-// PDFium's UTF-16 text as UTF-8: CR LF and lone CR become LF, control characters other than LF and tab, and
-// noncharacters, are dropped, and an unpaired surrogate becomes U+FFFD.
+// PDFium's UTF-16 text of a page as UTF-8 (page_text_from_utf16).
 std::string page_text(FPDF_PAGE page) {
     const TextPageHandle text(FPDFText_LoadPage(page));
     if (text.page == nullptr) { return {}; }
@@ -202,34 +272,44 @@ std::string page_text(FPDF_PAGE page) {
     std::vector<unsigned short> units(static_cast<std::size_t>(count) + 1U);
     const int written = FPDFText_GetText(text.page, 0, count, units.data());
     const std::size_t length = written > 0 ? static_cast<std::size_t>(written) - 1U : 0U; // without the NUL
+    return page_text_from_utf16(std::span<const std::uint16_t>(units.data(), length));
+}
+
+// The visible values of the page's text, combo-box and list-box fields, one a line (DR-571). A check box's or radio
+// button's value is an export name, not what the page shows, so it is left out.
+std::string form_field_text(FPDF_PAGE page, FPDF_FORMHANDLE form) {
     std::string out;
-    out.reserve(length);
-    for (std::size_t i = 0; i < length; ++i) {
-        char32_t point = units[i];
-        if (point >= 0xD800 && point <= 0xDBFF && i + 1U < length && units[i + 1U] >= 0xDC00 && units[i + 1U] <= 0xDFFF) {
-            point = 0x10000 + ((point - 0xD800) << 10) + (units[i + 1U] - 0xDC00);
-            ++i;
-        } else if (point >= 0xD800 && point <= 0xDFFF) {
-            point = 0xFFFD;
-        }
-        if (point == '\r') {
-            if (i + 1U < length && units[i + 1U] == '\n') { continue; }
-            point = '\n';
-        }
-        if ((point < 0x20 && point != '\n' && point != '\t') || point == 0x7F || point == 0xFEFF || point == 0xFFFE ||
-            point == 0xFFFF) {
+    if (form == nullptr) { return out; }
+    const int count = FPDFPage_GetAnnotCount(page);
+    for (int index = 0; index < count; ++index) {
+        const AnnotationHandle annotation(FPDFPage_GetAnnot(page, index));
+        if (annotation.annotation == nullptr || FPDFAnnot_GetSubtype(annotation.annotation) != FPDF_ANNOT_WIDGET) {
             continue;
         }
-        append_utf8(out, point);
+        const int type = FPDFAnnot_GetFormFieldType(form, annotation.annotation);
+        if (type != FPDF_FORMFIELD_TEXTFIELD && type != FPDF_FORMFIELD_COMBOBOX && type != FPDF_FORMFIELD_LISTBOX) {
+            continue;
+        }
+        const unsigned long bytes = FPDFAnnot_GetFormFieldValue(form, annotation.annotation, nullptr, 0);
+        if (bytes <= sizeof(unsigned short)) { continue; } // the NUL alone
+        std::vector<unsigned short> units(bytes / sizeof(unsigned short));
+        FPDFAnnot_GetFormFieldValue(form, annotation.annotation, units.data(), bytes);
+        const std::string value =
+            page_text_from_utf16(std::span<const std::uint16_t>(units.data(), units.size() - 1U));
+        if (value.empty()) { continue; }
+        if (!out.empty()) { out += '\n'; }
+        out += value;
     }
     return out;
 }
 
-void render_page(FPDF_PAGE page, const RenderSize& size, RenderedPage& out) {
+void render_page(FPDF_PAGE page, FPDF_FORMHANDLE form, const RenderSize& size, RenderedPage& out) {
     const BitmapHandle bitmap(FPDFBitmap_Create(size.width, size.height, 0));
     if (bitmap.bitmap == nullptr) { throw Error(ErrorKind::Invalid, "a PDF page could not be rendered"); }
     FPDFBitmap_FillRect(bitmap.bitmap, 0, 0, size.width, size.height, 0xFFFFFFFFU);
     FPDF_RenderPageBitmap(bitmap.bitmap, page, 0, 0, size.width, size.height, 0, FPDF_ANNOT);
+    // The form fields' appearances, as a viewer draws them (a filled field without a stored appearance included).
+    if (form != nullptr) { FPDF_FFLDraw(form, bitmap.bitmap, page, 0, 0, size.width, size.height, 0, FPDF_ANNOT); }
     const auto* pixels = static_cast<const std::uint8_t*>(FPDFBitmap_GetBuffer(bitmap.bitmap));
     const int stride   = FPDFBitmap_GetStride(bitmap.bitmap);
     out.width          = size.width;
@@ -266,17 +346,21 @@ std::vector<PageText> read_text(std::span<const std::uint8_t> bytes, std::uint32
     std::unique_lock lock(library_mutex());
     DocumentHandle document;
     open(document, bytes);
+    const FormHandle form(document.document);
     const int count = checked_page_count(document, max_pages);
     std::vector<PageText> pages(static_cast<std::size_t>(count));
     for (int index = 0; index < count; ++index) {
         between_pages(lock, checkpoint);
-        const PageHandle handle(FPDF_LoadPage(document.document, index));
+        const PageHandle handle(FPDF_LoadPage(document.document, index), form.form);
         if (handle.page == nullptr) {
             throw Error(ErrorKind::Invalid, "page " + std::to_string(index + 1) + " of the PDF could not be read");
         }
         PageText& page     = pages[static_cast<std::size_t>(index)];
         page.number        = static_cast<std::uint32_t>(index) + 1U;
         page.text          = page_text(handle.page);
+        if (std::string fields = form_field_text(handle.page, form.form); !fields.empty()) {
+            page.text += page.text.empty() ? fields : "\n" + fields;
+        }
         page.width_points  = FPDF_GetPageWidthF(handle.page);
         page.height_points = FPDF_GetPageHeightF(handle.page);
     }
@@ -290,6 +374,7 @@ std::vector<RenderedPage> render(std::span<const std::uint8_t> bytes, std::span<
     std::unique_lock lock(library_mutex());
     DocumentHandle document;
     open(document, bytes);
+    const FormHandle form(document.document);
     const int count = FPDF_GetPageCount(document.document);
     out.reserve(pages.size());
     for (const RenderRequest& request : pages) {
@@ -298,13 +383,13 @@ std::vector<RenderedPage> render(std::span<const std::uint8_t> bytes, std::span<
             request.size.width <= 0 || request.size.height <= 0) {
             throw std::invalid_argument("PDF render request names no page of the document");
         }
-        const PageHandle handle(FPDF_LoadPage(document.document, static_cast<int>(request.number) - 1));
+        const PageHandle handle(FPDF_LoadPage(document.document, static_cast<int>(request.number) - 1), form.form);
         if (handle.page == nullptr) {
             throw Error(ErrorKind::Invalid, "page " + std::to_string(request.number) + " of the PDF could not be read");
         }
         RenderedPage page;
         page.number = request.number;
-        render_page(handle.page, request.size, page);
+        render_page(handle.page, form.form, request.size, page);
         out.push_back(std::move(page));
     }
     return out;

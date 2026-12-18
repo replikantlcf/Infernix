@@ -10,10 +10,13 @@
 #include <array>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -204,6 +207,12 @@ float parse_float_in(const char* text, const char* label, float lo, float hi) {
     const double value = std::strtod(text, &end);
     if (end == text || *end != '\0' || !(value >= lo) || !(value <= hi)) {
         throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
+    }
+    // A positive value FP32 cannot hold would narrow to 0, which is another setting (greedy decoding for a
+    // temperature): exact 0 is written as 0.
+    if (value > 0.0 && static_cast<float>(value) == 0.0F) {
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + text +
+                                    " is below the smallest positive FP32 value; use 0");
     }
     return static_cast<float>(value);
 }
@@ -1197,6 +1206,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             if (options.context_cost_presets.empty()) {
                 throw std::invalid_argument("--context-cost-presets must not be empty");
             }
+            // The presets price the prefix cache's restores: without the cache they would be read (after the weights
+            // load) for nothing, and a broken file would stop a start that never uses it (RX-1287).
+            cache_option_flag = "--context-cost-presets";
         } else if (arg == "--ablate") {
             options.ablate_sidecar_path = require_value("--ablate");
             if (options.ablate_sidecar_path.empty()) { throw std::invalid_argument("--ablate must not be empty"); }
@@ -1645,6 +1657,33 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                                             ": the directory " + file.parent_path().string() +
                                             " does not exist");
             }
+            // A save stages its file beside this one and renames it over: a directory it cannot write in, or a
+            // read-only file, would fail only at the first save, hours on (RX-1293). A probe file of this start's own
+            // is created and removed; the cache file itself is not touched.
+            {
+                std::random_device entropy;
+                char suffix[40];
+                std::snprintf(suffix, sizeof(suffix), ".%08x%08x.probe", entropy(), entropy());
+                std::filesystem::path probe = file;
+                probe += suffix;
+                bool writable = false;
+                {
+                    std::ofstream out(probe, std::ios::binary);
+                    writable = static_cast<bool>(out);
+                }
+                std::error_code removed;
+                std::filesystem::remove(probe, removed);
+                if (!writable) {
+                    throw std::invalid_argument("--prefix-cache-file " + file.string() + ": the directory " +
+                                                file.parent_path().string() + " cannot be written");
+                }
+                const std::filesystem::file_status status = std::filesystem::status(file, error);
+                if (!error && std::filesystem::exists(status) &&
+                    (status.permissions() & std::filesystem::perms::owner_write) == std::filesystem::perms::none) {
+                    throw std::invalid_argument("--prefix-cache-file " + file.string() +
+                                                " is read-only, so a save cannot replace it");
+                }
+            }
         }
         // The SSD tier (hybrid-prefix-cache-spec §5.7): off unless both are given.
         std::filesystem::path& ssd = options.context_cache.ssd_directory;
@@ -1742,22 +1781,78 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             if (error) { path = value; }
             return path.lexically_normal();
         };
+        // The same file: an existing one by identity (a link, another spelling of the path), one yet to be created by
+        // its normalized name, which on Windows ignores case as its storage does.
+        const auto same_file = [](const std::filesystem::path& a, const std::filesystem::path& b) {
+            std::error_code error;
+            if (std::filesystem::exists(a, error) && std::filesystem::exists(b, error)) {
+                const bool same = std::filesystem::equivalent(a, b, error);
+                if (!error) { return same; }
+            }
+#ifdef _WIN32
+            std::string left  = a.generic_string();
+            std::string right = b.generic_string();
+            const auto fold   = [](std::string& text) {
+                for (char& c : text) { c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
+            };
+            fold(left);
+            fold(right);
+            return left == right;
+#else
+            return a == b;
+#endif
+        };
         const std::pair<const char*, std::filesystem::path> outputs[] = {
             {"--prefix-cache-file", options.context_cache.hybrid.persistent_file},
             {"--route-trace", options.route_trace},
             {"--log-file", std::filesystem::path(options.log_file)},
             {"--request-log-jsonl", std::filesystem::path(options.request_log_jsonl)},
+            {"--plan", options.plan_path},
+            {"--expert-state", options.expert_state.value_or(std::filesystem::path())},
         };
         const std::filesystem::path artifact = normalized(std::filesystem::path(options.artifact_path));
+        const std::filesystem::path config   = options.config_path ? normalized(std::filesystem::path(*options.config_path))
+                                                                   : std::filesystem::path();
+        // The request log's rotation names its own files beside it: `NAME.1`, `NAME.2` ... and `NAME.rotating`.
+        const std::filesystem::path request_log = normalized(std::filesystem::path(options.request_log_jsonl));
+        // Names compared as the file system compares them: on Windows without case, so `LOG.JSONL.1` is the rotation's
+        // `log.jsonl.1` (RX-1354).
+        const auto file_key = [](const std::filesystem::path& value) {
+            std::string text = value.generic_string();
+#ifdef _WIN32
+            for (char& c : text) { c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
+#endif
+            return text;
+        };
+        const auto in_rotation_namespace = [&](const std::filesystem::path& path) {
+            if (options.request_log_rotation.max_bytes == 0 || options.request_log_jsonl.empty() ||
+                file_key(path.parent_path()) != file_key(request_log.parent_path())) {
+                return false;
+            }
+            const std::string name = file_key(path.filename());
+            const std::string base = file_key(request_log.filename());
+            if (name.size() <= base.size() + 1U || name.compare(0, base.size(), base) != 0 || name[base.size()] != '.') {
+                return false;
+            }
+            const std::string suffix = name.substr(base.size() + 1U);
+            return suffix == "rotating" ||
+                   std::all_of(suffix.begin(), suffix.end(), [](char c) { return c >= '0' && c <= '9'; });
+        };
         for (std::size_t i = 0; i < std::size(outputs); ++i) {
             const auto& [flag, value] = outputs[i];
             if (value.empty()) { continue; }
             const std::filesystem::path path = normalized(value);
-            if (!options.artifact_path.empty() && path == artifact) {
+            if (!options.artifact_path.empty() && same_file(path, artifact)) {
                 throw std::invalid_argument(std::string(flag) + " names the model artifact");
             }
+            if (!config.empty() && same_file(path, config)) {
+                throw std::invalid_argument(std::string(flag) + " names the launch configuration file");
+            }
+            if (std::string_view(flag) != "--request-log-jsonl" && in_rotation_namespace(path)) {
+                throw std::invalid_argument(std::string(flag) + " names a file the request log's rotation writes");
+            }
             for (std::size_t j = 0; j < i; ++j) {
-                if (!outputs[j].second.empty() && normalized(outputs[j].second) == path) {
+                if (!outputs[j].second.empty() && same_file(normalized(outputs[j].second), path)) {
                     throw std::invalid_argument(std::string(flag) + " names the same file as " + outputs[j].first);
                 }
             }

@@ -18,6 +18,7 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
     context.label                              = metadata.label;
     context.client_request_id                  = metadata.client_request_id;
     context.session_id                         = metadata.session_id;
+    context.proxy_id                           = metadata.proxy_id;
     context.response_id                        = metadata.response_id;
     context.protocol                           = std::move(protocol);
     context.model                              = metadata.model;
@@ -130,6 +131,17 @@ RequestFailure make_client_disconnected_failure(RequestFailurePhase phase) {
     };
 }
 
+RequestFailure make_server_cancelled_failure(RequestFailurePhase phase) {
+    return RequestFailure{
+        .phase           = phase,
+        .classification  = RequestFailureClass::Unavailable,
+        .http_status     = 503,
+        .error_type      = "server_error",
+        .error_code      = "server_stopping",
+        .machine_message = "the server stopped before the generation finished",
+    };
+}
+
 GpuInterval gpu_interval(const ThroughputReport& report) {
     GpuInterval out;
     const auto& a = report.gpu_previous;
@@ -144,10 +156,12 @@ GpuInterval gpu_interval(const ThroughputReport& report) {
             out.joules_per_decode_token = joules / static_cast<double>(report.committed_decode_tokens);
         }
     }
-    if (a.has_violations && b.has_violations && b.power_violation_ns >= a.power_violation_ns &&
-        b.thermal_violation_ns >= a.thermal_violation_ns) {
-        const double interval_ns       = report.interval_seconds * 1e9;
-        out.power_violation_fraction   = static_cast<double>(b.power_violation_ns - a.power_violation_ns) / interval_ns;
+    // Each policy on its own: a device that reports one, or one whose other counter went backwards, keeps it.
+    const double interval_ns = report.interval_seconds * 1e9;
+    if (a.has_power_violation && b.has_power_violation && b.power_violation_ns >= a.power_violation_ns) {
+        out.power_violation_fraction = static_cast<double>(b.power_violation_ns - a.power_violation_ns) / interval_ns;
+    }
+    if (a.has_thermal_violation && b.has_thermal_violation && b.thermal_violation_ns >= a.thermal_violation_ns) {
         out.thermal_violation_fraction = static_cast<double>(b.thermal_violation_ns - a.thermal_violation_ns) / interval_ns;
     }
     return out;
