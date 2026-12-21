@@ -8,6 +8,8 @@
 #include "infernix/option_table.h"
 #include "runtime/engine/inkling2_instance.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/mistral5_instance.h"
+#include "runtime/engine/muse_glimmer_instance.h"
 #include "serve/generation_service.h"
 #include "serve/serve_options.h"
 
@@ -40,7 +42,10 @@ constexpr Kind kKinds[] = {
     {"flash-next", models::Architecture::Qwen4, false, "Qwen4ExpForCausalLM"},
     {"qwen4-moe", models::Architecture::Qwen4, false, "Qwen4MoeForCausalLM"},
     {"inkling2", models::Architecture::Inkling2Loop, false, "Inkling2LoopForCausalLM"},
+    {"mistral5", models::Architecture::Mistral5, true, "MistralLarge5ForCausalLM"},
+    {"muse-glimmer", models::Architecture::MuseGlimmer, false, "MuseGlimmerForConditionalGeneration"},
 };
+static_assert(std::size(kKinds) == kOptionModels);
 
 // One row per option of the per-model table (and the family-neutral checks every start makes), with what it needs.
 const std::vector<std::vector<std::string>> kRows = {
@@ -52,6 +57,8 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--loop-adapter", "loop.safetensors", "--loop-default-passes", "2"},
     {"--loop-adapter", "loop.safetensors", "--loop-cd-omega", "0.5"},
     {"--q8-weights"},
+    {"--weights", "mixed8"},
+    {"--weights", "exact"},
     {"--expert-ram-mib", "1024"},
     {"--expert-ram-layout", "exclusive"},
     {"--expert-csf"},
@@ -65,6 +72,8 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--ram-resize", "off"},
     {"--embedding-host"},
     {"--prefill-split-workspace-mib", "512"},
+    {"--kv-dtype", "int8"},
+    {"--kv-dtype", "fp8-blocked"},
     {"--kv-dtype", "int8", "--use-original-int8-prefill-kernel"},
     {"--kv-dtype", "nvfp4", "--use-original-nvfp4-prefill-kernel"},
     {"--rope-yarn-factor", "2"},
@@ -117,12 +126,39 @@ std::string outcome(const Kind& kind, std::vector<std::string> arguments) {
     std::vector<char*> argv;
     for (std::string& argument : arguments) { argv.push_back(argument.data()); }
     try {
-        const serve::ServeOptions options = serve::parse_serve_options(static_cast<int>(argv.size()), argv.data());
+        // Muse Glimmer's own limits and defaults follow the artifact's architecture, as infernix-serve reads it.
+        const bool muse = kind.architecture == models::Architecture::MuseGlimmer;
+        const serve::ServeOptions options =
+            muse ? serve::parse_serve_options(static_cast<int>(argv.size()), argv.data(),
+                                              [](const std::filesystem::path&) {
+                                                  return std::string(product::kMuseGlimmerArchitecture);
+                                              })
+                 : serve::parse_serve_options(static_cast<int>(argv.size()), argv.data());
         EngineOptions engine              = serve::make_engine_options(options, {}, {});
         engine.diagnostic_observer.callback = [](const Diagnostic&) {};
-        if (kind.architecture == models::Architecture::Inkling2Loop) {
+        if (kind.architecture == models::Architecture::Mistral5) {
+            (void)runtime::normalize_mistral5_options(std::move(engine));
+        } else if (kind.architecture == models::Architecture::Inkling2Loop) {
             const EngineOptions resolved = runtime::normalize_inkling2_options(std::move(engine), true, {});
             (void)runtime::normalize_inkling2_options(resolved, true);
+        } else if (kind.architecture == models::Architecture::MuseGlimmer) {
+            // Without --kv-dtype INT8, and BF16 where the route needs it; a format that was named stays.
+            const KvCacheStorage kv = !options.kv_cache_auto ? options.kv_cache
+                                      : options.lossless ? KvCacheStorage::BFloat16 : KvCacheStorage::Int8Group64;
+            const EngineOptions resolved = runtime::normalize_muse_glimmer_options(runtime::normalize_muse_glimmer_options(std::move(engine)));
+            if (resolved.kv_cache != kv || resolved.kv_cache_auto) { throw std::logic_error("Muse Glimmer 1.5's default KV format"); }
+            // An artifact with the drafter: --spec auto takes it, off and the lossless route do not, and a resolved start stays.
+            const auto drafts = [](bool automatic, bool lossless, bool bundled) {
+                EngineOptions options;
+                options.artifact_path            = "model.infernix";
+                options.speculative.backend_auto = automatic;
+                options.lossless                 = lossless;
+                options = runtime::normalize_muse_glimmer_options(runtime::normalize_muse_glimmer_options(std::move(options), bundled), bundled);
+                return options.speculative.backend == SpeculativeBackend::DFlash2 && options.speculative.draft_tokens_auto;
+            };
+            if (!drafts(true, false, true) || drafts(false, false, true) || drafts(true, true, true) || drafts(true, false, false)) {
+                throw std::logic_error("Muse Glimmer 1.5's bundled drafter");
+            }
         } else {
             runtime::validate_engine_options(engine, kind.architecture, kind.offloaded);
             (void)runtime::normalize_engine_options(std::move(engine), kind.architecture, kind.offloaded, {});
@@ -171,9 +207,13 @@ std::string engine_outcome(const Kind& kind, const EngineRow& row) {
     engine.diagnostic_observer.callback = [](const Diagnostic&) {};
     row.apply(engine);
     try {
-        if (kind.architecture == models::Architecture::Inkling2Loop) {
+        if (kind.architecture == models::Architecture::Mistral5) {
+            (void)runtime::normalize_mistral5_options(std::move(engine));
+        } else if (kind.architecture == models::Architecture::Inkling2Loop) {
             const EngineOptions resolved = runtime::normalize_inkling2_options(std::move(engine), true, {});
             (void)runtime::normalize_inkling2_options(resolved, true);
+        } else if (kind.architecture == models::Architecture::MuseGlimmer) {
+            (void)runtime::normalize_muse_glimmer_options(runtime::normalize_muse_glimmer_options(std::move(engine)));
         } else {
             runtime::validate_engine_options(engine, kind.architecture, kind.offloaded);
             (void)runtime::normalize_engine_options(std::move(engine), kind.architecture, kind.offloaded, {});

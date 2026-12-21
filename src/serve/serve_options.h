@@ -2,6 +2,7 @@
 
 #include "infernix/types.h"
 #include "product/config/config_file.h"
+#include "product/launch_model_limits.h"
 #include "product/logging/logging.h"
 #include "serve/request.h"
 
@@ -46,6 +47,7 @@ struct RequestLogRotation {
 };
 
 struct ServeOptions {
+    std::string artifact_architecture;
     bool help_requested = false;
     // --option-table (alone): print which model kinds each option applies to as JSON (runtime::option_table_json, what
     // the launcher reads) and exit.
@@ -97,6 +99,7 @@ struct ServeOptions {
     bool expert_a16_activations    = false; // EngineOptions::expert_a16_activations (--a16-activations)
     bool a8_activations            = false; // EngineOptions::a8_activations
     bool q8_weights                = false; // EngineOptions::q8_weights
+    Mistral5Weights weights        = Mistral5Weights::Automatic;
     bool embedding_host            = false; // EngineOptions::embedding_host
     bool head_screens              = true;  // EngineOptions::head_screens (--no-head-screens)
     std::uint32_t max_concurrency      = 1;
@@ -153,7 +156,7 @@ struct ServeOptions {
     bool ram_resize                        = true; // --ram-resize auto|off (infernix::EngineOptions::ram_resize)
     bool ram_resize_explicit               = false; // --ram-resize given (refuse_unsupported_options)
     bool cpu_rates_saved                   = true; // --cpu-rates saved|measure (infernix::EngineOptions::cpu_rates_saved)
-    bool cpu_rates_explicit                = false; // --cpu-rates given (refuse_unsupported_options: Flash-Next only)
+    bool cpu_rates_explicit                = false; // --cpu-rates given, checked against the model option table
     std::optional<std::uint64_t> expert_ram_bytes; // --expert-ram-mib; empty: the RAM ledger's share
     std::optional<ExpertRamLayout> expert_ram_layout; // --expert-ram-layout (empty: the model's default)
     bool expert_csf = false;                          // --expert-csf
@@ -163,6 +166,7 @@ struct ServeOptions {
     std::size_t response_store_max_bytes   = kDefaultResponseStoreBytes;
     int device                             = 0;
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
+    bool kv_cache_auto                     = true; // no --kv-dtype: the model's default (EngineOptions::kv_cache_auto)
     std::optional<KvCacheStorage> kv_window_cache; // EngineOptions::kv_window_cache (--kv-window-dtype; empty: auto)
     LogitsDtype logits_dtype               = LogitsDtype::FP32;
     SpeculativeOptions speculative;
@@ -257,7 +261,7 @@ struct ServeOptions {
 // the artifact path when the command line has none, from a TOML file keyed by their long names
 // without the dashes (product/config/config_file.h); options on the command line override the
 // file, and the file overrides the defaults.
-ServeOptions parse_serve_options(int argc, char** argv);
+ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchitectureReader reader = nullptr);
 // The server's own options that the model `architecture` (LoadSummary::architecture, EnginePlan::architecture) has
 // nothing to apply them to, and those the Engine's options cannot tell from their defaults (--expert-state FILE,
 // --ram-resize, --kv-capacity): throws std::invalid_argument naming the first one given. A start calls it once the

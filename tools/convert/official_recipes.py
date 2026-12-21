@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from . import muse_glimmer, muse_glimmer_assistant, muse_glimmer_nvfp4, muse_glimmer_vision
 from .methods import (
     cast_direct,
     cast_exact,
@@ -1063,6 +1064,64 @@ def qwen3_8_27b_dspine_nvfp4(model, recipe, sources):
     _dspine(model, recipe, attention=Q8, output="nvfp4", mlp="nvfp4", features="nvfp4")
 
 
+def _dspine2(model, recipe, *, projections, mlp):
+    """Tencent's Qwen4-35B-A3B DSpine2 drafter (tools/convert/dspine2.py): its projections in ``projections`` (``bf16``,
+    the checkpoint's own values, or ``q8_g32_fp16`` by absmax groups) and its five layers' MLP gate/up and down in
+    ``mlp`` (also ``nvfp4``: MSE scales at 16-bit activations, the shapes the NVFP4 linear registers for the 2,048-wide
+    drafters, [12288, 2048] and [2048, 6144]); norms, kernels, scales and the bridge's tables stay as stored. Offline
+    acceptance on Infernix's target states (tools/dspine2/accept.py, 2026-12-18) was within 1 % from BF16 to NVFP4
+    everywhere. A drafter only proposes tokens the model verifies, so its precision changes acceptance, never output."""
+
+    if set(model.components) != {"dspine2"}:
+        raise ValueError("this recipe converts a DSpine2 drafter (a Qwen4DSpine2DraftModel checkpoint)")
+    for name, parameter in model.parameters.items():
+        if not parameter.projection:
+            continue
+        format = mlp if name.endswith(("/mlp/gate_up", "/mlp/down")) else projections
+        if format == "nvfp4":
+            recipe.assign(name, format="nvfp4", method=nvfp4_mse, activation_policy="A16Only")
+        elif format != "bf16":
+            _assign(recipe, name, format)
+
+
+# The drafter's projections the NVFP4 linear registers ([rows, columns]): every projection of 1.5 M parameters or
+# more (the five layers' queries, GDN inputs, attention and GDN outputs, the entry's context and slot projections, the
+# bridge's embedding and state projections and the tail corrector's); the smaller ones, latency-bound at a drafter's
+# widths, stay Q8.
+_DSPINE2_NVFP4_SHAPES = {(8192, 2048), (10240, 2048), (4224, 2048), (10496, 2048), (2048, 4096), (2048, 12288),
+                         (3072, 4096), (2048, 2048), (4096, 6144), (6144, 2048), (2560, 2048), (1536, 2048),
+                         (12288, 2048), (2048, 6144)}
+
+
+def qwen4_35b_a3b_dspine2_nvfp4(model, recipe, sources):
+    """The DSpine2 drafter with every projection the NVFP4 linear registers in NVFP4 at 16-bit activations (MSE
+    scales; _DSPINE2_NVFP4_SHAPES) and the smaller ones Q8."""
+    if set(model.components) != {"dspine2"}:
+        raise ValueError("this recipe converts a DSpine2 drafter (a Qwen4DSpine2DraftModel checkpoint)")
+    for name, parameter in model.parameters.items():
+        if not parameter.projection:
+            continue
+        if tuple(parameter.shape) in _DSPINE2_NVFP4_SHAPES:
+            recipe.assign(name, format="nvfp4", method=nvfp4_mse, activation_policy="A16Only")
+        else:
+            _assign(recipe, name, Q8)
+
+
+def qwen4_35b_a3b_dspine2_bf16(model, recipe, sources):
+    """The DSpine2 drafter's BF16 checkpoint values, every projection as stored (1.25 GB)."""
+    _dspine2(model, recipe, projections="bf16", mlp="bf16")
+
+
+def qwen4_35b_a3b_dspine2_q8(model, recipe, sources):
+    """The DSpine2 drafter with every projection q8_g32_fp16."""
+    _dspine2(model, recipe, projections=Q8, mlp=Q8)
+
+
+def qwen4_35b_a3b_dspine2_nvfp4_mlp(model, recipe, sources):
+    """The DSpine2 drafter with its layers' MLP NVFP4 at 16-bit activations and every other projection Q8."""
+    _dspine2(model, recipe, projections=Q8, mlp="nvfp4")
+
+
 def inkling2_mini(model, recipe, sources):
     """thinkingmachines/Inkling-2-Mini bit-exact (docs/maintainer/inkling2_mini-design.md §18): the NVFP4 experts
     (layers 0-19) keep their codes and E4M3 scales in ``nvfp4_expert_rg16_v1`` (their exact FP32 amax and
@@ -1104,8 +1163,38 @@ def inkling2_mini_dflash2_nvfp4_mlp(model, recipe, sources):
     _dflash2_nvfp4_mlp(model, recipe)
 
 
+def mistral5_nano(model, recipe, sources):
+    """mistralai/NemoChonk-Nano-95B-A7B-Preview as one artifact (docs/maintainer/mistral5_nano-design.md §6): the
+    checkpoint's words throughout (BF16 dense weights, F32 biases, MXFP4 routed experts exact in
+    mxfp4_expert_rg16_v1), each projection's Use declaring the load-time forms the weight sets choose from (the
+    scaled matrices MXFP8 with their stored scales, the D4(b) matrices and the head Q8), so the default 8-bit load,
+    Mistral's served set and the exact weights all come from the same bytes."""
+    from .mistral5 import ARCHITECTURE, assign_banks, assign_mtp, assign_text
+
+    if model.config.get("architectures") != [ARCHITECTURE]:
+        raise ValueError("this official recipe requires Mistral 5 mathematics")
+    assign_text(model, recipe, sources["base"])
+    assign_banks(model, recipe)
+    if "mtp" in model.components:
+        assign_mtp(model, recipe)
+
+
+def muse_glimmer_1_5_nvfp4(model, recipe, sources):
+    """The release's NVFP4 text, and its vision tower and DFlash2 drafter when converted with it."""
+
+    muse_glimmer_nvfp4.configure_recipe(model, recipe, sources)
+    if "vision" in model.components:
+        muse_glimmer_vision.configure_recipe(model, recipe, sources)
+    if "dflash2" in model.components:
+        muse_glimmer_assistant.configure_drafter(model, recipe)
+
+
 RECIPES = {
+    muse_glimmer.RECIPE: muse_glimmer.configure_recipe,
+    muse_glimmer_nvfp4.RECIPE: muse_glimmer_1_5_nvfp4,
+    muse_glimmer_assistant.RECIPE: muse_glimmer_assistant.configure_recipe,
     "inkling2_mini": inkling2_mini,
+    "mistral5_nano": mistral5_nano,
     "inkling2_mini_dflash2": inkling2_mini_dflash2,
     "inkling2_mini_dflash2_nvfp4_mlp": inkling2_mini_dflash2_nvfp4_mlp,
     "qwen3_6_27b": qwen3_6_27b,
@@ -1134,4 +1223,8 @@ RECIPES = {
     "qwen3_8_27b_dspine_q8": qwen3_8_27b_dspine_q8,
     "qwen3_8_27b_dspine_nvfp4_mlp": qwen3_8_27b_dspine_nvfp4_mlp,
     "qwen3_8_27b_dspine_nvfp4": qwen3_8_27b_dspine_nvfp4,
+    "qwen4_35b_a3b_dspine2_bf16": qwen4_35b_a3b_dspine2_bf16,
+    "qwen4_35b_a3b_dspine2_q8": qwen4_35b_a3b_dspine2_q8,
+    "qwen4_35b_a3b_dspine2_nvfp4_mlp": qwen4_35b_a3b_dspine2_nvfp4_mlp,
+    "qwen4_35b_a3b_dspine2_nvfp4": qwen4_35b_a3b_dspine2_nvfp4,
 }

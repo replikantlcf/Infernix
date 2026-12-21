@@ -106,6 +106,8 @@ std::string format_kv_cache(infernix::KvCacheStorage storage) {
         return "int8-group64";
     case infernix::KvCacheStorage::Fp8E4M3Row256:
         return "fp8-e4m3-row256";
+    case infernix::KvCacheStorage::Fp8Blocked:
+        return "fp8-blocked";
     case infernix::KvCacheStorage::Nvfp4Group16:
         return "nvfp4";
     case infernix::KvCacheStorage::Fp8KeyNvfp4Value:
@@ -309,7 +311,7 @@ int main(int argc, char** argv) {
 #endif
     infernix::cli::Options cli;
     try {
-        cli = infernix::cli::parse_options(argc, argv);
+        cli = infernix::cli::parse_options(argc, argv, &infernix::Engine::artifact_architecture);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         std::cerr << infernix::cli::usage_text(argv[0]);
@@ -384,8 +386,11 @@ int main(int argc, char** argv) {
         engine_options.ngram_volume_path        = cli.ngram_volume_path;
         engine_options.expert_stripe_path       = cli.expert_stripe_path;
         engine_options.ngram_residency          = cli.ngram_residency;
-        engine_options.expert_state_path        = cli.expert_state ? *cli.expert_state
-                                                                   : std::filesystem::path(cli.artifact_path.string() + ".expert-state");
+        if (cli.expert_state) {
+            engine_options.expert_state_path = *cli.expert_state;
+        } else if (infernix::product::launch_model_limits(cli.artifact_architecture).allows_implicit_expert_state()) {
+            engine_options.expert_state_path = cli.artifact_path.string() + ".expert-state";
+        }
         engine_options.expert_state_off         = cli.expert_state && cli.expert_state->empty(); // --expert-state off
         engine_options.ram_free_bytes           = cli.ram_free_bytes;
         engine_options.ram_resize               = false; // one generation: the Engine is never idle to resize
@@ -405,10 +410,14 @@ int main(int argc, char** argv) {
         engine_options.expert_a16_activations   = cli.expert_a16_activations;
         engine_options.a8_activations           = cli.a8_activations;
         engine_options.q8_weights               = cli.q8_weights;
+        engine_options.mistral5_weights         = cli.weights;
+        engine_options.reference                = cli.reference;
+        engine_options.mistral5_reference_experts = cli.reference_experts;
         engine_options.embedding_host           = cli.embedding_host;
         engine_options.head_screens             = cli.head_screens;
         engine_options.prefill_chunk            = cli.prefill_chunk;
         engine_options.kv_cache                 = cli.kv_cache;
+        engine_options.kv_cache_auto            = cli.kv_cache_auto;
         engine_options.kv_window_cache          = cli.kv_window_cache;
         engine_options.logits_dtype             = cli.logits_dtype;
         engine_options.original_int8_prefill_kernel = cli.original_int8_prefill_kernel;
@@ -432,7 +441,7 @@ int main(int argc, char** argv) {
 
         // Read from the artifact's directory before the Engine allocates anything, so a bad option is refused as
         // itself rather than after (or hidden by) a model load (RX-1144).
-        if (infernix::Engine::artifact_architecture(cli.artifact_path) == "Inkling2LoopForCausalLM") {
+        if (cli.artifact_architecture == "Inkling2LoopForCausalLM") {
             // What the Engine's options cannot tell from their defaults, or the CLI's own, as the option table
             // states them (the Engine refuses the rest before the load).
             const infernix::GivenOption given[] = {

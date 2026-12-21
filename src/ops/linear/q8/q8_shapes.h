@@ -26,6 +26,8 @@ using Q8N6144K2560   = Q8LinearGeometry<6144, 2560>;
 using Q8N6144K5120   = Q8LinearGeometry<6144, 5120>;
 using Q8N9216K2048   = Q8LinearGeometry<9216, 2048>;
 using Q8N9856K2048   = Q8LinearGeometry<9856, 2048>;
+using Q8N8192K2048   = Q8LinearGeometry<8192, 2048>;
+using Q8N2048K8192   = Q8LinearGeometry<2048, 8192>;
 using Q8N10240K2560  = Q8LinearGeometry<10240, 2560>;
 using Q8N12288K2048  = Q8LinearGeometry<12288, 2048>;
 using Q8N12288K2560  = Q8LinearGeometry<12288, 2560>;
@@ -55,6 +57,8 @@ using Q8N248320K5120 = Q8LinearGeometry<248320, 5120>;
 [[nodiscard]] Q8Launch select_q8_n6144_k2560(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n6144_k5120(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n9216_k2048(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n8192_k2048(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n2048_k8192(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n10240_k2560(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n12288_k2048(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n12288_k2560(std::int32_t tokens);
@@ -89,6 +93,16 @@ void launch_q8_n16384_k2560_conv_snapshot(const Tensor& x, const Weight& weight,
                                           const Tensor& snapshot_base_slots, Tensor& query,
                                           Tensor& key, Tensor& value, Tensor& z, LinearRoutes routes,
                                           cudaStream_t stream);
+// Mistral 5's GDP query/key/value/z parent [18432,3072] (shapes/n18432_k3072.cu), and the same projection with rows
+// [0,16896) written to qkv [16896,T] and rows [16896,18432) to z [1536,T] (gdn_input_proj): linear's route for the
+// shape, or under `column_invariant` its column-invariant route, so qkv and z hold the bits of linear's rows under the
+// same policy.
+[[nodiscard]] Q8Launch select_q8_n18432_k3072(std::int32_t tokens);
+void launch_q8_n18432_k3072_invariant(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream);
+void launch_q8_n18432_k3072_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
+                                  bool column_invariant, cudaStream_t stream);
+// The column-invariant route of its checkpoint-scaled projections (shapes/mistral5.cu), or null for another shape.
+[[nodiscard]] Q8Launch select_q8_mistral5_invariant(std::int32_t n, std::int32_t k) noexcept;
 [[nodiscard]] Q8Launch select_q8_n324_k10240(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n324_k10240_fast(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n320_k10240(std::int32_t tokens);

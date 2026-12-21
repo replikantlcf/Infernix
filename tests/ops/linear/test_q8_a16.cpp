@@ -1,14 +1,17 @@
 #include "ops/op_family.h"
 #include "ops/linear/linear_test_common.h"
 #include "ops/op_tester.h"
+#include "core/arena.h"
 #include "infernix/ops/linear_add.h"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -48,6 +51,8 @@ constexpr std::array kGeometries{
     Geometry{2048, 512, 509U},   Geometry{2048, 2048, 521U},  Geometry{2048, 10240, 523U},
     // Its QSA parent [9,856, 2,048] as the --a8-activations Q8 copy that decode and verification read.
     Geometry{9856, 2048, 587U},
+    // Its DSpine2 drafter's bridge: the core head and the core embedding (the copy's sliced-K routes).
+    Geometry{8192, 2048, 601U},  Geometry{2048, 8192, 607U},
     // An unregistered geometry on the runtime-shape route (predicated SIMT, then MMA tiles).
     Geometry{2560, 4096, 331U}};
 
@@ -145,6 +150,7 @@ int q8_a16_column_invariance() {
           std::pair{Geometry{2048, 2048, 569U}, 8},  std::pair{Geometry{2048, 10240, 571U}, 8},
           std::pair{Geometry{2048, 4096, 577U}, 8},
           std::pair{Geometry{9856, 2048, 593U}, 16},
+          std::pair{Geometry{8192, 2048, 611U}, 16}, std::pair{Geometry{2048, 8192, 613U}, 16},
           std::pair{Geometry{2560, 4096, 409U}, 8}}) {
         const auto host = make_q8_g32_fp16_weight(shape.n, shape.k, shape.seed);
         std::vector<std::uint16_t> activation(static_cast<std::size_t>(shape.k) * kColumns);
@@ -198,6 +204,58 @@ int q8_a16_column_invariance() {
         cudaFree(weight);
         cudaFree(x);
         cudaFree(y);
+    }
+    return failures;
+}
+
+// Mistral 5 Nano's dense projections as Q8 under A16ColumnInvariant (shapes/mistral5.cu, decode) and A16Only (MMA tiles,
+// prompts): the oracle at each tile seam, then every width's columns against the same columns of one wide call.
+int q8_mistral5_invariant(infernix::ops::LinearPolicy kPolicy) {
+    constexpr int kWide    = 1040;
+    int failures = 0;
+    for (const auto& shape : {Geometry{4608, 3072, 601U}, Geometry{4096, 3072, 607U}, Geometry{512, 3072, 613U},
+                              Geometry{12288, 3072, 617U}, Geometry{3072, 4096, 619U}, Geometry{3072, 12288, 631U},
+                              Geometry{3072, 1536, 641U}, Geometry{768, 3072, 643U}, Geometry{3072, 768, 647U}}) {
+        std::vector<Invocation> calls;
+        for (int t : {1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 512}) {
+            calls.push_back({t, CallForm::Policy, kPolicy});
+        }
+        failures += run_shape("Q8_A16 Nano", ActivationCompute::A16, make_q8_g32_fp16_weight,
+                              {shape.n, shape.k, shape.seed, Comparison::Sampled, true, calls});
+        const auto host = make_q8_g32_fp16_weight(shape.n, shape.k, shape.seed);
+        std::vector<std::uint16_t> activation(static_cast<std::size_t>(shape.k) * kWide);
+        std::uint32_t state = shape.seed;
+        for (auto& bits : activation) {
+            state = state * 1664525U + 1013904223U;
+            bits  = infernix::test::f32_to_bf16(
+                static_cast<float>(static_cast<std::int32_t>(state >> 8) - (1 << 23)) / static_cast<float>(1 << 23));
+        }
+        infernix::DeviceBuffer weight(host.payload.size()), x(activation.size() * 2), scratch(1 << 20);
+        infernix::DeviceBuffer y(static_cast<std::size_t>(shape.n) * kWide * 2);
+        weight.copy_from_host(host.payload.data(), weight.bytes);
+        x.copy_from_host(activation.data(), x.bytes);
+        const infernix::Weight w = host.device_weight(weight.p);
+        const auto columns = [&](int first, int count) {
+            infernix::Tensor input(static_cast<std::uint16_t*>(x.p) + static_cast<std::size_t>(first) * shape.k,
+                                   infernix::DType::BF16, {shape.k, count});
+            infernix::Tensor output(y.p, infernix::DType::BF16, {shape.n, count});
+            infernix::WorkspaceArena work(infernix::DeviceSpan{scratch.p, scratch.bytes});
+            infernix::ops::linear(input, w, output, kPolicy, work, nullptr);
+            infernix::test::cuda_check(cudaDeviceSynchronize(), "columns");
+            std::vector<std::uint16_t> out(static_cast<std::size_t>(shape.n) * count);
+            y.copy_to_host(out.data(), out.size() * 2);
+            return out;
+        };
+        const auto wide = columns(0, kWide);
+        for (int t : {1, 2, 4, 5, 8, 9, 16, 17, 32, 33, 64, 65, 128, 512}) {
+            const int first = kWide - t - 3;
+            const auto part = columns(first, t);
+            if (!std::equal(part.begin(), part.end(), wide.begin() + static_cast<std::ptrdiff_t>(first) * shape.n)) {
+                std::cerr << "Q8_A16 Nano [" << shape.n << "," << shape.k << "] T=" << t
+                          << ": columns differ from a " << kWide << "-column call\n";
+                ++failures;
+            }
+        }
     }
     return failures;
 }
@@ -290,7 +348,13 @@ INFERNIX_OP_TEST(linear_q8_a16) {
     }
     try {
         const int failures =
-            linear_add_registration() + q8_a16_conformance() + q8_a16_column_invariance() + q8_a16_hc_wide_widths();
+            argc > 1 && std::string_view(argv[1]) == "--nano"
+                ? q8_mistral5_invariant(infernix::ops::LinearPolicy::A16ColumnInvariant) +
+                      q8_mistral5_invariant(infernix::ops::LinearPolicy::A16Only)
+                : linear_add_registration() + q8_a16_conformance() + q8_a16_column_invariance() +
+                      q8_a16_hc_wide_widths() +
+                      q8_mistral5_invariant(infernix::ops::LinearPolicy::A16ColumnInvariant) +
+                      q8_mistral5_invariant(infernix::ops::LinearPolicy::A16Only);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " Q8_A16 Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

@@ -25,6 +25,7 @@
 #include "runtime/speculative/ngram_proposer.h"
 #include "runtime/speculative/ngram_tree.h"
 #include "models/qwen4/execution/dflash2.h"
+#include "models/qwen4/execution/dspine2.h"
 #include "models/qwen4/execution/forward.h"
 #include "models/qwen4/program/ngram_tree_testing.h"
 #include "models/qwen4/program/mult_miss_plan.h"
@@ -37,7 +38,9 @@
 #include "models/qwen4/program/calibrated_order.h"
 #include "models/qwen4/program/round_timing.h"
 #include "runtime/expert_offload/drafter_pool.h"
-#include "runtime/expert_offload/ram_monitor.h"
+#include "runtime/expert_offload/elastic_frames.h"
+#include "runtime/expert_offload/elastic_kv.h"
+#include "runtime/expert_offload/prefix_pressure.h"
 #include "models/qwen4/program/ngram_volume.h"
 #include "models/qwen4/program/prefix/call_plan.h"
 #include "models/qwen4/program/prefix/pause_capture.h"
@@ -353,9 +356,9 @@ struct MtpIo {
 // With DFlash2 trees, a one-row proposal's kept lattice follows: its FP32 head scores [16, K] and BF16 selector
 // projection [rank, K] (DFlash2ProposalCall::lattice_scores, lattice_projected).
 struct DFlash2Io {
-    std::size_t anchors = 0, frontiers = 0, valid = 0, slots = 0, ids = 0, positions = 0, drafts = 0, confidence = 0,
-                candidates = 0,
-                q = 0, verify_candidates = 0, verify_q = 0, context_positions = 0, context_count = 0, context_slot = 0,
+    std::size_t anchors = 0, frontiers = 0, valid = 0, slots = 0, gate = 0, ids = 0, positions = 0, drafts = 0,
+                confidence = 0, candidates = 0, q = 0, verify_candidates = 0, verify_q = 0, context_positions = 0,
+                context_count = 0, context_slot = 0,
                 lattice_scores = 0, lattice_projected = 0, words = 0;
 };
 
@@ -431,7 +434,9 @@ struct DeviceLayout {
     // (every column of a decode or verification round) then a call region (a prefill call's or layer
     // walk's last window), and their bytes; the context ring of every lane, the drafter's io and its
     // configuration.
-    bool dflash2 = false;
+    // dspine2: the rounds' drafter is DSpine2's (docs/maintainer/dspine2.md), in its round geometry.
+    bool dflash2 = false, dspine2 = false;
+    std::uint32_t dspine2_candidates = 0; // its pass-1 candidates (DSpine2Config::candidates)
     std::int32_t dflash_k = 0, dflash_round_columns = 0, dflash_columns = 0;
     std::size_t dflash_features = 0, dflash_ring = 0;
     CyclicKVCacheLayout dflash_ring_layout;
@@ -643,6 +648,10 @@ public:
         // DFlash2: the context ring holds every position below this one (state_tokens at every
         // settled point, except after a resume from a tap inside a prefill layer walk).
         std::uint32_t dflash_frontier = 0;
+        // DSpine2: the positions up to dflash_frontier the ring holds without a gap (context_advanced, at most the
+        // ring's). Rounds of more rows than any verifies write no context (keeps_context), so a lane drafts again only
+        // once the ring holds what a proposal reads (drafter_live).
+        std::uint32_t dflash_run = 0;
         // Draft-length policy (design 11.3): conditional acceptance of each draft position.
         std::array<double, 8> mtp_accept{};
         std::uint64_t mtp_policy_rounds = 0;
@@ -696,8 +705,7 @@ public:
     // The chunks of the KV backing that pages [0, pages) of every plane and the block tables need.
     static std::vector<std::uint8_t> kv_chunks(const DeviceLayout& d, std::uint32_t pages);
     static std::size_t kv_mapped_bytes(const DeviceLayout& d, std::uint32_t pages) {
-        const auto need = kv_chunks(d, pages);
-        return static_cast<std::size_t>(std::count(need.begin(), need.end(), std::uint8_t{1})) * kKvChunkBytes;
+        return runtime::expert_offload::kv_chunk_bytes(kv_chunks(d, pages));
     }
 
     // 16-bit-activation experts' wide route under these options, which sizes the workspace: --a8-activations'
@@ -835,6 +843,7 @@ public:
                                  .hits       = s.hits,
                                  .promotions = s.promotions,
                                  .landed     = s.landed,
+                                 .duplicate_landings = s.duplicate_landings,
                                  .cpu_served = cpu_service_ ? cpu_service_->served_experts() : 0};
     }
 
@@ -1001,7 +1010,7 @@ public:
     // ring and the wide arena; not a layer walk's area or a vision window), so growth needs only
     // their return (hybrid_reclaim).
     [[nodiscard]] bool leases_returnable() const noexcept {
-        if (!kv_vmm_ || !residency_ || walk_.active || wide_active_) { return false; }
+        if (!kv_elastic_ || !residency_ || walk_.active || wide_active_) { return false; }
         const std::uint64_t lent = residency_->stats().lent_frames;
         return lent != 0 && lent == returnable_frames();
     }
@@ -1245,27 +1254,19 @@ public:
 
 private:
     // ---------------------------------------------------------------- VRAM monitor (design §19.3.7)
-    // What a grow of the frames must still leave (memory_plan's growth_room): the elastic controller's bound now,
-    // else the startup sizing's headroom and reserve.
-    GrowthLimit growth_limit() {
-        if (control_) { return control_->growth_limit(vram_->query(), residency_->pool_bytes()); }
-        return GrowthLimit{sizing_.headroom, sizing_.reserve};
+    // The expert frames follow the device's free memory (runtime/expert_offload/elastic_frames.h), and the monitor
+    // also wakes an idle Engine for the KV pool's idle shrink.
+    void start_vram_monitor(const VramDemand& demand) {
+        frames_->set_startup_limit({sizing_.headroom, sizing_.reserve});
+        if (!options_.vram_monitor) { return; }
+        frames_->set_due([this] { return kv_idle_due(); });
+        frames_->start(demand, device_.device, options_.vram_grow_delay_seconds);
     }
-
-    void start_vram_monitor(const VramDemand& demand);
-
-    double vram_seconds() const {
-        return std::chrono::duration<double>(Clock::now() - vram_epoch_).count();
-    }
-
-    // The monitor thread: wakes an idle engine when the cache should resize; without an elastic
-    // pool, warns once per pressure episode that nothing absorbs it.
-    void on_vram_snapshot(const VramSnapshot& snapshot);
 
 public:
     void set_maintenance_waker(std::function<void()> waker) {
-        const std::lock_guard<std::mutex> lock(vram_mutex_);
         if (ram_) { ram_->set_waker(waker); }
+        if (frames_) { frames_->set_waker(waker); }
         if (prefix_ && prefix_->ssd() != nullptr) { prefix_->ssd()->set_waker(waker); }
         waker_ = std::move(waker);
     }
@@ -1274,26 +1275,22 @@ public:
         if (prefix_) { prefix_->service_ssd(); }
     }
 
-    // ---- RAM pressure (Program::start_ram_resize, runtime::expert_offload::RamMonitor) ----
+    // ---- RAM pressure (Program::start_ram_resize, runtime/expert_offload/prefix_pressure.h) ----
     void start_ram_resize(std::uint64_t reserve_bytes, bool trim_host_tier) {
         if (!(prefix_ && prefix_->host_tier()) && !tier_) { return; }
-        ram_ = std::make_unique<runtime::expert_offload::RamMonitor>(reserve_bytes, device_.device);
-        ram_->set_room(ram_shrinkable(), ram_growable());
-        ram_reserve_ = reserve_bytes;
-        ram_trim_    = trim_host_tier && prefix_ && prefix_->host_tier();
-        ram_->set_busy(ram_trim_); // the first maintenance trims
-        const std::lock_guard<std::mutex> lock(vram_mutex_);
+        namespace paged = runtime::paged_prefix;
+        paged::ExpertPressure experts;
+        if (tier_) {
+            experts.tier        = tier_.get();
+            experts.closed      = [this] { return closed_expert_tier() != nullptr; };
+            experts.quiet       = [this] { return quiet_expert_tier() != nullptr; };
+            experts.synchronize = [this] { device_.synchronize(); };
+            experts.resident    = [frames = residency_->host_table()](std::uint32_t key) { return frames[key] >= 0; };
+        }
+        ram_ = std::make_unique<paged::HostPressure>(
+            paged::HostTierOps::of(prefix_ && prefix_->host_tier() ? prefix_.get() : nullptr), device_.device, reserve_bytes,
+            trim_host_tier, options_.diagnostics, std::move(experts));
         if (waker_) { ram_->set_waker(waker_); }
-    }
-
-    // What the RAM tiers (the prefix cache's Host tier, the SSD tier's slots and records) could give back and take
-    // back now.
-    [[nodiscard]] std::uint64_t ram_shrinkable() const {
-        return (prefix_ ? prefix_->host_tier_shrinkable_bytes() : 0U) + (tier_ ? tier_->shrinkable_bytes() : 0U);
-    }
-    [[nodiscard]] std::uint64_t ram_growable() const {
-        return (prefix_ ? prefix_->host_tier_growable_bytes() : 0U) +
-               (tier_ && !tier_->growth_pending() ? tier_->growable_bytes() : 0U);
     }
 
     // The SSD tier when it may resize now: no binding open, the deferred round settled (no round open), no prompt
@@ -1315,37 +1312,10 @@ public:
     }
 
     // The RAM tiers' resize (--ram-resize auto), idle (maintain) and between rounds while requests run (maintain_busy:
-    // the Engine calls it when the monitor or the worker woke it). It advances the resize under way: the prefix
-    // cache's Host tier commits its moves and links or releases its chunks as the worker finishes them
-    // (PrefixCache::step_host_resize), and the SSD tier links a landed growth where it is quiet; rounds then fill the
-    // slots (admissions) and records (record fills, HostExpertTier::begin_round) it took back with the experts they
-    // read, and what is still empty is filled from the artifact once the Engine is idle. With none under way, a resize
-    // the monitor finds due starts: a release from the Host tier first, then, where it is quiet (after a device
-    // synchronization: a kernel may still read a slot), the SSD tier's records and chunks; a growth of one piece (a
-    // step, or the SSD tier's largest chunk), the SSD tier first. The memory work (copies, page-locking, releases)
-    // runs on the monitor's worker, so a round waits for no more than the bookkeeping. A release is logged once it
-    // completed, the growth pieces together once they stop.
-    static constexpr std::uint64_t kRoomFillPieceBytes = 1ULL << 30; // one idle refill piece of the SSD tier's room
-    void maintain_ram(bool idle);
-
-    // Once, at the first maintenance after the start (the Engine is ready): an automatic Host tier was sized from the
-    // start's plan, and the process holds more than the plan counts once it runs (its CUDA context and runtime
-    // buffers: 2.4 GiB beyond the plan's "other" for Qwen3.8-Flash-Next FP4-Local, 2026-11-13), so it gives back what
-    // keeps less than --ram-free-mib available, whole chunks, to leave the reserve free as auto promises. Whether a
-    // release started.
-    bool trim_host_tier(HostMemoryWorker& worker) {
-        ram_trim_                     = false;
-        const std::uint64_t available = ram_->measure();
-        if (available >= ram_reserve_ || !prefix_) { return false; }
-        if (prefix_->begin_host_release(ram_reserve_ - available, worker) == 0) { return false; }
-        ram_resize_ = RamResize{.release = true, .trim = true, .asked_at = available};
-        ram_->set_busy(true);
-        return true;
+    // the Engine calls it when the monitor or the worker woke it).
+    void maintain_ram(bool idle) {
+        if (ram_) { ram_->maintain(idle); }
     }
-    void report_trim(std::uint64_t available, std::uint64_t prefix);
-
-    // A release with the reading that asked for it; a growth with what is available after it.
-    void report_ram(bool release, std::uint64_t available, std::uint64_t prefix, std::uint64_t experts);
 
     // Where the warm start's ranking and counts came from.
     enum class SeedSource { None, Saved, Calibrated };
@@ -2030,7 +2000,7 @@ private:
     // the bytes it maps, and a chunk per pool over so the pools unmap that much); none when either
     // cannot resize.
     [[nodiscard]] std::uint32_t kv_growth_frames() const {
-        if (!kv_vmm_ || !residency_->elastic()) { return 0; }
+        if (!kv_elastic_ || !residency_->elastic()) { return 0; }
         const std::uint64_t added  = kv_mapped_bytes(plan_, pool_->capacity_pages()) - kv_mapped_bytes(plan_, plan_.kv_base_pages);
         const std::uint64_t stride = residency_->frame_bytes();
         return static_cast<std::uint32_t>((added + residency_->pools() * ExpertResidency::kChunkBytes + stride - 1) / stride);
@@ -2101,10 +2071,12 @@ private:
     // materialize resets the arena); 0 on the lossless route. Recorded beside each scope's peak
     // (testing::WideScope::planned) while the loans keep their sizes.
     [[nodiscard]] std::size_t drafter_bytes() const {
-        return dflash2_ ? execution::DFlash2::workspace_bytes(c_, *plan_.dflash2_config, plan_.lanes, plan_.dflash_k + 1,
-                                                              dim(plan_.dflash2_config->window), options_.max_context,
-                                                              plan_.neural_tree_paths != 0)
-                        : 0;
+        // DSpine2's context call stores the features in its ring without a workspace (its proposal runs between Forward
+        // calls, in the static arena).
+        if (!dflash2_ || plan_.dspine2) { return 0; }
+        return execution::DFlash2::workspace_bytes(c_, *plan_.dflash2_config, plan_.lanes, plan_.dflash_k + 1,
+                                                   dim(plan_.dflash2_config->window), options_.max_context,
+                                                   plan_.neural_tree_paths != 0);
     }
     // A chunk-major call (run()) of `batch` rows of `width` columns: its MTP chunk's cells, the logits of its last
     // column and the copy-ahead's guess where the call is gated (split_call_). A call that trims its last layer
@@ -2709,15 +2681,8 @@ private:
     std::uint64_t block_carved_ = 0;
     std::unique_ptr<VramBudgetSource> vram_;
     VramSizing sizing_;
-    std::mutex vram_mutex_; // the control law, the waker and the cache size the monitor reads
-    std::optional<VramControl> control_;
     std::function<void()> waker_;
-    std::uint32_t frames_now_ = 0, startup_frames_ = 0;
     std::uint64_t bank_host_bytes_ = 0; // every routed expert's record in host memory (memory())
-    std::uint64_t pool_now_   = 0;
-    bool low_frames_warned_   = false;
-    bool pressure_warned_     = false;
-    Clock::time_point vram_epoch_{};
 
     std::int32_t vocab_ = 0, token_domain_ = 0, chunk_ = 0, columns_ = 0;
     std::int32_t loaded_chunk_ = 0; // the chunk fitted at load, the most a runtime re-fit may restore
@@ -3084,21 +3049,12 @@ public:
     [[nodiscard]] double link_bytes_per_second() const noexcept { return link_bytes_per_second_; }
 
 private:
-    // ---- elastic KV (design §19.3.11; growth and shrink in elastic_kv.cpp) ----
-    static constexpr std::size_t kKvChunkBytes   = 2ULL << 20;
+    // ---- elastic KV (design §19.3.11; runtime/expert_offload/elastic_kv.h, over this pool in elastic_kv.cpp) ----
+    static constexpr std::size_t kKvChunkBytes = runtime::expert_offload::kKvChunkBytes;
     // Backed at startup: 4,096 tokens (one growth unit; candidates §22 VM-08, 2026-10-27), not 32,768. The 28K
     // tokens less backed are ~400 MiB of frames on Dense8 while contexts stay short (the VRAM defaults measured
-    // Dense8 MTP decode +8.0 / +3.4 / +2.4 % together); longer prompts grow the pool by kKvGrowPages at a time.
+    // Dense8 MTP decode +8.0 / +3.4 / +2.4 % together); longer prompts grow the pool by ElasticKv::kGrowPages at a time.
     static constexpr std::uint32_t kKvBaseTokens = 4096;
-    static constexpr std::uint32_t kKvGrowPages  = 64;    // growth unit (4,096 tokens)
-    static constexpr std::chrono::seconds kKvIdleShrink{60};
-    // The last admission, release or idle shrink (steady-clock ticks), and whether the pool backs more
-    // than its base: the monitor thread reads both to wake an idle engine for the shrink.
-    std::atomic<std::int64_t> kv_busy_at_{0};
-    std::atomic<bool> kv_grown_{false};
-    // A growth that stopped part way kept chunks mapped past the published capacity (RX-724): the next shrink,
-    // even at the base, unmaps what the published capacity does not need and returns it to the frames.
-    std::atomic<bool> kv_stray_chunks_{false};
     const bool kv_shrink_busy_ = temporary_switches::flag("INFERNIX_TMP_KV_SHRINK_BUSY");
     // Recorded after each non-last prompt call that does not synchronize (resident experts): the next such call waits
     // for it, so at most two prompt calls are in flight (prefill's overlap_next).
@@ -3116,14 +3072,11 @@ private:
     // 2026-12-07: arm means +1.4 %, median +2.5 %, 8 of 12 faster; generated text identical; a --causal-scoring
     // Program has no embed_rows, so it never gathers beside).
     static constexpr std::int32_t kEmbedBesideCtas = 64;
-    void kv_busy() noexcept { kv_busy_at_.store(std::chrono::steady_clock::now().time_since_epoch().count()); }
-    bool kv_idle_due() const noexcept {
-        return (kv_grown_.load() || kv_stray_chunks_.load()) && std::chrono::steady_clock::now().time_since_epoch().count() - kv_busy_at_.load() >=
-                                       std::chrono::duration_cast<std::chrono::steady_clock::duration>(kKvIdleShrink).count();
-    }
-    std::unique_ptr<VmmRange> kv_vmm_;
+    void kv_busy() noexcept { if (kv_elastic_) { kv_elastic_->busy(); } }
+    bool kv_idle_due() const noexcept { return kv_elastic_ && kv_elastic_->idle_due(); }
+    std::unique_ptr<runtime::expert_offload::ElasticKv> kv_elastic_;
     // A topped-up pool's range (DeviceLayout::kv_floor_pages; null otherwise): never grows or shrinks after
-    // top_up_kv, so the elastic pool's paths, which test kv_vmm_, never see it.
+    // top_up_kv, so the elastic pool's paths, which test kv_elastic_, never see it.
     std::unique_ptr<VmmRange> kv_top_up_vmm_;
     bool kv_topped_up_ = false;
     DeviceSpan kv_span_{};
@@ -3146,12 +3099,11 @@ private:
     // and growing in steps reaches the same pool. False when it cannot: a lease holds the frames, the
     // frames do not cover it, or the pool is at its capacity.
     bool grow_kv(std::uint32_t need);
-    bool grow_kv_to(std::uint32_t need, std::uint32_t target);
 
-    // Lowers the pool's backed pages to the free top (not below the base), and returns the memory to the
+    // Lowers the pool's backed pages to the free top (ElasticKv::shrink), and returns the memory to the
     // expert frames. Between rounds: nothing reads free pages. `evict` (every lane free for
-    // kKvIdleShrink): the cache's idle device blocks that have host copies are released first, in
-    // the index's order (nothing is lost: a later match restores them from the Host tier), so a long
+    // ElasticKv::kIdleShrink): the cache's idle device blocks that have host copies are released first
+    // (nothing is lost: a later match restores them from the Host tier), so a long
     // conversation that has ended gives its memory back to the frames. The delay keeps a follow-up
     // turn from paying a restore and an expert reload for memory the idle gap never used.
     void shrink_kv(bool evict = false);
@@ -3664,6 +3616,9 @@ private:
             for (auto event : commit_events) {
                 if (event != nullptr) { cudaEventDestroy(event); }
             }
+            for (auto event : dspine2_events) {
+                if (event != nullptr) { cudaEventDestroy(event); }
+            }
             if (stream != nullptr) { cudaStreamDestroy(stream); }
             if (shared_stream != nullptr) { cudaStreamDestroy(shared_stream); }
             if (split_stream != nullptr) { cudaStreamDestroy(split_stream); }
@@ -3679,6 +3634,7 @@ private:
         std::array<cudaEvent_t, 2> split_events{};
         cudaStream_t commit_stream = nullptr;        // a graphed DFlash2 commit's fold, tails and PLE commit
         std::array<cudaEvent_t, 2> commit_events{};  // its fork and join
+        std::array<cudaEvent_t, 4> dspine2_events{}; // the DSpine2 hops' branches on shared_stream (DSpine2SideStream)
     };
     OverlapResources overlap_;
     std::unique_ptr<execution::Forward> forward_;
@@ -3775,7 +3731,17 @@ private:
     [[nodiscard]] double dflash_draft_cost() const noexcept {
         return options_.resident_experts ? kResidentDFlashDraftCost : kDFlashDraftCost;
     }
+    // The DSpine2 drafter's proposal (five layers over the target's state, four bridge hops and a seven-step tail) is
+    // dearer: its graph took 1.28 ms a one-row round on Qwen4-35B-A3B (NVFP4 Dense8, INT8 KV, the NVFP4 drafter,
+    // RTX 5090, nsys, 2026-12-18) against DFlash2's 0.45 ms with its context, so 0.37 plain rounds (0.13 + 0.83 ms of a
+    // ~3.46 ms plain one-row round). Offloaded experts are not measured: their plain round is longer, and 0.28 scales
+    // DFlash2's 0.1 by the same proposal times.
+    static constexpr double kResidentDSpine2ProposalCost = 0.37;
+    static constexpr double kDSpine2ProposalCost         = 0.28;
+    // One step of its tail, in plain one-row rounds: ~50 us of ~3.46 ms.
+    static constexpr double kDSpine2TailStepCost = 0.0145;
     [[nodiscard]] double dflash_proposal_cost() const noexcept {
+        if (plan_.dspine2) { return options_.resident_experts ? kResidentDSpine2ProposalCost : kDSpine2ProposalCost; }
         return options_.resident_experts ? kResidentDFlashProposalCost : kDFlashProposalCost;
     }
     // The online draft cost's ceiling (width_cost; its fit is RoundCostFit's).
@@ -3825,7 +3791,25 @@ private:
 
     // The neural drafter's most drafts per round (MTP's or DFlash2's), and whether a lane drafts.
     [[nodiscard]] std::int32_t neural_k() const noexcept { return mtp_ ? mtp_k_ : dflash_k_; }
-    [[nodiscard]] bool drafter_live(const Lane& lane) const noexcept { return mtp_ ? lane.mtp_live : dflash2_; }
+    [[nodiscard]] bool drafter_live(const Lane& lane) const noexcept {
+        if (mtp_ || !plan_.dspine2) { return mtp_ ? lane.mtp_live : dflash2_; }
+        return lane.dflash_frontier == lane.state_tokens && context_complete(lane);
+    }
+    // Whether the ring holds every position a DSpine2 proposal at the lane's dflash_frontier reads (the last three).
+    [[nodiscard]] static bool context_complete(const Lane& lane) noexcept {
+        return lane.dflash_run >= std::min(3U, lane.dflash_frontier);
+    }
+    // Whether plain rounds of `batch` rows write the drafter's context: DSpine2's do not past the rows any round
+    // verifies (verify_rows), where no proposal follows until rows leave.
+    [[nodiscard]] static bool keeps_context(const DeviceLayout& d, std::int32_t batch) noexcept {
+        return d.dflash2 && (!d.dspine2 || batch <= d.verify_rows);
+    }
+    // After a call wrote the context of the `written` positions up to the lane's state_tokens.
+    void context_advanced(Lane& lane, std::uint32_t written) const noexcept {
+        const bool joined    = lane.dflash_frontier + written == lane.state_tokens;
+        lane.dflash_run      = std::min(written + (joined ? lane.dflash_run : 0U), 64U);
+        lane.dflash_frontier = lane.state_tokens;
+    }
 
     // ---------------------------------------------------------------- DFlash2 drafter (dflash2_program.cpp)
     void allocate_dflash2(std::int32_t lanes, std::uint64_t& allocated);
@@ -3869,6 +3853,18 @@ private:
     // and the drafter's inputs (QSA records re-laid for one row even when row is 0).
     void promote_path_row(std::int32_t row, std::int32_t rows, std::int32_t W);
     void dflash2_propose(std::span<const std::uint32_t> lanes, const std::function<void()>& while_drafting);
+    // The proposal graph of `batch` rows (captured at its first use), run: DSpine2's one-row proposal with
+    // --draft-tokens auto as a chain that stops drafting where the calibrated length cannot grow (tail_gates).
+    void run_proposal(std::int32_t batch);
+    // The tail steps after which a one-row DSpine2 proposal may stop, ascending (empty: it never does), and the
+    // acceptance its gate assumes of a draft not made yet. A gate costs ~14 us of device time and a step ~50. Chosen by
+    // replaying 3,085 recorded rounds of seven drafts (Qwen4-35B-A3B Dense8, INT8 KV, short and 8K-11K prompts, greedy
+    // and sampled, RTX 5090, 2026-12-20; their own accepted counts, the costs of dflash2_auto_length): tokens per time
+    // +1.9 % and 4.6 steps a round; the best of every set of one to three gates and six acceptances +2.1 %, one gate
+    // +1.8 % at most.
+    static constexpr std::array<std::int32_t, 2> kTailGates = {3, 4};
+    static constexpr float kTailOnwardAcceptance            = 0.7F;
+    [[nodiscard]] std::span<const std::int32_t> tail_gates(std::int32_t batch) const noexcept;
     // dflash2_propose's call over `batch` rows of the staged io (the proposal graph's body and the startup capture's).
     [[nodiscard]] execution::DFlash2ProposalCall dflash2_proposal_call(std::int32_t batch);
     // The drafts a round of `batch` rows proposes: a dflash2-rows round's rows_ceiling with a drafter causal within its
@@ -3911,16 +3907,46 @@ private:
     PinnedHostBuffer dflash_host_{1};
     DFlash2Io dflash_io_;
     std::unique_ptr<CyclicKVCache> dflash_ring_;
-    std::unique_ptr<execution::DFlash2> drafter_;
+    // The rounds' drafter: DFlash2's, or DSpine2's in the same rounds (one of them).
+    struct RoundDrafter {
+        std::unique_ptr<execution::DFlash2> dflash2;
+        std::unique_ptr<execution::DSpine2> dspine2;
+        void materialize(const execution::DFlash2ContextCall& call) {
+            if (dspine2) {
+                dspine2->materialize(call);
+            } else {
+                dflash2->materialize(call);
+            }
+        }
+        void propose(const execution::DFlash2ProposalCall& call) {
+            if (dspine2) {
+                dspine2->propose(call);
+            } else {
+                dflash2->propose(call);
+            }
+        }
+        void build_tree(const execution::DFlash2TreeCall& call) {
+            if (dflash2) {
+                dflash2->build_tree(call);
+            } else {
+                dspine2->build_tree(call);
+            }
+        }
+    };
+    std::unique_ptr<RoundDrafter> drafter_;
+    execution::ForwardKV dspine2_kv_; // DSpine2: the target's K/V views (the Forward's own)
     std::array<std::vector<std::int32_t>, kMaximumConcurrency> dflash_drafts_;
     std::array<std::int32_t, kMaximumConcurrency> dflash_confident_{}; // per row: drafts above draft_min_p
+    std::int32_t dflash_made_ = 0; // the drafts row 0's proposal made before its tail stopped (tail_gates)
     std::array<std::array<float, 8>, kMaximumConcurrency> dflash_confidence_{}; // per row: each draft's
     // --draft-tokens auto: the calibrated length of row 0's proposal (draft_length.h), one draft more
     // every kProbeInterval rounds, so the deciles of longer drafts keep being measured.
     std::int32_t dflash2_auto_length(Lane& lane, std::int32_t most) {
+        // A tail that stopped early left its steps' cost out of the proposal's.
+        const double skipped = plan_.dspine2 ? kDSpine2TailStepCost * (dflash_k_ - dflash_made_) : 0.0;
         std::int32_t best = runtime::speculative::calibrated_draft_length(
             lane.dflash_calibration, std::span<const float>(dflash_confidence_[0].data(), static_cast<std::size_t>(most)),
-            most, dflash_draft_cost(), dflash_proposal_cost());
+            most, dflash_draft_cost(), dflash_proposal_cost() - skipped);
         if (++lane.mtp_policy_rounds % kProbeInterval == 0) { best = std::min(best + 1, most); }
         return best;
     }
@@ -3963,11 +3989,18 @@ private:
     // 1.029 at five lanes). A fixed --draft-tokens, and mtp-rows (its rounds past four rows not measured there), keep
     // rows_max_columns() / 2.
     static constexpr std::int32_t kRowsResidentMaxRows = 6;
-    // The most rows a rows round takes: resident experts kRowsResidentMaxRows with DFlash2 and --draft-tokens auto,
-    // else rows_max_columns() / 2; offloaded experts kRowsOffloadedMaxRows, or kRowsRowLimit where a round of that many
-    // rows keeps the fork route.
+    // DSpine2 there: rounds of two and three rows. Rounds of four decoded faster plain (resident experts, NVFP4 Dense8,
+    // INT8 KV, the NVFP4 drafter, RTX 5090, 2 x 256 tokens a worker, 2026-12-18, A B B A: four workers 796.7-824.3
+    // tok/s drafting against 816.8-857.9 plain, three 712.2-739.7 against 678.2-722.8), its proposal taking about
+    // 1.7-1.9 ms at two and three rows (DFlash2's ~0.5). 2026-12-19, its proposal 5 % shorter, an eight-lane server,
+    // greedy: four to six workers 779-1033 drafting against 851-1096 plain, seven and eight level.
+    static constexpr std::int32_t kRowsDSpine2MaxRows = 3;
+    // The most rows a rows round takes: resident experts kRowsResidentMaxRows with DFlash2 and --draft-tokens auto
+    // (kRowsDSpine2MaxRows with DSpine2), else rows_max_columns() / 2; offloaded experts kRowsOffloadedMaxRows, or
+    // kRowsRowLimit where a round of that many rows keeps the fork route.
     static std::int32_t rows_max_rows(const ProgramOptions& o, const DeviceLayout& d) noexcept {
         if (o.resident_experts) {
+            if (d.dspine2 && o.auto_draft_length && !d.mtp) { return kRowsDSpine2MaxRows; }
             // The rows rounds are mtp-rows' wherever MTP is bound (ProgramImpl::mtp_ before dflash2_).
             return o.auto_draft_length && d.dflash2 && !d.mtp ? std::max(rows_max_columns() / 2, kRowsResidentMaxRows)
                                                               : rows_max_columns() / 2;
@@ -4026,12 +4059,22 @@ private:
         if (c.samples[1] >= kTimeSamples && c.samples[w] >= kTimeSamples && c.seconds[1] > 0.0) {
             return c.seconds[w] / c.seconds[1];
         }
-        const double prior = kRowsCostPrior[static_cast<std::size_t>(rows)][w];
-        return prior > 0.0 ? prior : 1.0 + 0.45 * static_cast<double>(width - 1);
+        const double prior = rows_prior(rows) ? kRowsCostPrior[static_cast<std::size_t>(rows)][w] : 0.0;
+        return (prior > 0.0 ? prior : 1.0 + 0.45 * static_cast<double>(width - 1)) + dspine2_rows_surcharge(rows);
     }
     void record_rows_cycle(std::int32_t rows, std::int32_t width, double seconds);
-    // Whether kRowsCostPrior has a round of `rows` rows (two to four rows, the measured table).
-    static bool rows_prior(std::int32_t rows) noexcept { return kRowsCostPrior[static_cast<std::size_t>(rows)][2] > 0.0; }
+    // kRowsCostPrior holds DFlash2's rounds, its proposal included. A DSpine2 round prices its rows on the column guess
+    // plus its proposal's share until its own cycles are measured: its graph took 1.67 ms at two rows (nsys, the
+    // configuration of kResidentDSpine2ProposalCost; 2.31 ms before its hops' and readers' branches and kernel work)
+    // against DFlash2's ~0.45-0.5 ms, over a plain round of 3.85 ms (two workers decoding plain, Dense8, INT8 KV,
+    // greedy, 2026-12-18): 0.31 of a plain round. Three-row rounds take the same share (their proposal estimated at
+    // ~1.9 ms over a 4.16 ms plain round: 0.34); rounds of four or more decode plain (rows_propose).
+    [[nodiscard]] double dspine2_rows_surcharge(std::int32_t) const noexcept { return plan_.dspine2 ? 0.31 : 0.0; }
+    // Whether kRowsCostPrior has a round of `rows` rows (two to four rows, DFlash2's measured table): with DSpine2 none
+    // has, so every row count probes its plain cycle and prices its rounds on its own measured cycles.
+    bool rows_prior(std::int32_t rows) const noexcept {
+        return !plan_.dspine2 && kRowsCostPrior[static_cast<std::size_t>(rows)][2] > 0.0;
+    }
     // Whether a round of `rows` rows proposes: always with a fixed --draft-tokens; with auto unless the row count's
     // drafted rounds expected, in the long run, less than kRowsGainFloor of a plain round's tokens per time, then every
     // kRowsProbe-th round. With resident experts a row count with no prior (five and six rows) leaves every
@@ -4039,8 +4082,8 @@ private:
     // proposed nothing, so without these the gate never saw one and priced rounds of eight rows on the column guess
     // (1.45 for two columns a row where Dense8 measured ~1.7: drafted rounds of seven and eight rows ran at 0.95 of
     // plain, 2026-12-08). A probe whose cycle a row change lost brings the next one earlier, and past
-    // PlainCycleProbe::kAttempts probes the row count keeps its prior (RX-71). Offloaded experts keep the gate they
-    // were measured with (2026-12-05/06).
+    // PlainCycleProbe::kAttempts probes the row count keeps its prior (RX-71). Offloaded experts keep the gate they were
+    // measured with (2026-12-05/06).
     bool rows_propose(std::int32_t rows);
     // A rows round's drafts per row with --draft-tokens auto, after its proposal: the K in [least, most] that maximizes
     // the rows' expected tokens (a drafter row's from its drafts' calibrated probabilities, a copy row's from its
@@ -4143,31 +4186,15 @@ private:
     bool prefix_ssd_wait_ = false;
     // After the prefix cache and the SSD tier, so its threads (the monitor and the worker running the tiers' memory
     // jobs) stop first (start_ram_resize).
-    std::unique_ptr<runtime::expert_offload::RamMonitor> ram_;
-    // The resize under way (maintain_ram): a release or a growth, the reading that asked for it, and what each tier
-    // gave back or took back so far.
-    struct RamResize {
-        bool release           = false;
-        bool trim              = false; // the start's trim (trim_host_tier)
-        std::uint64_t asked_at = 0;
-        std::uint64_t prefix = 0, experts = 0;
-    };
-    std::optional<RamResize> ram_resize_;
-    std::uint64_t ram_reserve_ = 0;
-    bool ram_trim_             = false; // an automatic Host tier trims once after the start
-    // While requests run, the earliest time the next retired expert chunk may be page-locked again (maintain_ram).
-    static constexpr std::chrono::seconds kChunkGrowthSpacing{2};
-    Clock::time_point ram_next_chunk_growth_{};
-    // The growth so far of the pieces the monitor asks for one after another (maintain_ram logs it once they stop).
-    std::uint64_t ram_grown_prefix_ = 0, ram_grown_experts_ = 0;
+    std::unique_ptr<runtime::paged_prefix::HostPressure> ram_;
     std::uint64_t next_capture_ = 0;
     std::array<std::span<const cudaEvent_t>, 2> next_waits_{};
     PinnedHostBuffer flush_host_{1};
     DeviceBuffer flush_device_;
     cudaEvent_t flush_uploaded_ = nullptr;
 
-    // Last: its thread reads the source, the control law and the residency, so it stops first.
-    std::unique_ptr<VramMonitor> monitor_;
+    // Last: its monitor thread reads the VRAM source, the residency and the KV pool's idle time, so it stops first.
+    std::unique_ptr<runtime::expert_offload::ElasticFrames> frames_;
 };
 
 } // namespace detail

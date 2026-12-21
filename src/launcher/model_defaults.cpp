@@ -27,8 +27,10 @@ const ScannedDrafter* best_drafter(const LibraryScan& scan, const ScannedModel& 
             drafter.compatible_models.end()) {
             continue;
         }
-        // DSpine is an opt-in for long agent and coding sessions (4-10 % slower on short chats): never a default.
-        if (drafter.kind == "dspine") { continue; }
+        // DSpine is an opt-in for long agent and coding sessions (4-10 % slower on short chats), and DSpine2 an
+        // opt-in for long contexts at one request (12-23 % slower than Qwen4-35B-A3B's bundled DFlash2 on short prompts,
+        // docs/maintainer/dspine2.md): never a default.
+        if (drafter.kind == "dspine" || drafter.kind == "dspine2") { continue; }
         // Several copies of compatible drafters: the newest file.
         if (best == nullptr || drafter.modified > best->modified) { best = &drafter; }
     }
@@ -57,6 +59,17 @@ Args default_args(const OptionTable& table, const LibraryScan& scan, const Scann
         args.emplace_back(flag);
         if (!value.empty()) { args.emplace_back(value); }
     };
+    if (model_kind(model) == ModelKind::Mistral5) {
+        // 256K of INT8 KV takes 492 of 7,709 expert frames: decode -1.5 and -2.5 % (2026-12-20, two prompts).
+        add("--max-context", "262144");
+        add("--max-concurrency", "1");
+        add("--kv-capacity", "auto");
+        add("--kv-dtype", "int8");
+        add("--spec", model.has_mtp ? "auto" : "off");
+        if (model.has_mtp) { add("--draft-tokens", "auto"); }
+        add("--pending-timeout-ms", "900000");
+        return args;
+    }
     const bool inkling               = model_kind(model) == ModelKind::Inkling2;
     const bool has_drafter_component = model.has_mtp || model.has_dflash || model.has_dflash2;
 
@@ -64,7 +77,7 @@ Args default_args(const OptionTable& table, const LibraryScan& scan, const Scann
         // Offloaded experts (Flash-Next's, the FP8 35B's): the KV pool grows into the expert frames as contexts need it.
         add("--max-context", "262144");
     } else if (model.family == "qwen3.8-27b" || model.family == "qwen3.6-27b" || model.family == "qwen4-35b-a3b" ||
-               inkling) {
+               inkling || model_kind(model) == ModelKind::MuseGlimmer) {
         // Every KV page stays on the GPU: infernix-serve sizes the context at startup to the largest the KV
         // cache holds beside the weights and the headroom (2026-11-14, a headless 32 GB RTX 5090 with the 22 GB
         // NVIDIA NVFP4 artifact, INT8 KV, two lanes, DFlash2: 256,896 tokens, the whole KV pool). Inkling 2's lanes

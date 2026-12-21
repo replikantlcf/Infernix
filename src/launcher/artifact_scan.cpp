@@ -120,10 +120,18 @@ std::string architecture_for(std::string_view model_type) {
     if (model_type == "qwen3_5_moe_text") { return "Qwen3_5MoeForCausalLM"; }
     if (model_type == "qwen3_5_text") { return "Qwen3_5ForCausalLM"; }
     if (model_type == "inkling2_loop_text") { return "Inkling2LoopForCausalLM"; }
+    if (model_type == "mistral_large5") { return "MistralLarge5ForCausalLM"; }
+    if (model_type == "muse_glimmer_text") { return "MuseGlimmerForConditionalGeneration"; }
     return std::string(model_type);
 }
 
 void classify_family(ScannedModel& model) {
+    if (model.model_type == "mistral_large5") {
+        model.family = "mistral5-nano";
+        model.family_label = "Mistral 5 Nano";
+        model.offloaded_experts = true;
+        return;
+    }
     const std::string name = lower(model.name + " " + model.file_name);
     const bool says_38 = name.find("3.8") != std::string::npos || name.find("3_8") != std::string::npos;
     const bool says_36 = name.find("3.6") != std::string::npos || name.find("3_6") != std::string::npos;
@@ -146,8 +154,9 @@ void classify_family(ScannedModel& model) {
         model.offloaded_experts   = lower(model.quantization.value_or("")).starts_with("fp8");
         model.needs_ngram_volume  = true;
         // Its artifacts bundle RadixArk's DFlash2 drafter (--spec auto runs it); one converted without it takes a
-        // DFlash2 drafter artifact instead (--spec dflash2 --draft-model).
-        model.accepts_draft_model = !model.has_dflash2;
+        // DFlash2 drafter artifact instead (--spec dflash2 --draft-model). Every one takes Tencent's DSpine2 drafter
+        // artifact (--spec dspine --draft-model, docs/maintainer/dspine2.md), an opt-in (drafter_fits).
+        model.accepts_draft_model = true;
         return;
     }
     if (model.model_type == "qwen3_5_moe_text") {
@@ -179,6 +188,12 @@ void classify_family(ScannedModel& model) {
         model.family              = "inkling2-mini";
         model.family_label        = "Inkling 2 Mini";
         model.accepts_draft_model = true; // its DFlash2 companion (--spec dflash2 --draft-model)
+        return;
+    }
+    if (model.model_type == "muse_glimmer_text") {
+        model.family              = "muse-glimmer-30b";
+        model.family_label        = "Muse Glimmer 1.5 30B";
+        model.accepts_draft_model = !model.has_dflash2; // one converted without its DFlash2 drafter takes it as a companion
         return;
     }
     model.family       = "unknown";
@@ -291,6 +306,7 @@ constexpr WeightFamily kWeightFamilies[] = {
     {"fp8_e4m3fn_row_f32", "FP8", 8.0},
     {"fp8_e4m3fn_b128", "FP8", 8.0},
     {"fp8_e4m3fn_g32_e8m0", "MXFP8", 8.25},
+    {"mxfp4_e2m1_g32_e8m0", "MXFP4", 4.25},
     {"q2_g64_fp16", "Q2", 2.25},
     {"q4_g64_fp16", "Q4", 4.25},
     {"q5_g64_fp16", "Q5", 5.25},
@@ -521,6 +537,12 @@ ParsedEntry parse_artifact_directory(const std::filesystem::path& path,
             drafter.target_hidden_size = json_or<std::uint64_t>(config, "hidden_size", 0);
             drafter.target_layers      = json_or<std::uint64_t>(config, "num_target_layers", 0);
             drafter.target_vocab       = json_or<std::uint64_t>(config, "vocab_size", 0);
+        } else if (drafter.kind == "dspine2") {
+            // Tencent's DSpine2 drafter of Qwen4-35B-A3B (Qwen4DSpine2DraftModel) records no target config either:
+            // its width and vocabulary are the target's (models/qwen4/config.cpp).
+            drafter.target_architecture = "Qwen4MoeForCausalLM";
+            drafter.target_hidden_size  = json_or<std::uint64_t>(config, "hidden_size", 0);
+            drafter.target_vocab        = json_or<std::uint64_t>(config, "vocab_size", 0);
         }
         drafter.modified = modified_ms(path);
         out.drafter      = std::move(drafter);
@@ -558,6 +580,25 @@ ParsedEntry parse_artifact_directory(const std::filesystem::path& path,
     model.num_layers     = json_or<std::uint64_t>(text, "num_hidden_layers", 0);
     model.vocab_size     = json_or<std::uint64_t>(text, "vocab_size", 0);
     if (text.contains("num_experts")) { model.num_experts = json_or<std::uint64_t>(text, "num_experts", 0); }
+    if (model.model_type == "mistral_large5") {
+        const auto& params = text.at("params");
+        const auto pattern = params.at("hybrid_layer_pattern").get<std::string>();
+        const auto banks = std::count(pattern.begin(), pattern.end(), 'E');
+        if (auto uses = directory.find("uses"); banks && uses != directory.end() && uses->is_array()) {
+            const auto permitted = std::count_if(uses->begin(), uses->end(), [](const Json& u) {
+                if (!u.is_object()) { return false; }
+                const auto name = json_or<std::string>(u, "parameter", "");
+                return name.starts_with("text/blocks/") && name.ends_with("/moe/experts") &&
+                       json_or<std::string>(u, "activation_policy", "") == "AllowA4";
+            });
+            model.nano_a4_experts = permitted == banks;
+        }
+        model.native_context = params.at("max_position_embeddings").get<std::uint64_t>();
+        model.hidden_size = params.at("dim").get<std::uint64_t>();
+        model.vocab_size = params.at("vocab_size").get<std::uint64_t>();
+        model.num_experts = params.at("moe").at("num_experts").get<std::uint64_t>();
+        model.num_layers = std::count_if(pattern.begin(), pattern.end(), [](char c) { return c == 'M' || c == '*'; });
+    }
     if (text.contains("ngram_table") && text["ngram_table"].is_object()) {
         const Json& table = text["ngram_table"];
         NgramTableFacts facts;
@@ -1087,12 +1128,17 @@ Json to_json(const AdapterConfigFacts& facts) {
 
 bool drafter_fits(const ScannedModel& model, const ScannedDrafter& drafter) {
     if (!model.accepts_draft_model) { return false; }
-    // The Qwen3.8-27B bundles its DFlash2 drafter and takes a standalone DSpine one (--spec dspine); the other models
-    // that take a drafter artifact take DFlash2 companions.
-    const bool dspine_target = model.family == "qwen3.8-27b";
-    const bool dspine        = drafter.kind == "dspine";
-    const bool dflash2       = drafter.kind.find("dflash2") != std::string::npos;
-    if (dspine_target ? !dspine : !dflash2) { return false; }
+    // The Qwen3.8-27B bundles its DFlash2 drafter and takes a standalone DSpine one (--spec dspine); Qwen4-35B-A3B takes
+    // Tencent's DSpine2 drafter, and a DFlash2 companion only when it bundles no DFlash2 drafter; the other models that
+    // take a drafter artifact take DFlash2 companions.
+    const bool dflash2 = drafter.kind.find("dflash2") != std::string::npos;
+    if (model.family == "qwen3.8-27b") {
+        if (drafter.kind != "dspine") { return false; }
+    } else if (model.family == "qwen4-35b-a3b") {
+        if (drafter.kind != "dspine2" && !(dflash2 && !model.has_dflash2)) { return false; }
+    } else if (!dflash2) {
+        return false;
+    }
     if (drafter.target_architecture && *drafter.target_architecture != model.architecture) { return false; }
     if (drafter.target_hidden_size != 0 && drafter.target_hidden_size != model.hidden_size) { return false; }
     if (drafter.target_layers != 0 && drafter.target_layers != model.num_layers) { return false; }
@@ -1108,6 +1154,15 @@ bool adapter_matches(const ScannedModel& model, const ScannedAdapter& adapter) {
         return base.find("inkling-2-mini") != std::string::npos || base.find("inkling2-mini") != std::string::npos;
     }
     if (!adapter.config.base_model) { return false; }
+    if (model.family == "mistral5-nano") {
+        // The PEFT config names the consolidated checkpoint, not the artifact family.
+        const std::string base = lower(*adapter.config.base_model);
+        constexpr std::string_view checkpoint = "nemochonk-nano-95b-a7b-preview";
+        const auto start = base.find_last_of("/\\");
+        const auto name = std::string_view(base).substr(start == std::string::npos ? 0 : start + 1);
+        return name.starts_with(checkpoint) &&
+               (name.size() == checkpoint.size() || name[checkpoint.size()] == '-');
+    }
     // Qwen4-35B-A3B, its experts resident or offloaded: "Qwen/Qwen4-35B-A3B", "unsloth/Qwen4-35B-A3B-bnb-4bit", ...
     if (model.model_type == "qwen4_moe_text") {
         return lower(*adapter.config.base_model).find("qwen4-35b-a3b") != std::string::npos;

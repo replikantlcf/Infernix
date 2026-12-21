@@ -17,9 +17,11 @@ from tools.artifact.writer import require_hard_links
 from .graft import Graft
 from .official_recipes import RECIPES
 from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
+from .rebuild import rebuild_component
 from .refresh import refresh
 from .proposal import DEFAULT_RANKING, add_official_proposal, add_token_rank
-from . import dspine, inkling2_loop, qwen4
+from . import (dspine, dspine2, inkling2_loop, mistral5, muse_glimmer, muse_glimmer_assistant, muse_glimmer_nvfp4,
+               muse_glimmer_vision, qwen4)
 from .screen import add_screen_heads
 from .qwen3_5 import build_model
 from .recipe import Recipe
@@ -163,7 +165,7 @@ def main(argv=None):
     parser.add_argument(
         "--components",
         default="text",
-        help="comma-separated text,vision,mtp,dflash,dflash2; with text, a Qwen3.5 or Qwen4 artifact bundles "
+        help="comma-separated text,vision,mtp,dflash,dflash2 (or dspine / dspine2 alone: a DSpine drafter checkpoint); with text, a Qwen3.5 or Qwen4 artifact bundles "
         "the selected drafters (--source dflash2=PATH); dflash2 alone writes a Qwen4 or Inkling 2 DFlash2 "
         "companion artifact (--model: the target checkpoint, its config and tokenizer)",
     )
@@ -180,6 +182,25 @@ def main(argv=None):
         metavar="COMPONENTS=ARTIFACT",
         help="convert only these components (comma-separated, e.g. mtp) again and copy every other object of "
         "ARTIFACT byte for byte (tools/convert/refresh.py); give the recipe and options ARTIFACT was converted with",
+    )
+    parser.add_argument(
+        "--rebuild-component",
+        metavar="COMPONENT=ARTIFACT",
+        help="Mistral 5: convert this component again in the formats the recipe and options now give it (--mtp-forms) "
+        "and copy every other object of ARTIFACT byte for byte, verified (tools/convert/rebuild.py); give the "
+        "recipe and other options ARTIFACT was converted with",
+    )
+    parser.add_argument(
+        "--rebuild-heads", type=Path, metavar="ARTIFACT",
+        help="Mistral 5: add or replace the proposal and screens selected by --proposal and --screen-heads. "
+        "Copy and verify all other weights, including the MTP banks, from ARTIFACT.",
+    )
+    parser.add_argument(
+        "--mtp-forms",
+        metavar="projections=FORMAT,experts=FORMAT",
+        help="Mistral 5: the MTP drafter's drafting forms (default projections=q8_g32_fp16,experts=q2_g64_fp16; "
+        "projections bf16, nvfp4, q8_g32_fp16, q4_g64_fp16 or q2_g64_fp16; experts bf16, mxfp4_e2m1_g32_e8m0, "
+        "q4_g64_fp16 or q2_g64_fp16)",
     )
     parser.add_argument(
         "--resource",
@@ -203,12 +224,12 @@ def main(argv=None):
     parser.add_argument(
         "--screen-heads",
         action="store_true",
-        help="Qwen4: add 2-bit screens (q2_g64_fp16) of the LM head and, with --proposal, of the "
+        help="Qwen4 and Mistral 5: add 2-bit screens (q2_g64_fp16) of the LM head and, with --proposal, of the "
         "proposal head, for the screened heads (tools/convert/screen.py); the artifact's last objects",
     )
     parser.add_argument("--name", help="public instance name saved in metadata")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--device", help="conversion compute device (default: CPU for Muse, CUDA otherwise)")
     parser.add_argument(
         "--workers",
         type=int,
@@ -271,8 +292,51 @@ def main(argv=None):
             raise ValueError("--refresh converts components that --components also names")
         if graft_paths or args.ngram_out is not None:
             raise ValueError("--refresh copies the artifact's grafts and n-gram binding; give no --graft or --ngram-out")
+    rebuilt = None
+    if args.rebuild_heads is not None:
+        if refreshed or args.rebuild_component is not None or args.override or args.recipe != "mistral5_nano":
+            raise ValueError("--rebuild-heads requires mistral5_nano without --refresh, --override or --rebuild-component")
+        if not (args.proposal or args.screen_heads):
+            raise ValueError("--rebuild-heads requires --proposal or --screen-heads")
+    if args.rebuild_component is not None:
+        rebuilt, separator, rebuild_path = args.rebuild_component.partition("=")
+        if not separator or not rebuilt or not rebuild_path or "," in rebuilt:
+            raise ValueError("--rebuild-component requires COMPONENT=ARTIFACT (one component)")
+        if rebuilt not in components or refreshed:
+            raise ValueError("--rebuild-component rebuilds a component --components also names, without --refresh")
+    # Do not let the generic source scan arbitrary shard headers when the requested release
+    # requires its pinned index. Classify alternate recipes below from their source config.
+    muse_recipe = {muse_glimmer.RECIPE: muse_glimmer, muse_glimmer_nvfp4.RECIPE: muse_glimmer_nvfp4}.get(args.recipe)
+    muse_assistant = args.recipe == muse_glimmer_assistant.RECIPE
+    if (muse_recipe is not None or muse_assistant) and not (args.model / "model.safetensors.index.json").is_file():
+        raise ValueError("Muse Glimmer: --model must be the checkpoint directory with its pinned index")
     with ExitStack() as stack:
         base = stack.enter_context(SafetensorsSource(args.model))
+        muse = muse_glimmer.is_muse_glimmer(base.config)
+        if muse and muse_assistant:
+            if (components != ("dflash2",) or set(paths) != {"dflash2"}
+                    or not (paths["dflash2"] / "model.safetensors.index.json").is_file()
+                    or any((overrides, graft_paths, refreshed, args.override, args.gguf, args.mmproj, args.proposal,
+                            args.token_rank, args.screen_heads, args.ngram_out, args.ngram_reuse))):
+                raise ValueError("Muse Glimmer assistant: select --components dflash2, --model PINNED_TARGET_DIRECTORY "
+                                 "and --source dflash2=PINNED_ASSISTANT_DIRECTORY; no overrides")
+        elif muse:
+            allowed = {("text",)}
+            if muse_recipe is muse_glimmer_nvfp4:
+                allowed |= {("text", "vision"), ("text", "dflash2"), ("text", "vision", "dflash2")}
+            if muse_recipe is None or components not in allowed or set(paths) != {"dflash2"} & set(components) or any((
+                overrides, graft_paths, refreshed, args.override, args.gguf, args.mmproj, args.proposal,
+                args.token_rank, args.screen_heads, args.ngram_out, args.ngram_reuse,
+            )):
+                raise ValueError("Muse Glimmer converts its pinned BF16 text, or its ModelOpt NVFP4 text with or without "
+                                 "its vision tower and drafter (--components text,vision,dflash2 "
+                                 "--source dflash2=PINNED_ASSISTANT_DIRECTORY), with "
+                                 f"--recipe {muse_glimmer.RECIPE} or {muse_glimmer_nvfp4.RECIPE}; "
+                                 "no other source, no resource, graft, refresh, GGUF, proposal or n-gram overrides")
+            if not args.model.is_dir():
+                raise ValueError("Muse Glimmer: --model must be the complete pinned checkpoint directory")
+        elif muse_recipe is not None or muse_assistant:
+            raise ValueError(f"{args.recipe} requires its pinned Muse Glimmer 1.5 30B release")
         if inkling2_loop.is_inkling2_loop(base.config):
             # Inkling2Loop converts from its own checkpoint only (or writes a DFlash2 companion): no GGUF, graft or
             # n-gram options.
@@ -286,9 +350,36 @@ def main(argv=None):
             if components != ("dspine",) or graft_paths or args.gguf or args.mmproj or args.proposal or \
                     args.screen_heads or args.ngram_out or args.ngram_reuse or overrides:
                 raise ValueError("a DSpineDraftModel checkpoint converts with --components dspine and no other options")
+        if dspine2.is_dspine2(base.config):
+            # Tencent's Qwen4 DSpine2 drafter converts from its own checkpoint too: --components dspine2 only.
+            if components != ("dspine2",) or graft_paths or args.gguf or args.mmproj or args.proposal or \
+                    args.screen_heads or args.ngram_out or args.ngram_reuse or overrides:
+                raise ValueError("a Qwen4DSpine2DraftModel checkpoint converts with --components dspine2 and no other "
+                                 "options")
         inkling = inkling2_loop.is_inkling2_loop(base.config)
         is_qwen4 = qwen4.is_qwen4(base.config)
-        companion = "text" not in components and components != ("dspine",)
+        # Mistral 5 (a consolidated Mistral checkpoint: params.json, tekken.json) converts its text component with its
+        # MTP drafter and vision tower, the drafter's proposal head and the heads' screens, or refreshes components of
+        # an artifact so converted: no companion, GGUF, graft, n-gram or resource options.
+        model_root = Path(args.model) if Path(args.model).is_dir() else Path(args.model).parent
+        is_mistral5 = mistral5.is_mistral5(model_root)
+        if args.rebuild_heads is not None and not is_mistral5:
+            raise ValueError("--rebuild-heads requires a Mistral 5 checkpoint")
+        if is_mistral5 and ("text" not in components or not set(components) <= set(mistral5.COMPONENTS) or
+                            graft_paths or args.gguf or args.mmproj or args.ngram_out or args.ngram_reuse or
+                            overrides):
+            raise ValueError("a Mistral 5 checkpoint converts --components text[,mtp][,vision] with --proposal, "
+                             "--screen-heads, --mtp-forms, --refresh and --rebuild-component and no other options "
+                             "so far")
+        if (args.mtp_forms is not None or rebuilt is not None) and not is_mistral5:
+            raise ValueError("--mtp-forms and --rebuild-component apply to a Mistral 5 checkpoint")
+        if args.mtp_forms is not None and "mtp" not in components:
+            raise ValueError("--mtp-forms sets the forms of the mtp component, which --components must name")
+        # The MTP drafter is the head's only reader. (A ranking must be bound to tekken.json's vocabulary, as every
+        # ranking is bound to its artifact's tokenizer: proposal.py refuses the default, which counts Qwen's.)
+        if is_mistral5 and args.proposal and "mtp" not in components:
+            raise ValueError("Mistral 5's proposal head serves its MTP drafter: convert --components text,mtp")
+        companion = "text" not in components and components not in (("dspine",), ("dspine2",))
         if graft_paths and (is_qwen4 or companion or args.gguf):
             raise ValueError("--graft copies a drafter into a Qwen3.5 artifact converted from its checkpoint")
         if set(graft_paths) & (set(components) | set(paths)):
@@ -297,7 +388,7 @@ def main(argv=None):
             Graft.read(stack.enter_context(Artifact(path)), component)
             for component, path in graft_paths.items()
         ]
-        if companion and (
+        if companion and not (muse and muse_assistant) and (
             components != ("dflash2",)
             or not (is_qwen4 or inkling)
             or args.gguf
@@ -326,10 +417,39 @@ def main(argv=None):
 
             mmproj = stack.enter_context(GGUFSource(args.mmproj))
         ngram_out = None
-        if components == ("dspine",):
+        mtp_forms = None
+        if is_mistral5 and "mtp" in components:
+            mtp_forms = (mistral5.parse_mtp_forms(args.mtp_forms) if args.mtp_forms is not None else
+                         {"projections": mistral5.MTP_PROJECTIONS, "experts": mistral5.MTP_EXPERTS})
+        device = args.device or ("cpu" if muse else "cuda")
+        if muse:
+            if device != "cpu":
+                raise ValueError("Muse Glimmer is a byte-preserving CPU conversion; use --device cpu")
+            report_path = Path(str(args.out) + ".conversion.json")
+            if args.out.exists() or report_path.exists():
+                raise FileExistsError(f"conversion output already exists: {args.out} or {report_path}")
+            require_hard_links(args.out.parent)
+            if muse_assistant:
+                model, muse_provenance = muse_glimmer_assistant.build_companion(base, sources["dflash2"])
+            else:
+                muse_recipe.text_config(base.config)
+                model, base_provenance = muse_recipe.build_model(base)
+                if "vision" in components:
+                    muse_glimmer_vision.add_vision(model, base_provenance, base)
+                muse_provenance = {"base": base_provenance}
+                if "dflash2" in components:
+                    muse_provenance["dflash2"] = muse_glimmer_assistant.add_drafter(model, base, sources["dflash2"])
+        elif components == ("dspine",):
             if not dspine.is_dspine(base.config):
                 raise ValueError("--components dspine converts a DSpineDraftModel checkpoint (--model)")
             model = dspine.build_model(base)
+        elif components == ("dspine2",):
+            if not dspine2.is_dspine2(base.config):
+                raise ValueError("--components dspine2 converts a Qwen4DSpine2DraftModel checkpoint (--model)")
+            model = dspine2.build_model(base)
+        elif is_mistral5:
+            model = mistral5.build_model(base, components=components,
+                                         packed_mtp=bool(mtp_forms and mtp_forms["experts"] == mistral5.MTP_MXFP4))
         elif inkling and companion:
             model = inkling2_loop.build_dflash2_companion(base, sources["dflash2"])
         elif inkling:
@@ -410,6 +530,10 @@ def main(argv=None):
                 )
         recipe = Recipe(model)
         _function(args.recipe)(model, recipe, sources)
+        # A Mistral 5 drafter's forms are recorded whether chosen or the starting ones, so a trial variant says what it
+        # holds (the recipe assigns the starting forms; --mtp-forms replaces them).
+        if args.mtp_forms is not None:
+            mistral5.assign_mtp(model, recipe, **mtp_forms)
         if args.proposal:
             add_official_proposal(recipe, ranking=args.ranking, rows=args.proposal_rows)
         if args.token_rank:
@@ -418,8 +542,9 @@ def main(argv=None):
             add_token_rank(recipe, args.token_rank)
         if args.screen_heads:
             # After every other parameter: the copies are the artifact's last objects.
-            if not is_qwen4 or gguf_store is not None:
-                raise ValueError("--screen-heads screens a Qwen4 artifact converted from its checkpoint (not --gguf)")
+            if not (is_qwen4 or is_mistral5) or gguf_store is not None:
+                raise ValueError("--screen-heads screens a Qwen4 or Mistral 5 artifact converted from its checkpoint "
+                                 "(not --gguf)")
             add_screen_heads(recipe)
         if args.override:
             _function(args.override)(model, recipe, sources)
@@ -438,6 +563,9 @@ def main(argv=None):
             "recipe": args.recipe,
             "sources": sources.provenance(),
         }
+        if muse:
+            for name, report in muse_provenance.items():
+                provenance["sources"][name] = report  # the pinned release and its files' hashes, not where they lie here
         if overrides:
             # Overridden resources change the artifact's behaviour (a chat template, sampling presets): record which
             # file supplied each role and its content, so two builds that differ only there are distinguishable.
@@ -457,8 +585,36 @@ def main(argv=None):
             provenance["token_rank"] = args.token_rank.name
         if args.screen_heads:
             provenance["screen_heads"] = {"format": "q2_g64_fp16", "method": "grouped_mse_norm"}
+        if mtp_forms is not None:
+            provenance["mtp_forms"] = mtp_forms
+            provenance["mtp_encoding"] = mistral5.mtp_encoding(mtp_forms)
         if grafts:
             provenance["grafts"] = {graft.component: graft.provenance() for graft in grafts}
+        if rebuilt is not None or args.rebuild_heads is not None:
+            heads = args.rebuild_heads is not None
+            path = args.rebuild_heads if heads else rebuild_path
+            existing = stack.enter_context(Artifact(path))
+            updates = {}
+            if heads:
+                updates = {key: provenance[key] for key in ("ranking", "screen_heads") if key in provenance}
+            elif rebuilt == "mtp":
+                updates = {key: provenance[key] for key in ("mtp_forms", "mtp_encoding")}
+            report = rebuild_component(
+                model,
+                recipe,
+                existing,
+                args.out,
+                component=rebuilt,
+                sources=sources.provenance(),
+                device=args.device,
+                rows_per_chunk=args.rows_per_chunk,
+                max_file_bytes=args.max_file_bytes,
+                progress=progress,
+                provenance_updates=updates,
+            )
+            print(f"wrote {args.out}: {rebuilt or 'heads'} rebuilt from {path} ({len(report['rebuild']['objects'])} "
+                  f"objects: {report['rebuild']['formats']}), {report['rebuild']['seconds']:.1f}s", flush=True)
+            return
         if refreshed:
             existing = stack.enter_context(Artifact(refresh_path))
             report = refresh(
@@ -468,7 +624,7 @@ def main(argv=None):
                 args.out,
                 components=refreshed,
                 sources=sources.provenance(),
-                device=args.device,
+                device=device,
                 rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
                 progress=progress,
@@ -509,7 +665,7 @@ def main(argv=None):
             args.out,
             name=args.name,
             provenance=provenance,
-            device=args.device,
+            device=device,
             rows_per_chunk=args.rows_per_chunk,
             workers=args.workers,
             max_buffered_bytes=args.max_buffered_bytes,

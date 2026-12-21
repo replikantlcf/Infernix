@@ -34,17 +34,7 @@ std::mutex wide_mutex;
 std::vector<WideScope> recorded_wide_scopes;
 std::atomic<std::int32_t> noted_staging_slots{0};
 std::atomic<bool> noted_full_tier{false};
-std::atomic<std::uint64_t> phantom_kv_spare{0};
-std::atomic<std::uint64_t> kv_growth_retry_count{0};
 } // namespace
-
-void set_phantom_kv_spare(std::uint64_t bytes) noexcept { phantom_kv_spare.store(bytes); }
-
-std::uint64_t take_phantom_kv_spare() noexcept { return phantom_kv_spare.exchange(0); }
-
-void count_kv_growth_retry() noexcept { kv_growth_retry_count.fetch_add(1, std::memory_order_relaxed); }
-
-std::uint64_t kv_growth_retries() noexcept { return kv_growth_retry_count.load(std::memory_order_relaxed); }
 
 void note_staging(std::int32_t slots, bool full_tier) noexcept {
     noted_full_tier.store(full_tier);
@@ -877,6 +867,8 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
         if (mtp_ && lane.mtp_cells != s.frontier) { ++prefix_->counters().mtp_continuation_mismatches; }
         lane.mtp_live = mtp_;
         lane.dflash_frontier = std::min(meta.draft_frontier, s.frontier);
+        // A snapshot's ring is complete up to its draft frontier (below).
+        lane.dflash_run = std::min(3U, lane.dflash_frontier);
         // Penalty counts restart with the request; the lane's state came from the snapshot.
         CUDA_CHECK(cudaMemsetAsync(static_cast<std::int32_t*>(token_counts_.p) + index * static_cast<std::size_t>(token_domain_),
                                    0, 4ULL * token_domain_, stream));
@@ -1171,7 +1163,7 @@ prefix::PrefixCache::Capture ProgramImpl::prefix_capture_at(Lane& lane, std::uin
                         return hint.kind == pc::TapHintKind::GenerationOpener && hint.position == F;
                     });
     c.meta.mtp_accept = lane.mtp_accept;
-    c.meta.draft_frontier = std::min(lane.dflash_frontier, F);
+    c.meta.draft_frontier = !plan_.dspine2 || context_complete(lane) ? std::min(lane.dflash_frontier, F) : 0U;
     // The request's first capture supersedes the snapshot it resumed from, which then serves only
     // requests diverging before this one. Its own earlier captures stay retained: its ladder taps and
     // its system-block boundary are where edits and side calls over the history diverge (§19.3.1).

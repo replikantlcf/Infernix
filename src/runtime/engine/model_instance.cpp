@@ -51,7 +51,7 @@ using Clock = std::chrono::steady_clock;
 
 } // namespace
 
-void validate_common_engine_options(const EngineOptions& options) {
+void validate_common_engine_options(const EngineOptions& options, bool mistral5) {
     if (options.artifact_path.empty()) {
         throw std::invalid_argument("Engine artifact_path must not be empty");
     }
@@ -111,8 +111,12 @@ void validate_common_engine_options(const EngineOptions& options) {
     if (options.dynamic_ablation && options.ablate_sidecar_path.empty()) {
         throw std::invalid_argument("--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
     }
-    // The design reference and the noise twin are the lossless route's causal scoring.
-    if (options.reference && (!options.lossless || options.purpose != EnginePurpose::CausalScoring)) {
+    // Mistral 5 also pairs reference generation against causal scoring.
+    if (!mistral5 && options.kv_cache == KvCacheStorage::Fp8Blocked) {
+        throw std::invalid_argument("--kv-dtype fp8-blocked requires Mistral 5");
+    }
+    if (options.reference && (!options.lossless ||
+                              (!mistral5 && options.purpose != EnginePurpose::CausalScoring))) {
         throw std::invalid_argument("the design reference (--reference) is the lossless route's causal scoring");
     }
     if (options.lossless_noise_seed != 0 && (!options.lossless || options.purpose != EnginePurpose::CausalScoring)) {
@@ -131,6 +135,8 @@ OptionModels option_models_of(models::Architecture architecture, bool offloaded_
                                  : option_models(OptionModel::Qwen35Dense) | option_models(OptionModel::Qwen35Moe);
     case models::Architecture::Qwen4: return kQwen4Models;
     case models::Architecture::Inkling2Loop: return option_models(OptionModel::Inkling2);
+    case models::Architecture::Mistral5: return option_models(OptionModel::Mistral5);
+    case models::Architecture::MuseGlimmer: return 0; // validated by its own instance builder
     }
     return 0;
 }
@@ -162,9 +168,7 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     // The Qwen4 family's loader binds the adapter (Qwen4-35B-A3B's; it refuses Qwen3.8-Flash-Next by name).
     if (!options.lora_path.empty() && offloaded_experts) {
         throw std::invalid_argument("LoRA adapter " + options.lora_path.string() +
-                                    " is refused: this artifact is a mixture-of-experts model (its experts are "
-                                    "offloaded), and Infernix applies LoRA adapters to the dense Qwen3.5-family "
-                                    "models (the 27B), Qwen4-35B-A3B and Inkling 2 only");
+                                    " is refused on Qwen3.5 with offloaded experts");
     }
     // Qwen3.8-Flash-Next's Program reads no use_cuda_graph: its rounds replay CUDA graphs on every route but the lossless
     // one, which runs them eagerly already; a scoring Program runs no rounds. Refused rather than silently ignored.
@@ -176,9 +180,10 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     // --dynamic-ablation: Inkling 2's, the Qwen4 family's (Qwen4-35B-A3B, Qwen3.8-Flash-Next) and the dense Qwen3.5
     // Program's (Qwen3.8-27B) gate their lanes (Inkling 2's start does not run this validation).
     if (options.dynamic_ablation && architecture != models::Architecture::Inkling2Loop &&
-        architecture != models::Architecture::Qwen4 && architecture != models::Architecture::Qwen3_5) {
-        throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B "
-                                    "and Qwen3.8-Flash-Next only (docs/ablate.md)");
+        architecture != models::Architecture::Qwen4 && architecture != models::Architecture::Qwen3_5 &&
+        architecture != models::Architecture::MuseGlimmer) {
+        throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, "
+                                    "Qwen3.8-Flash-Next and Muse Glimmer 1.5 only (docs/ablate.md)");
     }
     // A loop adapter's gate would read the looped model's rows, which no sidecar's gate was fitted on.
     if (options.dynamic_ablation && architecture == models::Architecture::Qwen3_5 && !options.loop_adapter_path.empty()) {
@@ -627,7 +632,8 @@ models::qwen3_5::BundledDrafters artifact_drafters(const artifact::Reader& reade
 
 void resolve_auto_speculative_backend(EngineOptions& options, models::Architecture architecture,
                                       bool offloaded_experts, const models::qwen3_5::BundledDrafters& drafters,
-                                      const std::vector<std::filesystem::path>& dflash2_companions) {
+                                      const std::vector<std::filesystem::path>& dflash2_companions,
+                                      bool dspine2_draft_model) {
     SpeculativeOptions& speculative = options.speculative;
     if (!speculative.backend_auto || options.purpose != EnginePurpose::Generation) { return; }
     // The choice follows each drafter's --draft-tokens auto measurement; a fixed length or a cut tuned
@@ -648,7 +654,11 @@ void resolve_auto_speculative_backend(EngineOptions& options, models::Architectu
         // Inco AI's DFlash2 drafter (a companion artifact) decoded 8-26 % faster than the MTP layer on every
         // conversion measured (README "Qwen3.8-Flash-Next: DFlash2 against MTP", 2026-10-20): the --draft-model
         // drafter, else one companion found alone beside the artifact, else MTP where the artifact bundles it.
-        if (!speculative.draft_model.empty()) {
+        if (!speculative.draft_model.empty() && dspine2_draft_model) {
+            // Tencent's DSpine2 drafter (--draft-model names its artifact; never found beside the model).
+            speculative.backend = SpeculativeBackend::DSpine;
+            why                 = "the --draft-model DSpine2 drafter";
+        } else if (!speculative.draft_model.empty()) {
             speculative.backend = SpeculativeBackend::DFlash2;
             why                 = "the --draft-model drafter, Qwen3.8-Flash-Next's fastest measured";
         } else if (dflash2_companions.size() == 1) {
@@ -906,9 +916,11 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     const bool block_drafter = options.speculative.backend == SpeculativeBackend::DFlash ||
                                options.speculative.backend == SpeculativeBackend::DFlash2 ||
                                options.speculative.backend == SpeculativeBackend::DSpine;
-    // A DSpine drafter runs beside a Qwen3.5-family model (docs/maintainer/dspine.md).
-    if (options.speculative.backend == SpeculativeBackend::DSpine && qwen4) {
-        throw std::invalid_argument("--spec dspine applies to Qwen3.5-family artifacts only");
+    // A DSpine drafter runs beside a Qwen3.5-family model (docs/maintainer/dspine.md); Tencent's DSpine2 beside
+    // Qwen4-35B-A3B (docs/maintainer/dspine2.md), from its artifact (--draft-model).
+    if (options.speculative.backend == SpeculativeBackend::DSpine && qwen4 && options.speculative.draft_model.empty() &&
+        options.purpose == EnginePurpose::Generation) {
+        throw std::invalid_argument("--spec dspine on Qwen4 needs the DSpine2 drafter artifact (--draft-model FILE)");
     }
     if (options.speculative.draft_tokens_auto) {
         if (options.speculative.backend != SpeculativeBackend::Mtp && !block_drafter) {

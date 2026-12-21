@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<p align="center"><b>Fast local agents on one RTX 5090: leading Qwen models and Inkling 2 Mini, Windows first.</b></p>
+<p align="center"><b>Fast local agents on one RTX 5090: leading Qwen models, Mistral 5 Nano and Inkling 2 Mini, Windows first.</b></p>
 
 Infernix is a C++/CUDA inference engine for running agentic workloads on one NVIDIA RTX 5090. It began as a
 fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.com/Neroued) and reads NInfer's
@@ -19,7 +19,8 @@ fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.
 
 - **Made for one GPU and agentic workloads.** Built and tuned for the RTX 5090 (and the similar RTX PRO 6000
   Blackwell) to run coding and agent workloads on the leading local models: Qwen4-35B-A3B, Qwen3.8-Flash-Next
-  (its experts stream from system RAM), Qwen3.8-27B, Qwen3.6, Ornith-1.5-122B and Thinking Machines' Inkling 2 Mini.
+  (its experts stream from system RAM), Qwen3.8-27B, Qwen3.6, Ornith-1.5-122B, Mistral 5 Nano (95B, its experts in
+  system RAM too), Thinking Machines' Inkling 2 Mini and Meta's Muse Glimmer 1.5 30B.
 - **Windows first.** Native Windows builds and a release zip, measured on Windows 11 and designed around
   Windows' GPU memory rules: it can use the VRAM the per-process budget holds back (`--vram-past-budget`),
   pins experts within Windows' page-locking limit and opts out of power throttling. Linux and WSL2 are supported too.
@@ -37,7 +38,9 @@ fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.
   for expert activations, for faster vs more accurate prefill, with the launch parameters `--a16-activations`,
   `--a8-activations` and `--expert-a4-activations`. The one exception is Qwen4-35B-A3B Dense8, whose prompts take
   8-bit activation routes by default (23-28 % faster, still numerically closer to Qwen's FP8 model than SGLang, by
-  about two standard errors); its `--a16-activations` keeps the 16-bit class.
+  about two standard errors); its `--a16-activations` keeps the 16-bit class. Mistral 5 Nano's activations stay at 16
+  bits, but its large 16-bit dense matrices are converted to 8 bits while loading: `--weights exact` keeps them as
+  published ([what it costs](docs/mistral5-nano.md#quality)).
 - **Many KV-cache formats.** Rotated INT8 (recommended), K8V4, FP8, NVFP4, the 2-4-bit VQ2 and K4V2, BF16,
   and **bf16p**: BF16 packed losslessly into about 12 bits a value, so the same memory holds 1.31 times the
   tokens with exactly BF16's output.
@@ -120,6 +123,12 @@ chat, token usage by model and client, a watchdog and an Ablation page. Everythi
 infernix-serve.exe Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix.infernix --ngram-volume Qwen4-35B-A3B-NVFP4-Infernix.ngram --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto --lm-head-draft
 ```
 
+For long agent sessions that mostly send one request at a time, Tencent's
+[DSpine2 drafter](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix) decoded 9 % faster in an agentic
+replay (prompts of 25K-125K tokens), but 12-23 % slower on short prompts at one to four requests (NVFP4 Dense8): download it and put
+`--spec auto --draft-tokens auto --draft-model Qwen4-35B-A3B-DSpine2-NVFP4-Infernix.infernix` in place of
+`--spec dflash2 --draft-tokens auto --lm-head-draft`. It needs a build newer than the release windows-2026.12.15.
+
 **Qwen3.8-27B** (fits in 32 GB of VRAM):
 
 ```bat
@@ -147,6 +156,20 @@ using VRAM only while it encodes an image):
 infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --spec dspark --draft-tokens auto --lm-head-draft
 ```
 
+**Muse Glimmer 1.5 30B** (needs a build from `main` or a release after `windows-2026.12.15`; add `--vision` for images
+and video):
+
+```bat
+infernix-serve.exe Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto
+```
+
+**Mistral 5 Nano** (experts in about 46 GiB of RAM; needs a build from `main` or a release after
+`windows-2026.12.15`; add `--vision` for images):
+
+```bat
+infernix-serve.exe Mistral-5-Nano-95B-A7B-Infernix-00001-of-00002.infernix --max-context 262144 --kv-dtype int8 --spec auto
+```
+
 **Ornith-1.5-122B** (experts in about 70 GiB of RAM):
 
 ```bat
@@ -158,13 +181,14 @@ option, `--config FILE` reads them from a TOML file ([example](infernix.example.
 `--prefix-cache-file PATH` keeps the prefix cache across restarts. More:
 [recommended settings per model](docs/cli.md#recommended-settings-per-model), [serving](docs/serving.md),
 and the [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [Qwen3.8-Flash-Next](docs/qwen3_8-flash-next.md),
-[Inkling 2 Mini](docs/inkling2-mini.md) and [Qwen3.5-122B-A10B](docs/qwen3_5-122b.md) guides.
+[Inkling 2 Mini](docs/inkling2-mini.md), [Muse Glimmer 1.5](docs/muse-glimmer.md),
+[Mistral 5 Nano](docs/mistral5-nano.md) and [Qwen3.5-122B-A10B](docs/qwen3_5-122b.md) guides.
 
 ## Models
 
-Every model below runs on the latest release. Each repository's model card gives its files, requirements, quality and
-speed. To convert your own
-checkpoints: `python -m tools.convert` ([weight conversion](docs/weight-conversion.md)).
+Every model below runs on the latest release, except Muse Glimmer 1.5 and Mistral 5 Nano, which need a newer build. Each repository's
+model card gives its files, requirements, quality and speed. To convert your own checkpoints: `python -m tools.convert`
+([weight conversion](docs/weight-conversion.md)).
 
 ### Qwen4-35B-A3B
 
@@ -180,6 +204,12 @@ artifact bundles the MTP and DFlash2 drafters, the vision tower and a proposal h
 | [Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | RadixArk's NVFP4 experts bit-exact, dense projections in 8 bits: 272 tok/s plain and about 980 tok/s drafted on a word problem; holds the FP8 n-gram volume that every NVFP4 artifact uses |
 | [Qwen4-35B-A3B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | Every weight exactly as RadixArk stores it (213 and about 845 tok/s); holds the lossless BF16 P12 n-gram volume |
 | [Swift-Qwen4-35B-A3B-FP8-Infernix](https://huggingface.co/wallawalla47/Swift-Qwen4-35B-A3B-FP8-Infernix) | [ukisai/Swift-Qwen4-35B-A3B-FP8](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-FP8) | UkisAI's fine-tune that thinks in fewer tokens, bit-exact and run as the FP8 artifact (experts in RAM); smoke-tested, quality and speed not measured; carries no n-gram volume (Swift's table is Qwen's: use the FP8 artifact's) |
+
+**DSpine2 drafter** (optional, any Qwen4-35B-A3B artifact, 389 MB, for long agent sessions at one request):
+[Qwen4-35B-A3B-DSpine2-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix),
+Tencent's [DSpine2 drafter](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8) in NVFP4 (`--draft-model FILE`; without
+it the bundled DFlash2 drafter runs). In the launcher, download it on **Discover** and choose it on the model's
+**Configure** page ([measurements](docs/qwen4-35b-a3b.md#tencents-dspine2-drafter)).
 
 ### Qwen3.8-Flash-Next
 
@@ -269,6 +299,26 @@ Thinking Machines' looped model, resident in VRAM ([guide](docs/inkling2-mini.md
 [`drafter`](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix/tree/main/drafter) folder, faster than
 DSpark on short prompts and slower on long contexts and in agentic use
 ([measured](docs/inkling2-mini.md#speed-and-memory-against-dspark)).
+
+### Muse Glimmer 1.5 30B
+
+Meta's dense model, resident in VRAM ([guide](docs/muse-glimmer.md)). It needs a build from `main` of 20 December 2026
+or later, or a release after `windows-2026.12.15`.
+
+| Repository | From | Notes |
+|---|---|---|
+| **[Muse-Glimmer-1.5-30B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix)** | [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | Meta's NVFP4 weights unchanged, with the vision tower and Meta's [DFlash2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant); one file of 19.3 GB |
+
+### Mistral 5 Nano
+
+Mistral's 95B mixture of experts (NemoChonk Nano 95B-A7B Preview) with about 7B active, on one 32 GB GPU with its routed
+experts in system RAM ([guide](docs/mistral5-nano.md)): text and images, up to 1,048,576 tokens of context, and the
+model's own MTP layer as the drafter. It needs about 46 GiB of free RAM (64 GB installed) and a build from `main` of
+20 December 2026 or later, or a release after `windows-2026.12.15`.
+
+| Repository | From | Notes |
+|---|---|---|
+| **[Mistral-5-Nano-95B-A7B-Infernix](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix)** | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | Mistral's MXFP4 experts and 16-bit dense weights as published, with the vision encoder and the MTP drafter; two files of 62.9 GB in all. Mistral's licence requires a separate licence for hosted services and for companies with more than 1 billion US dollars of yearly revenue |
 
 ### Adapters and sidecars
 
@@ -652,7 +702,9 @@ Podman takes the same commands, with `--device nvidia.com/gpu=0` in place of `--
 [Launcher](docs/launcher.md), [CLI](docs/cli.md), [serving](docs/serving.md),
 [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [Qwen3.8-Flash-Next](docs/qwen3_8-flash-next.md),
 [Qwen3.5-122B-A10B](docs/qwen3_5-122b.md),
-[Inkling 2 Mini](docs/inkling2-mini.md), [LoRA adapters](docs/lora.md), [loop adapters](docs/looped-qwen.md),
+[Inkling 2 Mini](docs/inkling2-mini.md), [Muse Glimmer 1.5](docs/muse-glimmer.md),
+[Mistral 5 Nano](docs/mistral5-nano.md), [LoRA adapters](docs/lora.md),
+[loop adapters](docs/looped-qwen.md),
 [ablation sidecars](docs/ablate.md),
 [performance](docs/performance.md), [quality](docs/quality.md) and the [documentation map](docs/README.md).
 

@@ -456,6 +456,88 @@ Json flash_next_directory() {
 void test_library() {
     const std::array<std::uint8_t, 16> id{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     const std::filesystem::path entry = "Z:/models/Next-00001-of-00002.infernix";
+    {
+        auto directory = flash_next_directory();
+        directory["components"]["text"] = {{"config", {
+            {"model_type", "mistral_large5"},
+            {"params", {{"dim", 3072}, {"vocab_size", 262144}, {"max_position_embeddings", 1048576},
+                        {"hybrid_layer_pattern", "M-M*E"}, {"moe", {{"num_experts", 512}}}}}}}};
+        directory["objects"] = Json::array({{{"id", "bank"}, {"kind", "tensor"},
+                                             {"format", "mxfp4_e2m1_g32_e8m0"}, {"bytes", 3342336}}});
+        const auto nano_entry = parse_artifact_directory("Z:/models/nano.infernix", id, directory, 4096);
+        check(nano_entry.model.has_value(), "Nano recognized as text");
+        if (nano_entry.model) {
+            const auto& nano = *nano_entry.model;
+            check(nano.architecture == "MistralLarge5ForCausalLM" && nano.family == "mistral5-nano" &&
+                  nano.offloaded_experts && nano.quantization == "MXFP4" && nano.num_layers == 3 &&
+                  nano.hidden_size == 3072 && nano.num_experts == 512 && nano.vocab_size == 262144 &&
+                  nano.native_context == 1048576, "Nano nested config counts mixers and skips FFN suffixes");
+            const auto defaults = default_args(serve_table(), LibraryScan{}, nano);
+            check(supports_option(serve_table(), nano, "--cpu-rates"), "Nano saved CPU expert rates");
+            check(supports_option(serve_table(), nano, "--spec-min-p"), "Nano explicit MTP confidence gate");
+            check(supports_option(serve_table(), nano, "--logits-dtype"), "Nano BF16 logits");
+            Args routes{"--a16-activations", "--no-fast-path", "bf16-prompt-mma", "--reasoning-loop", "conclude"};
+            check(strip_unsupported_options(serve_table(), routes, nano).empty() && routes.size() == 5,
+                  "Nano route exclusions, 16-bit route and reasoning-loop guard reach its launch");
+            Args cut{"--ablate", "cut.safetensors", "--dynamic-ablation", "on"};
+            check(strip_unsupported_options(serve_table(), cut, nano).empty() && cut.size() == 4 &&
+                  supports_option(serve_table(), nano, "--lora"), "Nano steering controls");
+            ScannedAdapter peft;
+            check(!adapter_matches(nano, peft), "unidentified adapter matched Nano");
+            peft.config.base_model = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+            check(adapter_matches(nano, peft), "Nano checkpoint adapter");
+            peft.config.base_model = "local/nemochonk-nano-95b-a7b-preview-bnb-4bit";
+            check(adapter_matches(nano, peft), "repackaged Nano checkpoint");
+            peft.config.base_model = "mistralai/NemoChonk-Nano-95B-A7B-Preview2";
+            check(!adapter_matches(nano, peft), "other checkpoint matched Nano");
+            ScannedSidecar sidecar;
+            sidecar.rows = sidecar.layer_bound = 3;
+            sidecar.direction_dim = 3072;
+            check(sidecar_fits(nano, sidecar), "one direction per Nano mixer");
+            sidecar.rows = 5;
+            check(!sidecar_fits(nano, sidecar), "counted FFN suffixes as extra mixers");
+            check(!supports_option(serve_table(), nano, "--expert-a4-activations"), "Nano requires A4 permission");
+            for (const auto* policy : {"AllowA4", "AllowA8"}) {
+                directory["uses"] = Json::array({{{"parameter", "text/blocks/2/moe/experts"},
+                                                  {"input", "text/blocks/2/moe/latent_input"},
+                                                  {"activation_policy", policy}}});
+                const auto parsed = parse_artifact_directory("Z:/models/nano.infernix", id, directory, 4096);
+                check(parsed.model && supports_option(serve_table(), *parsed.model, "--expert-a4-activations") ==
+                                      (std::string_view(policy) == "AllowA4"), "Nano A4 expert activation Use");
+            }
+            for (const char* option : {"--expert-ram-mib", "--expert-ram-layout", "--expert-pin-mib", "--expert-stripe"}) {
+                check(supports_option(serve_table(), nano, option), "Nano expert tier options");
+            }
+            check(!supports_option(serve_table(), nano, "--expert-csf"), "NVFP4-only compression on Nano");
+            check(flag_value(defaults, "--spec") == "auto" && flag_value(defaults, "--kv-capacity") == "auto" &&
+                  flag_value(defaults, "--max-concurrency") == "1" && flag_value(defaults, "--kv-dtype") == "int8" &&
+                  flag_value(defaults, "--draft-tokens") == "auto" &&
+                  !has_flag(defaults, "--no-prefix-reuse") &&
+                  flag_value(defaults, "--max-context") == "262144" && !supports_context_auto(nano) &&
+                  supports_option(serve_table(), nano, "--weights"), "Nano automatic draft defaults");
+            auto plain = nano;
+            plain.has_mtp = false;
+            check(flag_value(default_args(serve_table(), LibraryScan{}, plain), "--spec") == "off",
+                  "Nano without MTP");
+            Args blocked{"--kv-dtype", "fp8-blocked", "--no-cuda-graph", "--host-context-mib", "384",
+                         "--expert-state", "off", "--prefix-cache-file", "history"};
+            check(option_support_json(serve_table(), nano).at("fp8_blocked").get<bool>() &&
+                  strip_unsupported_options(serve_table(), blocked, nano).empty(), "Nano cache options");
+            Args saved = {"--weights", "mixed8", "--vision", "--spec", "mtp", "--q8-weights"};
+            (void)strip_unsupported_options(serve_table(), saved, nano);
+            check(saved == Args{"--weights", "mixed8", "--vision", "--spec", "mtp"} &&
+                  supports_option(serve_table(), nano, "--vision-offload") &&
+                  supports_option(serve_table(), nano, "--vision-max-merged"), "Nano MTP with Pixtral");
+            auto no_vision = nano;
+            no_vision.has_vision = false;
+            (void)strip_unsupported_options(serve_table(), saved, no_vision);
+            check(saved == Args{"--weights", "mixed8", "--spec", "mtp"}, "Nano text-only artifact");
+            Args exact = {"--lossless", "--weights", "exact", "--spec", "off", "--kv-dtype", "bf16", "--vision"};
+            (void)strip_unsupported_options(serve_table(), exact, no_vision);
+            check(exact == Args{"--lossless", "--weights", "exact", "--spec", "off", "--kv-dtype", "bf16"},
+                  "Nano lossless text options retained");
+        }
+    }
     ParsedEntry parsed = parse_artifact_directory(entry, id, flash_next_directory(), 4096);
     check(parsed.model.has_value() && !parsed.drafter.has_value(), "a text component makes a model");
     if (!parsed.model) { return; }
@@ -464,6 +546,10 @@ void test_library() {
     check(model.family == "qwen3.8-flash-next" && model.architecture == "Qwen4ExpForCausalLM", "Flash-Next family");
     check(model.needs_ngram_volume && model.accepts_draft_model && model.offloaded_experts, "Flash-Next needs");
     check(model.has_proposal && model.has_vision && model.has_mtp && !model.has_dflash2, "components");
+    Args nano_only{"--kv-dtype", "fp8-blocked"};
+    (void)strip_unsupported_options(serve_table(), nano_only, model);
+    check(nano_only.empty() && !option_support_json(serve_table(), model).at("fp8_blocked").get<bool>(),
+          "Nano blocked KV on another family");
     // 1,600 NVFP4 parameters in 900 bytes outnumber 1,000 FP8 ones in more bytes; FP32 norms are not named.
     check(model.quantization == "NVFP4 + FP8", "quantization names the formats holding most parameters");
     check(model.recipe == "qwen3_8_flash_next_dense8", "recipe from provenance");
@@ -567,16 +653,60 @@ void test_library() {
         const ParsedEntry q35 = parse_artifact_directory("Z:/models/q35.infernix", id, q35_directory, 4096);
         check(q35.model && q35.model->family == "qwen4-35b-a3b" && q35.model->family_label == "Qwen4-35B-A3B" &&
                   q35.model->architecture == "Qwen4MoeForCausalLM" && model_kind(*q35.model) == ModelKind::FlashNext &&
-                  !q35.model->offloaded_experts && q35.model->needs_ngram_volume && !q35.model->accepts_draft_model &&
+                  !q35.model->offloaded_experts && q35.model->needs_ngram_volume && q35.model->accepts_draft_model &&
                   q35.model->has_dflash2 && q35.model->has_mtp,
-              "Qwen4-35B-A3B: its own family, resident experts, bundled drafters");
+              "Qwen4-35B-A3B: its own family, resident experts, bundled drafters, a DSpine2 drafter artifact");
         Json bare_directory = q35_directory;
         bare_directory["components"].erase("dflash2");
         const ParsedEntry bare = parse_artifact_directory("Z:/models/q35-bare.infernix", id, bare_directory, 4096);
         check(bare.model && !bare.model->has_dflash2 && bare.model->accepts_draft_model,
               "a Qwen4-35B-A3B artifact without its DFlash2 drafter takes a drafter artifact");
         if (q35.model) {
-            check(!supports_option(serve_table(), *q35.model, "--draft-model"), "the 35B that bundles DFlash2 takes no --draft-model");
+            check(supports_option(serve_table(), *q35.model, "--draft-model"), "the 35B takes --draft-model (DSpine2)");
+            // Tencent's DSpine2 drafter (its own config holds the target's width and vocabulary): it fits Qwen4-35B-A3B
+            // only, is offered as --spec dspine and is never a default; a DFlash2 companion fits only a 35B without
+            // its bundled DFlash2 drafter.
+            Json dspine2_directory = {
+                {"components",
+                 {{"dspine2",
+                   {{"config",
+                     {{"architectures", Json::array({"Qwen4DSpine2DraftModel"})},
+                      {"hidden_size", 2048},
+                      {"vocab_size", 248320}}}}}}},
+                {"objects", Json::array()},
+                {"files", Json::array({{{"path", nullptr}, {"payload_bytes", 389000000}}})},
+                {"metadata", {{"name", "Qwen4-35B-A3B-DSpine2-NVFP4-Infernix"}}}};
+            const std::array<std::uint8_t, 16> dspine2_id{9};
+            const ParsedEntry dspine2 =
+                parse_artifact_directory("Z:/models/drafter/dspine2.infernix", dspine2_id, dspine2_directory, 4096);
+            check(dspine2.drafter && dspine2.drafter->kind == "dspine2" && dspine2.drafter->target_hidden_size == 2048 &&
+                      dspine2.drafter->target_vocab == 248320 &&
+                      dspine2.drafter->target_architecture == std::optional<std::string>("Qwen4MoeForCausalLM"),
+                  "a DSpine2 drafter takes its target's dimensions from its own config");
+            ScannedModel q35_full = *q35.model;
+            q35_full.vocab_size   = 248320;
+            ScannedDrafter companion;
+            companion.kind = "dflash2";
+            if (dspine2.drafter) {
+                check(drafter_fits(q35_full, *dspine2.drafter), "a DSpine2 drafter fits Qwen4-35B-A3B");
+                ScannedModel other_vocab = q35_full;
+                other_vocab.vocab_size   = 151936;
+                check(!drafter_fits(other_vocab, *dspine2.drafter), "a target of another vocabulary does not take it");
+                check(!drafter_fits(q35_full, companion) && bare.model && drafter_fits(*bare.model, companion),
+                      "a DFlash2 companion fits only the 35B without its bundled DFlash2 drafter");
+                ScannedDrafter offered    = *dspine2.drafter;
+                offered.compatible_models = {q35_full.key};
+                LibraryScan offered_scan;
+                offered_scan.models.push_back(q35_full);
+                offered_scan.drafters.push_back(offered);
+                const Args offered_args = default_args(serve_table(), offered_scan, q35_full);
+                check(!has_flag(offered_args, "--draft-model") && contains(offered_args, {"--spec", "auto"}),
+                      "DSpine2 is opt-in: the 35B's defaults keep its bundled DFlash2");
+            }
+            const std::vector<std::string> q35_specs = spec_values(q35_full);
+            check(std::find(q35_specs.begin(), q35_specs.end(), "dspine") != q35_specs.end() &&
+                      std::find(q35_specs.begin(), q35_specs.end(), "dflash2") != q35_specs.end(),
+                  "the 35B offers dspine beside its bundled DFlash2");
             ScannedModel native  = *q35.model;
             native.native_context = 1048576;
             check(!supports_option(serve_table(), native, "--rope-yarn-factor"),
@@ -782,6 +912,27 @@ void test_option_support() {
               model_kind(moe_off) == ModelKind::Qwen35MoeOffloaded && model_kind(next) == ModelKind::FlashNext &&
               model_kind(inkling) == ModelKind::Inkling2 && model_kind(kind("other")) == ModelKind::Unknown,
           "the model kinds");
+    ScannedModel muse        = kind("muse_glimmer_text");
+    muse.family              = "muse-glimmer-30b";
+    muse.accepts_draft_model = true;
+    check(model_kind(muse) == ModelKind::MuseGlimmer && supports_context_auto(muse) &&
+              supports_option(serve_table(), muse, "--draft-model") && supports_option(serve_table(), muse, "--no-cuda-graph") &&
+              spec_values(muse) == std::vector<std::string>{"off", "auto", "dflash2"},
+          "Muse Glimmer takes its DFlash2 companion and an automatic context");
+    ScannedModel drafting        = muse; // the artifact that holds the drafter
+    drafting.has_dflash2         = true;
+    drafting.accepts_draft_model = false;
+    check(spec_values(drafting) == std::vector<std::string>{"off", "auto", "dflash2"} &&
+              !supports_option(serve_table(), drafting, "--draft-model") && supports_option(serve_table(), drafting, "--draft-tokens"),
+          "Muse Glimmer with its drafter in the artifact needs no companion");
+    for (const char* flag : {"--kv-dtype", "--lossless", "--lora", "--ablate", "--ngram-draft-tokens", "--dynamic-ablation", "--embedding-host",
+                             "--draft-tree-nodes", "--ngram-tree-nodes", "--ngram-archive-mib", "--logits-dtype", "--reasoning-loop"}) {
+        check(supports_option(serve_table(), muse, flag), (std::string("Muse Glimmer takes ") + flag).c_str());
+    }
+    for (const char* flag : {"--a8-activations", "--a16-activations", "--expert-ram-mib", "--preserve-thinking",
+                             "--tolerant-tool-calls", "--vision"}) {
+        check(!supports_option(serve_table(), muse, flag), (std::string("Muse Glimmer does not take ") + flag).c_str());
+    }
     // One row each of what the Engine accepts and refuses.
     const auto row = [&](const char* flag, bool d, bool m, bool o, bool f, bool i) {
         check(supports_option(serve_table(), dense, flag) == d && supports_option(serve_table(), moe, flag) == m &&
@@ -813,6 +964,7 @@ void test_option_support() {
     check(supports_option(serve_table(), q4, "--dynamic-ablation") && supports_option(serve_table(), q4_fp8, "--dynamic-ablation"),
           "option support: Qwen4-35B-A3B dynamic ablation");
     row("--q8-weights", false, false, false, false, true);
+    row("--weights", false, false, false, false, false);
     row("--kv-window-dtype", false, false, false, false, true);
     row("--expert-state", false, false, true, true, false);
     row("--cpu-rates", false, false, false, true, false);

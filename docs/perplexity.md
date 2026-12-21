@@ -5,6 +5,46 @@ It uses the artifact's tokenizer, Text model, selected Main KV representation, f
 and main output head. It is an offline evaluator, not a serving endpoint or a logits-export API.
 Only Text weights and resources are loaded; Vision and speculative components are not required.
 
+## Mistral 5 Nano
+
+The text scoring Engine reads the Tekken tokenizer and the trunk of a
+`MistralLarge5ForCausalLM` artifact. Ordinary runs use
+`--weights dense8`, all large dense matrices in 8 bits. `mixed8`, which
+`--reference` selects if you choose none, keeps the recurrent and expert
+in/out projections and the head in BF16. `exact`
+uses the stored BF16 matrices. The full routed MXFP4 banks and BF16
+embedding use 49.53 GB of pinned RAM plus staging and reserve. With
+limited RAM the Engine can fetch records from the artifact. An optional
+`--expert-stripe FILE` supplies their tails from another drive.
+Ordinary scoring uses 16-bit activations and defaults to FP32 logits.
+For comparisons `--logits-dtype bf16` rounds each head sum to BF16
+before computing the normalization and all token scores. The exact
+routes round the exact head sum directly to BF16. Exact selects stored
+weights only. For experimental lossless text scoring use
+`--lossless --kv-dtype bf16` with `--weights exact` or omit the
+weight selection. This also preserves BF16 values in the KV cache.
+The experimental `--reference` route accepts all three weight sets.
+For Nano its KV default is `fp8-blocked` (four scales per unrotated
+K/V pair). Use `--kv-dtype bf16` for the BF16 control. The ordinary
+`fp8` codec uses other scaling and rotation. The reference uses
+MXFP8 activations for checkpoint-scaled matrices
+loaded as MXFP8. Routed expert inputs default to MXFP8. Use
+`--weights mixed8 --reference-experts bf16` with `--reference` for
+the pinned Mistral fork's SM120 arithmetic. The report includes the
+resolved `reference_experts` choice for this route.
+The report's `weights` field records the selection. The offline Engine
+accepts one text window at a time, with a maximum prefill chunk of 4,096
+and a default of 128 or the context length if smaller. It uses the full
+vocabulary and does not need a proposal head. Outside lossless mode, with `prompt_hidden_states`
+the C++ scoring API returns each block's next normalized mixer input,
+using the normalized readout for the last block.
+
+```bash
+./build/apps/infernix-perplexity models/mistral5-nano.infernix \
+  --corpus eval/corpora/perplexity-1m/manifest.json \
+  --quick --kv-dtype bf16
+```
+
 ## Run the fixed corpus
 
 The repository includes `ninfer-ppl-1m-v1`, a fixed set of 16 independent UTF-8 streams covering
@@ -21,8 +61,9 @@ English reference text, English long-form text, Chinese reference text, and Infe
 The default evaluation uses a 4,096-token context and a 2,048-token stride. Use `--context` and
 `--stride` to change that protocol, or score one UTF-8 file with `--text FILE`. Each window is
 prefilled in passes of `--prefill-chunk` tokens (a multiple of 128, default 16384 with offloaded experts,
-4096 on Inkling 2 and on Qwen4-35B-A3B with resident experts, and 1024 otherwise; one window a call with `--lossless` on Qwen4), recorded in
-`report.json` as `prefill_chunk_tokens`; INT8, NVFP4, FP8 and K8V4 KV round it down to whole
+4096 on Inkling 2 and on Qwen4-35B-A3B with resident experts, up to 128 on Mistral 5,
+and 1024 otherwise; one window a call with `--lossless` on Qwen4), recorded in
+`report.json` as `prefill_chunk_tokens`. On Qwen, INT8, NVFP4, FP8 and K8V4 KV round it down to whole
 prompt-attention waves (896 tokens on Qwen3.8-27B). The pass size changes only the order of
 rounding, but on artifacts with 4-bit activations that order matters more than it seems: on the
 official Qwen3.8-27B NVFP4 artifact, chunks of 256-7168 tokens moved perplexity by -0.6 % to
@@ -36,7 +77,7 @@ configuration's declared lossy steps applied exactly (the activation quantizatio
 FP4-Local's 4-bit experts with `--expert-a4-activations`, and the `--kv-dtype` codec: `bf16` stores V as
 FP16, every other format its production codes, read exactly); it implies `--lossless`, and `report.json` records it as
 `execution.reference` ([definition](maintainer/lossless-route.md#3b-the-design-reference---reference)).
-`--lossless` (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next and Inkling 2) runs the lossless route, the quality
+`--lossless` (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next, Inkling 2 and Muse Glimmer 1.5) runs the lossless route, the quality
 reference's: every operation of the model's Hugging Face forward pass correctly rounded (Inkling 2's routed experts in
 their declared four-over-six NVFP4 and MXFP8 arithmetic), so a score depends on the window's tokens alone; one pass
 per window (give `--prefill-chunk` the context; Inkling 2 always scores a window in one pass), BF16 KV, no fast path,

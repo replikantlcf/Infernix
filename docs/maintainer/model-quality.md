@@ -61,6 +61,68 @@ finite logit `--round-logits bf16` carried past BF16's largest) and one whose lo
 llama.cpp's FP32 arithmetic loses its normalization (more than 10^-3 nats, possible only where the largest logit is
 32,768 or more in magnitude), naming the row.
 
+For Mistral 5 Nano, `infernix-certify reference` uses exact weights and BF16 KV on
+the lossless route. With `--design`, it defaults to `mixed8` weights,
+FP8-blocked KV and MXFP8 expert inputs. Use `--design --weights dense8`
+to measure the set with every large matrix in Q8. `--reference-experts bf16` selects the
+expert arithmetic used by the patched upstream run on this machine.
+`--kv-dtype bf16` selects the uncompressed control. The effective weight set
+and reference expert arithmetic are recorded in the reference identity and
+load report. `verify` restores these settings from the reference. Different
+weight or arithmetic selections cannot be joined as parts of a single
+reference. Keep the reference metadata with every arm. When pooling
+separately run Nano arms, `iqs.py` checks their reference identities
+in addition to the evaluated configuration. A prefill or decode arm can choose its own `--weights` and KV
+storage. Exact prefill comparisons use `--lossless`, plus `--design` when
+measuring the design reference. A Nano noise floor requires the full
+seeded prefill twin of the arm's unperturbed reference. Keep the same
+reference identity, weights, expert arithmetic, KV, logits and prefill
+signature on the twin. The evaluated route can differ from that reference.
+Thinned and per-unit runs diagnose sources of drift and cannot set budgets.
+
+For the Nano IQS plan use a `mistral5` entry in `LOCAL.json` with
+`path` set to the text and MTP artifact. The `--only` keys
+`mistral5`, `mistral5-exact` and `mistral5-q8` select the mixed8,
+exact and dense8 weights. They share the original lossless
+capture and replay. Mixed8 and dense8 use separate BF16 KV design
+references with MXFP8 expert inputs. The mixed8 configuration also
+measures the blocked codec against that same design on BF16 KV, then
+judges native blocked and INT8 runs against blocked serving arithmetic
+and its full twin. This INT8 comparison includes the change of codec.
+The planner has no exact INT8 Nano reference.
+
+`python -m tools.quality.certify plan --artifacts LOCAL.json --build
+BUILD --store STORE --out RUN --only mistral5 --mode release
+--reference-windows 8` divides each main reference and twin into
+eight-window invocations. Every invocation has its own range in the
+filename. The smaller parts cover the same documents and keep the
+same scored mask. This option does not bound whole candidate arms
+or acquire a GPU reservation. A plan alone cannot qualify the model.
+The independent whole-capture G1 comparison is required.
+
+Nano decode arms with `--spec mtp` use the Engine's automatic head
+selection. Specify `--lm-head-draft` for a stored shortlist or
+`--no-lm-head-draft` for the full-head control. Check
+`effective_draft_head`, `draft_head_screen` and the speculative counters.
+An observed singleton constraint verifies real proposals against the
+known next token and records the original distribution for the committed
+prefix. Other masks can still force ordinary decode. A trace with no
+speculative rounds cannot qualify verification. Acceptance on a fixed
+history does not measure the acceptance rate in free generation.
+
+For a KV design disclosure, `fp8-blocked` uses the same 8-bit ceilings
+as `fp8`. Isolate KV changes by keeping the weight set and activation
+arithmetic fixed across the two sides of that comparison.
+
+Nano renders IQS chat windows with its native encoder. The corpus's
+thinking-off requests use low effort because the checkpoint has no
+off mode. For histories without call IDs, the evaluator assigns
+non-rendered IDs in call and result order. The surplus tool messages
+in IQS-1 `tools-5` have no corresponding calls. For Nano the evaluator
+ends the input at the preceding assistant and requires that this
+prefix already covers all 4,096 requested positions. It never pads
+the window. Pair references by their rendered token fingerprints.
+
 Perplexity scoring runs prefill only; decode kernels, speculative verification and n-gram drafting
 need the decode tools. The generator uses only Engine API that NInfer also has, so the
 same source builds in an NInfer checkout for a like-for-like comparison.
@@ -463,6 +525,16 @@ and residual draws verified by UniVer, arXiv 2605.04543; `gumbel-sampling`: samp
 Gumbel-max, their drafts verified by equality under the same keys) is decided by its distribution test
 (`iqs_e2e.py specdist`); it is registered on every configuration whose drafter it runs on.
 
+For Mistral 5, `certify.py` passes `--mistral5` to `iqs_e2e.py`.
+Chat requires reasoning. Identity and the four-token distribution check use low effort.
+Each category in the latter is the ordered pair of reasoning and answer text, including
+empty channels. Long generation retains the model's thinking default. The task check
+uses low effort with a thinking budget of 256 for GSM8K and one for MMLU, within
+the existing 400 and eight generated tokens respectively. Only answer text is scored.
+Both arms receive identical request settings apart from the independent seeds in
+the distribution check. A default run with greedy proposals cannot qualify sampled
+proposals. Run the candidate on the speculative arm and give both arms the same target sampler.
+
 **A failing path** (owner, 2026-10-20): a certification that fails a registered path removes it from
 that configuration; a candidate that fails is not registered there. Either way the next more precise
 variant of the path that keeps most of its speed (more residual terms, a narrower width range, the
@@ -568,11 +640,15 @@ NVFP4 27B under `--a16-activations` but none of its paths or drafting constants,
 | Qwen3.8-Flash-Next: `screened-lm-head`, `f16-accumulate-prefill` | greedy decode and verification rounds of at most 16 columns through the LM head's 2-bit screen (artifacts with `--screen-heads`); FP8 and MXFP8 dense prefill calls of 256+ columns | NVIDIA FP4-Local (MXFP8 dense, 16-bit experts), INT8 KV, by the owner's decision (2026-10-25) ahead of their gates: `screened-lm-head` plain decode +7.5 %, MTP 3 +3.7 % (4 of 4 blocks); `f16-accumulate-prefill` pp32768 +5.3 % (3 of 3), pp4096 neutral. FP4-Local with `--expert-a4-activations` (4-bit experts, the same head and dense kernels) since 2026-11-02, where measured faster on INT8 KV: `screened-lm-head` plain decode +6.6 % (2 of 2), the struct fixture with DFlash2 +2.3 % (3 of 3, the same text and rounds); `f16-accumulate-prefill` pp32768 +5.7 % (2 of 2), pp1024 and pp4096 within their spread. NVIDIA's NVFP4-QAD Dense8 shares that configuration with an 8-bit head and its screen: `screened-lm-head` measured faster there on 2026-11-18 (INT8 KV, pp2048 + tg128, 2 × on-off-off-on): plain decode +1.43 %, DFlash2 +1.46 %, prefill level; on one synthetic prompt of `infernix_qwen4_decide_real_test` its greedy step took a token 0.1 nats below the exact head's best. NVIDIA's NVFP4 Dense8 (Q8 dense, 4-bit expert activations), whose row-split q8_g32_fp16 head is stored without a screen, gets one fitted at load (`ops::screened_head_fit`, from the stored 8-bit head) where `screened-lm-head` runs, and the path since 2026-12-14, measured faster against the exact head on 2026-12-14 (RTX 5090, INT8 KV, `decode_quality_gen` 16 x (512 + 256) greedy, two rounds in reversed order, decode-phase seconds): plain one lane -1.1 % and -0.8 %, DFlash2 one lane -1.7 % and -0.1 %, two lanes -3.6 % and -3.0 %, with the screen's 178.8 MB taken from the expert cache; its greedy ids differ from the exact head's in 4 (plain) to 14 (DFlash2) of 16 segments, as the stored screen's do on NVFP4-QAD Dense8 (5 of 16) and as the exact head's own plain and DFlash2 routes do (15-16 of 16), and judged against the lossless route the mean regret moved 0.053 -> 0.062 plain, 0.087 -> 0.083 and 0.066 -> 0.037 with DFlash2 (NVFP4-QAD Dense8's stored screen: 0.0286 -> 0.0290 plain). `f16-accumulate-prefill` on NVIDIA's NVFP4-QAD Dense8 ("MXFP8 dense, 4-bit expert activations, int8 KV": its 96 MXFP8 dense tensors; its 208 Q8 tensors keep their exact route), certified 2026-11-26 (`tools/quality/certify.py`'s steps for that one artifact, iqs-1 main set, 64 windows, 226,061 scored positions, INT8 KV against the INT8 design reference and its noise twin): every bound within 55-60 % of its budget (C1 mean KL 0.0447 / 0.0795, C2 flips 9.11 / 15.39 %, C3 1.64 / 2.88, C4 0.0268 / 0.0484), and its paired increment over the route without it at or below zero on every statistic (mean KL −0.00013, bound +0.00038 against 0.25 × the floor's 0.0099); timed faster (RTX 5090, CUDA runtime 13.5, `infernix_bench` INT8 KV, A A B B A A B with the first run discarded): pp32768 +5.6 % (13,014 against 12,322 tok/s, every run ahead), pp4096 no resolved difference. Both configurations with FP8, NVFP4, K8V4, VQ2 and K4V2 KV by the owner's decision (2026-11-01: a path registered on INT8 KV runs on every format below its precision; neither path reads the KV cache); not recipe C (no gain beyond spread); Dense8's Q8 route was removed (2026-10-28: pp32768 0.984x, pp65536 0.981x) |
 | Inkling 2: `prompt-int8-scores` | prompt calls over INT8 KV, the full-attention visits: the scores' dots on int8 tensor cores over the pool's own key codes, each row's query quantized to int8 per 64 values (`inkling2/attention_prompt.cu`); deterministic and request-invariant | Inkling 2's default route with `--kv-dtype int8` (not A16, A8 or `--q8-weights`), by the owner's decision (2026-12-02) on the quality below; `--reproducible` and `--no-fast-path prompt-int8-scores` leave it out, and `--fast-path prompt-int8-scores` runs it on the other INT8 KV routes. INT8 KV only. Op test (FP64 oracle over the quantized q and the exact code x scale keys): worst 0.596 of the bound (the default kernel 0.580), chunked and repeated calls bit for bit. Speed (forward test, ABBA): 4,096 columns -0.63 %, 3,968 after 32,768 positions 264.1 → 245.7 ms (-7.0 %). Quality (paired, against the INT8 default): 611 chunks mean KLD -1.3e-4 [-3.6e-4, +7.3e-5], perplexity -0.002 [-0.009, +0.005]; 249 windows of 32,768 tokens perplexity +0.015 % [-0.034, +0.065] (a moving-block bootstrap of 5 windows) |
 | Inkling 2: `expert-a4-residual-3` | prompt calls on the NVFP4 layers' routed experts under `--a16-activations`: each column's BF16 x and h as three NVFP4 terms (each holding what the ones before it left, with the row's own amax scale: request-invariant) on the FP4 tensor cores, one FP32 chain over the terms' K64 steps (`w4a4_sparse_moe/wide.cu` block_terms; schedules by call width: narrow terms up to 128 columns, the residual schedule to 511, 64-column warp tiles to 1,023, the 128 × 192 tall tiles from 1,024, the same bits); the MXFP8 layers keep W8A16 | Inkling 2's `--a16-activations` route (not `--a8-activations`, `--q8-weights`, `--lossless` or `--reference`), by the owner's decision (2026-12-08: about the 16-bit route's quality and faster), in place of the BF16 tensor-core prompt experts; `--reproducible` and `--no-fast-path expert-a4-residual-3` leave it out. Op test `test_w4a4_terms.inl` (FP64 over the represented rows; plane rows equal to the encoder's definition bit for bit; a column alone equals the column in 300- to 4,096-column calls, every schedule). Quality (certify, 611 chunks, BF16 KV and logits, against the lossless reference): mean KLD 0.010237 against the BF16 inputs' 0.010377, paired −0.000139 [−0.000226, −0.000058]; perplexity and top-1 agreement not distinguishable; against the default 4-bit prompts −0.00347 [−0.00366, −0.00329], top-1 +0.70 points. Speed (forward test, INT8 KV, call ms, mean of 2 runs, RTX 5090): 1,024 columns 84.3 → 67.8 (-19.6 %), 4,096 275.8 → 215.8 (-21.8 %), 4,096 after 32,768 positions 370.3 → 307.0 (-17.1 %); the default 4-bit prompts 53.1 / 168.4 / 263.2 |
+| Muse Glimmer 1.5: `prompt-a4-residual` | prompt calls' two attention projections (Q, K, V and gate; output): each column's BF16 activations as two NVFP4 terms, the second holding what the first left, with the column's own power-of-two scale, on the FP4 tensor cores at every width (`ops/linear/nvfp4/nvfp4_column_terms.cuh`; above 128 columns the TMA GEMM of `nvfp4_column_terms_tma.cu`, the same bits); decoding, and a paused request's generated tokens when they are recomputed, keep the 16-bit activations. Deterministic, and independent of prompt chunks and groups; a token the prefix cache holds from an earlier answer has the decode route's bits, so not request-invariant | Muse Glimmer 1.5's default route; `--reproducible` and `--no-fast-path prompt-a4-residual` leave it out. Op test `infernix_linear_nvfp4_muse_test` (FP64 over the represented activations; a column alone equals the column in wider calls). The rule, written before the run: two terms if perplexity is within 0.2 % of the 16-bit route's overall and 1 % in every domain, else three, else neither. `infernix-perplexity --quick`, 63 windows of 4,096 tokens, 250,718 scored tokens, BF16 KV, RTX 5090, 2026-12-19: two terms 4.8248 against 4.8226 (+0.05 %); by domain English reference +0.18 %, long-form English +0.06 %, Chinese -0.24 %, code +0.21 %; mean KL from the 16-bit route 0.0312, top-1 agreement 0.935. Three terms: +0.09 %, KL 0.0308, so the third term buys nothing. Against the BF16 checkpoint (224 positions) the routes cannot be told apart: median KL 0.0105 with two terms and 0.0112 with 16 bits, mean 0.0876 and 0.0637, the means set by a few outlier rows. Speed when adopted, time to first token in 2,048-token calls: 4,096 tokens 408.9 → 285.8 ms, 32,768 tokens 4,010 → 2,987 ms. Against `--lossless` (7,253 tokens): perplexity 7.6104 against 7.5076, mean KL 0.0174 (the 16-bit route: 7.6460, 0.0176). Drafting (24 texts a length): 359, 315 and 264 tok/s at 256, 4,096 and 32,768 tokens against 356, 320 and 272 after 16-bit prompts (paired: -1.4 %, 95 % interval -8.1 to +5.9 %). Approved by the owner as a default, 2026-12-20 |
+| Muse Glimmer 1.5: `prompt-int8-scores` and `prompt-pv8` | prompt calls' global-layer attention over INT8 KV (`muse_glimmer/execution/target_attention_mma.cu`), each selectable alone. `prompt-int8-scores`: the scores' dots on int8 tensor cores over the pool's own key codes, each row's query quantized to int8 per 64 values. `prompt-pv8`: a 64-key unit's probabilities times a 64-value group's value scales as uint8 codes against the row's largest, their products with the value codes exact in INT32. Decoding, and a paused request's generated tokens when they are recomputed, keep the BF16 scores and FP16 products. Deterministic, and a row's bits depend on its position, query and keys alone, so independent of prompt chunks and groups; not request-invariant, as `prompt-a4-residual` | Muse Glimmer 1.5's default route (`--kv-dtype int8`, the model's default); `--reproducible` and `--no-fast-path` leave them out. INT8 KV only. Op test `infernix_muse_glimmer_target_attention_mma_test` (FP64 oracle): the scores over the quantized query and the exact code × scale keys meet the BF16 kernel's criterion (relative L2 at most 1.7e-3); the value products do not (2.1e-3, worst output 0.85 % of the largest), and have a criterion of their own, set after that failure: relative L2 4.0e-3 and 1 % of the largest output, where the repository's criterion for INT8 attention allows 2.0e-2 and 4 %. The rule, written before the run: perplexity at most 0.2 % above the INT8 route without them overall and 1 % in each domain, and the first token after 32,768 tokens at least 2 % sooner. `infernix-perplexity --quick`, 250,718 tokens, RTX 5090, 2026-12-20: windows of 4,096 tokens 4.8273 against 4.8288 (-0.03 %; the scores alone 4.8264, the products alone 4.8217), of 32,768 tokens 4.2997 against 4.2958 (+0.09 %; by domain Chinese +0.14 %, English reference +0.11 %, long-form English +0.07 %, code +0.04 %); mean KL from that route 0.0311 and 0.0259, top-1 agreement 0.935 and 0.941. Speed, time to first token: 4,096 tokens 281.2 → 279.6 ms, 32,768 tokens 2,856 → 2,663 ms (the scores alone 2,715, the products alone 2,773), 131,072 tokens 18,723 → 15,420 ms (one run each). Approved by the owner as a default, 2026-12-20 |
 | Inkling 2: `prompt-pv16` | prompt calls: each 64-key unit's P V accumulates in FP16 before it joins the row's FP32 sum, in every pool's instance (a sliding visit's too); deterministic and request-invariant. Range: a unit's partial sums up to 64 terms with p ≤ 1, so a V element above about 1,000 in magnitude (64 × 1,024 reaches FP16's 65,504) under a flat unit can overflow and make the row non-finite; nothing guards it (the measured models' V stays far below; opt-in only) | Registered nowhere: opt-in only by the owner's decision (2026-12-01). Op test: within its bound (2^-9 of the largest \|v\| more). Speed: 4,096 columns -1.6 %, 3,968 after 32,768 positions 264.2 → 250.1 ms (-5.3 %). Quality alone: 249 windows of 32,768 tokens perplexity +0.061 % [+0.015, +0.113] (resolved); 611 chunks no detectable change. With `prompt-int8-scores`: 264.4 → 231.2 ms (-12.6 %), perplexity +0.026 % [-0.023, +0.078], 611 chunks perplexity -0.0085 [-0.0156, -0.0015] |
 | Qwen3.5: `prefill-groups` | prompts admitted together prefill their passes in one call: each lane's mixer on its own columns, one MLP over the group's columns, whose dense kernels go by the call's width (`ops/linear.h`), and one head over the finishing lanes (engine architecture, "Prefill groups"); text prompts of resident models, no MTP | Registered nowhere: a `--fast-path prefill-groups` candidate. Its line, written before the A/B: register a model's configuration only if every grouped run grouped and the whole workload's time fell in every cell-round (`infernix_bench -pg 32,128;200,128 -r 4`, INT8 KV, 2 and 4 requests, plain and the shipped drafter, two ABBA rounds, RTX 5090, 2026-11-29). NVFP4-QAD 27B: 6 of 8 (plain −1.2 to −2.6 %, DFlash2 at 4 requests −6.3 and −6.7 %, at 2 requests +1.1 and +1.4 %). 35B-A3B: its `--spec auto` drafter is MTP, which groups do not take, so its DFlash ran instead: 7 of 8 (plain −2.6 to −7.1 %, DFlash at 4 requests −5.1 and −5.3 %, at 2 requests +0.1 and −0.0 %). The mean time to first token fell 25 to 44 % in every cell. `infernix_qwen3_5_prefill_group_real_test` (NVFP4-QAD 27B): grouped readouts within 0.08 of the ungrouped runs', every next turn resuming as they do |
 | Qwen3.8-Flash-Next: `prefill-groups` | prompts admitted together prefill their last units in one call where the call's routed-expert jobs take their kernels by their entry counts (W4A4 experts past 8 entries; Flash-Next design §19.3.57): an expert's job then holds every grouped prompt's entries | NVIDIA's NVFP4-QAD Dense8 (MXFP8 dense, 4-bit expert activations; FP4-Local with `--expert-a4-activations` shares it), by the owner's decision (2026-11-29) ahead of its gate, where measured faster by the whole workload's time (`infernix_bench -pg 32,128;200,128`, 2 and 4 requests, plain and DFlash2, two ABBA rounds, RTX 5090): the makespan lower in 16 of 16 cell-rounds on BF16 KV (−2.4 to −8.2 %) and on INT8 KV (−1.8 to −7.6 %); prefill-only bursts finish sooner for their last prompt (−12 to −58 %) while the mean first token rises (+3 to +17 % in five of eight BF16 cells). FP8, NVFP4, K8V4, VQ2 and K4V2 KV by the owner's rule of 2026-11-01. With the path forced on that artifact, eight grouped prompts' readouts, replies and next-turn resumes equalled their alone runs (`infernix_qwen4_prefill_group_real_test`). Not NVIDIA Dense8 (Q8 dense), recipe A or the `expert-a4-residual` configurations (not timed) |
 | Qwen3.8-Flash-Next: `ggml-bf16-prefill` | GGUF dense projections in prefill calls of 32+ columns, GGUF expert calls of 512+ columns (the stage-decode tiles since 2026-10-28; the planes from 14,336 columns before, which the gates measured) | IQ3_S, every format (BF16 KV since 2026-10-20, against the precise reference; below) |
 | `gdn-f16-accumulate` | chunked GDN calls (16+ tokens) of every Qwen3.5-family and Flash-Next artifact | NVFP4 27B, groupwise 27B, FP8, IQ3_S and the NVFP4 27B under `--a16-activations` or `--a8-activations` (2026-11-19, below), every format (FP8 with BF16 KV by its prefill gate against the precise reference, 2026-10-21; IQ3_S with BF16 since 2026-10-20, below); not the 35B-A3B, Dense8 or FP4-Local (no gain beyond spread, below; recipe C and recipe A are timed in the 2026-10-20 queue; FP4-Local re-timed against the compensated arithmetic on 2026-11-09 and kept off by the owner's decision, below) |
+| `mxfp4-bf16-prompt`, `bf16-prompt-mma`, `q8-dual-int8` | Mistral 5 Nano: prompts and scoring, never decode or verification | Every weight set (`exact` has no Q8 matrix for `q8-dual-int8`), INT8 KV, 16-bit activations (`runtime/engine/mistral5_instance.cpp`, since 2026-12-20). Qualified together on `mixed8` against Mistral's 8-bit reference setup and the exact model. Without `q8-dual-int8` two of the limits are missed against the exact model ([design](mistral5_nano-design.md) §16.1). On `dense8`, where the GDP input takes `q8-dual-int8` too, the change from no paths against the exact model is flips +.16 points (limit +.15, missed by .01), clipped KL +1.5 % and seven-window KL -3.3 %. Enabled there because the owner chose the set and its prompts at 4K and 16K are 5 % and 0.3 % faster than `mixed8`'s (§8) |
+| Mistral 5 Nano: `screened-lm-head` | decode and verification rounds of at most 16 columns through the LM head's 2-bit screen at 3,072 (artifacts with `--screen-heads`) | Every weight set, INT8 KV, 16-bit activations, generation with one lane, since 2026-12-20. Greedy ids identical to the full head's over 16 x (512 + 256) tokens with three drafts, plain and with four lanes. Greedy wall time -2.7 to -3.2 %, -6.7 % and +0.5 %. A sampled request whose min-p bounds the tokens it can draw takes the screen too: the kernel scores every row inside that bound with the full head, and computes the whole head for a column with more than 256 such rows. 0 of 32 replies changed on each set, decode +8.3 % ([design](mistral5_nano-design.md) §16.4) |
 
 **`sampled-mtp-drafts`: drafts drawn from the draft head's top four tokens (Flash-Next, qualified
 2026-10-17).** It changes no logit: a sampled request's drafts are drawn from the head's four most
@@ -1922,6 +1998,37 @@ prompts' texts are not compared). The default route's settings were re-timed the
 A change to exact-route bits (6.1) is recorded here with its gate, and so is the acceptance of a
 reference ([lossless route](lossless-route.md)).
 
+**Mistral 5 Nano BF16 prompt arithmetic (2026-12-19, default since
+2026-12-20).** `--reproducible` or `--no-fast-path` gives the arm
+without it.
+GDP input, gates and output and latent down and up use BF16 tensor
+cores at every prompt width in generation and scoring. The weights
+and BF16 output boundaries stay fixed. Each output is one FP32 chain
+over K whatever the width, so chunking does not change a result.
+Replayed output tokens keep decode's kernels. `mxfp4-bf16-prompt` is
+the same for the routed experts (exact weights, BF16 inputs, one FP32
+chain, BF16 outputs). `q8-dual-int8` runs the wide Q8 attention and FFN
+matrices on two int8 limbs per activation, as Qwen4-35B-A3B does.
+The prefill signature distinguishes the routes. All three are unavailable under
+`--reproducible` and `--lossless`. They are registered with INT8 KV and A16
+activations only, `q8-dual-int8` where the weight set has Q8 matrices. Criteria and results are in the
+[design](mistral5_nano-design.md), §16.1.
+
+**Mistral 5 Nano Q8 GDP parent (2026-12-18, experimental).** The
+BF16-output 18432 × 3072 column-invariant projection, packed or split,
+now rounds decoded weights to BF16 for tensor cores and sums four fixed
+K partitions in FP32. This changes reproducible bits across builds. The
+lossless route uses a separate projection. The independent projection and
+GDP oracles passed on RTX 5090, as did solitary vs grouped columns, public
+split prefill, replay, plain vs drafted draws and eight-lane pressure.
+At 4096 prompt tokens, throughput rose 14–23% over SIMT. On the repeated
+128-token prompt, median plain decode fell 0.2% and K1 rose 1.0%.
+On 3404 scored targets with BF16 KV, PPL rose 7.72653 to 7.72773.
+Mean top-256 KL against lossless and the serving reference decreased by
+0.000066 and 0.000037, while top-1 agreement fell 0.47 and 0.24 percentage
+points. The [design](mistral5_nano-design.md#93-gdp-parent-projection-conv-and-output)
+describes the projection. This pilot leaves corpus qualification open.
+
 **Qwen3.8-Flash-Next precise reference (accepted 2026-10-20; the gate reference since, by the
 owner's decision).** Its three checks:
 1. *More precise:* on the official FP8 import's blocks, with identical inputs, the mean relative
@@ -2095,8 +2202,11 @@ fast paths found none that carried it (those that kept the tokens left it at 0.1
 the decoded text cannot be compared). Four chunked-GDN precision variants (the prediction's low term FP32-accumulated
 or carried each step, the readout FP16-accumulated, a three-term FP16 ceiling at +40 % / +56 % of the Op) changed
 the decoded text too, so the old statistic could not rank them, and the Op's FP64 oracle saw no difference; none was
-kept. The test now checks what it was written for (a stale state: 3.99): the resumed continuation's mean |error|
-against the exact model is within max(1.5 x, 0.05) of the cold continuation's. It no longer reacts to the chunked
+kept. The test now checks what it was written for (a stale state: 3.99): the resumed continuations' mean |error|
+against the exact model is within max(2 x, 0.05) of the cold continuations', over eight prompts since 2026-12-20 (one
+prompt and 1.5 x before, which failed 3 of 32 healthy probes on Qwen4-35B-A3B Dense8 with the experts in VRAM and 10 of
+32 in RAM). With 64 generated tokens missing from every resumed state it reads 4.3 x and fails; with them missing on one
+prompt of the eight it reads 1.2 x and passes. It no longer reacts to the chunked
 prefill's precision, which the old form caught on 2026-12-08 (above); the n-gram tree limits, which tripped on the
 same regression, and the Op oracle still gate it, and the test prints both distances from the exact model.
 
@@ -2112,8 +2222,9 @@ against 303.6 / 490.2 / 1,115.3 (RTX 5090); Dense8, INT8 KV, 16 x (512 + 256): p
 against the stored references and the golden reproducible hashes have not been run for it (owed with the postponed
 quality runs).
 
-**Qwen4-35B-A3B BF16 prompt experts (2026-12-05).** The reproducible route's prompt class (and `--a16-activations`'
-prompts until 2026-12-12, with `--no-fast-path expert-a4-residual-3` since) runs the routed and shared experts of every prefill call on BF16 tensor cores (`WideA16::kBf16`,
+**Qwen4-35B-A3B BF16 prompt experts (2026-12-05; off the reproducible route since 2026-12-20, next paragraph).** The
+reproducible route's prompt class until then (and `--a16-activations`' prompts until 2026-12-12, with
+`--no-fast-path expert-a4-residual-3` since) runs the routed and shared experts of every prefill call on BF16 tensor cores (`WideA16::kBf16`,
 `ops/offloaded_sparse_moe/cuda/wide_expert_b16.cu`; qwen4_35b_a3b-design.md §9.4) in place of the exact integer
 limbs: x and h as stored, each weight exactly c · S in BF16, one FP32 chain per output over K's 16-element blocks in
 order, y = bf16(acc · 2^10 · α). Every job of a prompt call takes it, whatever its column count, so the route stays
@@ -2131,6 +2242,18 @@ experts in frames, 256 experts top 8, indicative): 4,096 columns 2,334-2,346 →
 auto, `--a16-activations`, two runs each, untimed GPU) pp4096 15,935-15,949 → 18,841-18,853 tok/s, pp16384
 15,749-15,763 → 18,364-18,367; `--reproducible` (no drafter) pp4096 18,951 tok/s, the BF16 route's rate. The model-level arms (prefill and decode against the lossless
 reference, the golden reproducible hashes) are owed.
+
+**Qwen4-35B-A3B exact prompt experts under `--reproducible` (2026-12-20, a change of that route's bits on the NVFP4
+artifacts).** Resident experts' prefill calls run the exact integer limbs again, as offloaded ones always did, so a start
+that falls back to experts in RAM gives the same output. Every kernel is one already qualified (the exact W4A16 narrow and
+wide routes, one arithmetic at every width). The default and `--lossless` routes are unchanged.
+`infernix_qwen4_expert_placement_real_test` (NVIDIA Dense8 and bit-exact, INT8 KV, DFlash2, 2026-12-20): 256
+log-probabilities after prompts of 40, 700, 4,096, 4,396 and 9,000 tokens are bit-identical with the experts in VRAM and
+in RAM, each on its default prefill chunk, and two chat prompts' 160 greedy ids equal, alone and together; on the code
+before, every comparison of the two placements differed (the ids from tokens 28 and 27). The price is prompt speed
+(`infernix_bench --reproducible`, Dense8, INT8 KV, no drafter, RTX 5090, old/new/new/old, three repetitions an arm):
+pp4096 22,756-22,757 → 18,527-18,535 tok/s (−18.6 %), pp16384 22,450-22,459 → 17,989-18,025 (−19.8 %). The workspace
+is unchanged. Its distance from the lossless reference was not measured again.
 
 **Qwen4-35B-A3B hyper-connection prefill route (2026-12-05, a speed and precision change of both 35B artifacts'
 default and reproducible bits).** Past 96 columns the mixers keep their private intermediates in FP32 (f, z, u; the

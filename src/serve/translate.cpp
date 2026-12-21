@@ -57,13 +57,14 @@ infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
         invalid_sampling("temperature must be 0 (greedy) or at least 1.4e-45, the smallest the sampler represents",
                          "temperature");
     }
+    const int top_k_limit = product::launch_model_limits(server.artifact_architecture).maximum_top_k();
     infernix::SamplingOverrides sampling = server.sampling_overrides;
     if (request.temperature) { sampling.temperature = static_cast<float>(*request.temperature); }
     if (request.top_p) { sampling.top_p = static_cast<float>(*request.top_p); }
     if (request.min_p) { sampling.min_p = static_cast<float>(*request.min_p); }
     if (request.top_k) {
         // -1 is the "no limit" spelling of vLLM, SGLang and Transformers: the Engine's 0.
-        sampling.top_k = static_cast<std::int32_t>(*request.top_k == -1 ? 0 : std::min(*request.top_k, kMaximumTopK));
+        sampling.top_k = static_cast<std::int32_t>(*request.top_k == -1 ? 0 : std::min(*request.top_k, top_k_limit));
     }
     if (request.presence_penalty) {
         sampling.presence_penalty = static_cast<float>(*request.presence_penalty);
@@ -92,7 +93,7 @@ infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
     if (sampling.top_p && (*sampling.top_p < 0.0F || *sampling.top_p > 1.0F)) {
         invalid_sampling("top_p must be in [0,1]", "top_p");
     }
-    if (sampling.top_k && (*sampling.top_k < 0 || *sampling.top_k > kMaximumTopK)) {
+    if (sampling.top_k && (*sampling.top_k < 0 || *sampling.top_k > top_k_limit)) {
         invalid_sampling("top_k must be nonnegative, or -1 for no limit", "top_k");
     }
     if (sampling.min_p && (*sampling.min_p < 0.0F || *sampling.min_p > 1.0F)) {
@@ -372,6 +373,10 @@ infernix::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.open_tool_names           = request.open_tool_names;
     input.options.declared_parameter_names  = semantics.declared_parameter_names;
     input.options.open_answer               = request.open_answer;
+    if (request.constraint && (request.constraint->kind == infernix::OutputConstraintKind::JsonObject ||
+                               request.constraint->kind == infernix::OutputConstraintKind::JsonSchema)) {
+        input.options.response_format = request.constraint; // a prompt that states the format (Mistral 5)
+    }
     // Listed tools render in the prompt's tool section in request order; deferred ones only join
     // the output contract, so declaring one never changes the prompt. So do a conversation's later changes to a
     // listed tool (withdrawn_tool_names, and a redefinition among the deferred declarations).

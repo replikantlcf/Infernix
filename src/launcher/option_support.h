@@ -31,11 +31,13 @@ enum class ModelKind {
     FlashNext,          // the Qwen4 implementation: qwen4_exp_text (Qwen3.8-Flash-Next, offloaded experts) and
                         // qwen4_moe_text (Qwen4-35B-A3B, resident experts)
     Inkling2,           // inkling2_loop_text
+    Mistral5,           // mistral_large5
+    MuseGlimmer,        // muse_glimmer_text
     Unknown,
 };
 
 [[nodiscard]] ModelKind model_kind(const ScannedModel& model);
-// The option table's name of this model's kind ("qwen35-dense", ..., "inkling2"); empty for an unknown type.
+// The option table's name of this model's kind ("qwen35-dense", ..., "muse-glimmer"); empty for an unknown type.
 [[nodiscard]] std::string_view option_model_name(const ScannedModel& model);
 
 // Whether this model takes the option at all (its kind, by `table`, and what the artifact holds: vision, a proposal
@@ -53,12 +55,12 @@ enum class ModelKind {
 // keeps_experts_offloaded) share the VRAM the KV pool would take, so infernix-serve refuses it there.
 [[nodiscard]] bool supports_context_auto(const ScannedModel& model, const Args& args = {});
 
-// Removes every option this model does not take, and a --spec or --max-context value it refuses (the server's default
+// Removes every option this model does not take, and a --spec, --kv-dtype or --max-context value it refuses (the server's default
 // then applies). Returns the removed options, each once and in order.
 std::vector<std::string> strip_unsupported_options(const OptionTable& table, Args& args, const ScannedModel& model,
                                                    const TakesValue& takes_value = {});
 
-// The form's view: {unsupported: [flags of the table this model lacks], spec_values: [...], context_auto: bool}.
+// The form's view of unsupported flags, speculative backends, FP8-blocked KV and automatic context support.
 [[nodiscard]] nlohmann::json option_support_json(const OptionTable& table, const ScannedModel& model);
 
 } // namespace infernix::launcher

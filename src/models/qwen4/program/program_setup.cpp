@@ -49,12 +49,19 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     if (config.mtp && (o.mtp_draft_tokens == 0 || o.mtp_draft_tokens > 7)) {
         throw std::invalid_argument("Qwen4: MTP needs 1..7 draft tokens");
     }
+    // The DFlash2 round machinery's drafter: DFlash2's own, or DSpine2's in its round geometry (dspine2_round_config).
+    const std::optional<DFlash2Config> round =
+        config.dflash2 ? config.dflash2
+                       : (config.dspine2 ? std::optional<DFlash2Config>(dspine2_round_config(*config.dspine2)) : std::nullopt);
     // Verification widths up to 8 keep the dense routes column-invariant (design 11.3).
-    if (config.dflash2 && (o.dflash2_draft_tokens == 0 || o.dflash2_draft_tokens > 7 || config.mtp)) {
-        throw std::invalid_argument("Qwen4: DFlash2 needs 1..7 draft tokens and no MTP drafter");
+    if (round && (o.dflash2_draft_tokens == 0 || o.dflash2_draft_tokens > 7 || config.mtp)) {
+        throw std::invalid_argument("Qwen4: DFlash2 and DSpine2 need 1..7 draft tokens and no MTP drafter");
+    }
+    if (config.dspine2 && (o.kv_cache == KvCacheStorage::Vq2 || o.kv_cache == KvCacheStorage::Q4KeyVq2Value)) {
+        throw std::invalid_argument("Qwen4: the DSpine2 drafter does not read the vector-quantized KV storages (--kv-dtype vq2, k4v2)");
     }
     // Its drafts are verified with their laws (sparse acceptance, which serves one token domain).
-    if (config.dflash2 &&
+    if (round &&
         !sparse_acceptance(public_tokens, 1 + std::max(static_cast<std::int32_t>(o.ngram_draft_tokens),
                                                       static_cast<std::int32_t>(o.dflash2_draft_tokens)),
                            static_cast<std::int32_t>(o.max_concurrency))) {
@@ -72,9 +79,11 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
         d.chunk             = std::max(grid, d.chunk / grid * grid);
     }
     d.mtp_k         = d.mtp ? static_cast<std::int32_t>(o.mtp_draft_tokens) : 0;
-    d.dflash2       = config.dflash2.has_value();
+    d.dflash2       = round.has_value();
+    d.dspine2       = config.dspine2.has_value();
+    d.dspine2_candidates = config.dspine2 ? config.dspine2->candidates : 0;
     d.dflash_k      = d.dflash2 ? static_cast<std::int32_t>(o.dflash2_draft_tokens) : 0;
-    d.dflash2_config = config.dflash2;
+    d.dflash2_config = round;
     d.chain_width   = 1 + std::max({static_cast<std::int32_t>(o.ngram_draft_tokens), d.mtp_k, d.dflash_k});
     d.max_width     = d.chain_width;
     if (o.ngram_tree_nodes != 0 &&
@@ -87,7 +96,7 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
         (!d.dflash2 || d.dflash_k < 1 || o.draft_tree_nodes < static_cast<std::uint32_t>(d.dflash_k) + 2U ||
          o.draft_tree_nodes > static_cast<std::uint32_t>(ops::kSpeculativeTreeMaxNodes) || o.draft_tree_paths < 2 ||
          o.draft_tree_paths > kNgramTreeMaximumPaths)) {
-        throw std::invalid_argument("Qwen4: DFlash2 trees need the DFlash2 drafter, draft tokens + 2..32 tokens "
+        throw std::invalid_argument("Qwen4: DFlash2 trees need the DFlash2 or DSpine2 drafter, draft tokens + 2..32 tokens "
                                     "and 2.." + std::to_string(kNgramTreeMaximumPaths) + " paths");
     }
     // A tree round verifies one row's paths as rows whose columns together fit one row's widest round
@@ -351,7 +360,7 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     // The DFlash2 drafter: the target features of every verification column or a call's last
     // window, every lane's context ring and the drafter's io.
     if (d.dflash2) {
-        const DFlash2Config& f = *config.dflash2;
+        const DFlash2Config& f = *round;
         d.dflash_round_columns = lanes * W;
         d.dflash_columns       = d.dflash_round_columns + dim(f.window);
         d.dflash_features      = align(2ULL * f.feature_width(c.hidden_size) * static_cast<std::size_t>(d.dflash_columns));
@@ -370,6 +379,7 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
         d.dflash_io.frontiers         = take(L);
         d.dflash_io.valid             = take(L);
         d.dflash_io.slots             = take(L);
+        d.dflash_io.gate              = d.dspine2 ? take(sizeof(GraphGateDraftLength) / 4) : take(0);
         d.dflash_io.ids               = take((K + 1) * L);
         d.dflash_io.positions         = take((K + 1) * L);
         d.dflash_io.drafts            = take(K * L);
@@ -493,17 +503,7 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
 }
 
 std::vector<std::uint8_t> ProgramImpl::kv_chunks(const DeviceLayout& d, std::uint32_t pages) {
-    std::vector<std::uint8_t> need((d.kv + kKvChunkBytes - 1) / kKvChunkBytes, 0);
-    const auto mark = [&](std::size_t offset, std::size_t bytes) {
-        if (bytes == 0) { return; }
-        for (std::size_t c = offset / kKvChunkBytes; c <= (offset + bytes - 1) / kKvChunkBytes; ++c) { need[c] = 1; }
-    };
-    for (const auto& plane : d.pool.planes) { // page-major: the page is the outermost dimension
-        const auto total = static_cast<std::size_t>(d.pool.spec.page_group_count);
-        mark(plane.storage.region.offset, plane.storage.region.bytes / total * pages);
-    }
-    mark(d.tables.block_tables.region.offset, d.tables.block_tables.region.bytes);
-    return need;
+    return runtime::expert_offload::kv_chunks(d.pool, d.kv, pages, d.tables.block_tables.region);
 }
 
 ops::offloaded_moe::WideA16 ProgramImpl::wide_a16(const ProgramOptions& o) noexcept {
@@ -569,7 +569,9 @@ std::size_t ProgramImpl::workspace_bytes(const TextConfig& c, const ProgramOptio
                                     ops::sampling_workspace_capacity_bytes(d.token_domain, 1, lanes));
     }
     // The DFlash2 drafter runs between Forward calls, in the same arena.
-    if (d.dflash2) {
+    if (d.dspine2) {
+        bytes = std::max(bytes, execution::DSpine2::workspace_bytes(c, lanes, o.max_context, d.dspine2_candidates));
+    } else if (d.dflash2) {
         bytes = std::max(bytes, execution::DFlash2::workspace_bytes(c, *d.dflash2_config, lanes, d.dflash_k + 1,
                                                                     dim(d.dflash2_config->window), o.max_context,
                                                                     d.neural_tree_paths != 0));
@@ -584,7 +586,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
           plan_(plan_device(options_, parameters.model.config(), dim(parameters.model.resources().public_token_count))) {
     const auto& head = parameters_.draft_head;
     mtp_             = parameters_.mtp.has_value();
-    dflash2_         = parameters_.dflash2.has_value();
+    dflash2_         = parameters_.dflash2.has_value() || parameters_.dspine2.has_value(); // the DFlash2 rounds' drafter
     if (dflash2_ != plan_.dflash2) { throw std::logic_error("Qwen4: the bound DFlash2 drafter differs from its configuration"); }
     if (mtp_ != plan_.mtp || (mtp_ && (head.rows ? dim(head.rows->weight.n) : dim(c_.vocab_size)) != plan_.head_rows)) {
         throw std::logic_error("Qwen4: the bound drafter differs from its configuration");
@@ -648,10 +650,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
 
     kv_geometry_ = prefix::kv_page_geometry(c_, options_.kv_cache, mtp_);
     if (plan_.kv_elastic) {
-        kv_vmm_  = std::make_unique<VmmRange>(device_.device, plan_.kv, kKvChunkBytes);
-        kv_span_ = DeviceSpan{kv_vmm_->base(), plan_.kv};
-        if (!map_kv(*kv_vmm_, plan_.kv_base_pages)) { throw std::runtime_error("Qwen4: the KV pool's base pages do not fit"); }
-        allocated += kv_vmm_->mapped_bytes();
+        kv_elastic_ = std::make_unique<runtime::expert_offload::ElasticKv>(
+            device_.device, plan_.pool, plan_.kv, plan_.kv_base_pages, device_.stream,
+            [this](const std::string& text, DiagnosticLevel level) { diagnostic(text, level); }, plan_.tables.block_tables.region);
+        kv_span_ = kv_elastic_->span();
+        allocated += kv_elastic_->mapped_bytes();
     } else if (plan_.kv_floor_pages != 0) {
         // A topped-up pool's range (a member of its own: none of the elastic pool's growth and shrinking applies).
         kv_top_up_vmm_ = std::make_unique<VmmRange>(device_.device, plan_.kv, kKvChunkBytes);
@@ -860,6 +863,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
                                                        device_.device, host_strides, policy);
         if (!csf_banks.empty()) { residency_->set_csf(csf_banks, parameters_.layers.front().moe.bank->shape()); }
     }
+    frames_ = std::make_unique<runtime::expert_offload::ElasticFrames>(
+        *residency_, *vram_, [this](const std::string& text, DiagnosticLevel level) { diagnostic(text, level); });
     allocated += plan_.bytes.residency;
     if (allocated != plan_.bytes.fixed_bytes() || block_carved_ != plan_.bytes.block) {
         throw std::logic_error("Qwen4: the Program's device allocations differ from its device plan");
@@ -1354,6 +1359,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
                             .ngram_draft_tokens = options_.ngram_draft_tokens,
                             .prefill_chunk      = static_cast<std::uint32_t>(chunk_)});
     }
+    if (plan_.dspine2) { dspine2_kv_ = kv; } // the DSpine2 drafter reads the target's K/V too
     forward_ = std::make_unique<execution::Forward>(parameters_, device_, *work_, std::move(state), std::move(kv),
                                                     std::move(experts), dim(options_.max_context), options_.fast_paths);
     // --dynamic-ablation: every cut reads the lanes' bytes, before any graph captures a call.

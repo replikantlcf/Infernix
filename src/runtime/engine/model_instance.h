@@ -62,7 +62,8 @@ struct ArtifactHeads {
 // a CausalScoring Engine leaves it to normalize_engine_options, which drops speculation.
 void resolve_auto_speculative_backend(EngineOptions& options, models::Architecture architecture,
                                       bool offloaded_experts, const models::qwen3_5::BundledDrafters& drafters,
-                                      const std::vector<std::filesystem::path>& dflash2_companions = {});
+                                      const std::vector<std::filesystem::path>& dflash2_companions = {},
+                                      bool dspine2_draft_model = false);
 
 struct ModelInstance {
     using ModelContract = models::qwen3_5::RuntimeTypes;
@@ -99,7 +100,7 @@ struct ConstructedModel {
 // The checks every start makes whatever the model (an artifact named .infernix or .ninfer, a context, the KV capacity
 // form, the lane and queue bounds, the prefix cache's periodic save, the media pipeline's bounds, and the lossless
 // route's exclusions): validate_engine_options's first part, and Inkling 2's normalization's (CU-04).
-void validate_common_engine_options(const EngineOptions& options);
+void validate_common_engine_options(const EngineOptions& options, bool mistral5 = false);
 // The option table's model kinds a start of `architecture` can tell (infernix/option_table.h).
 [[nodiscard]] OptionModels option_models_of(models::Architecture architecture, bool offloaded_experts) noexcept;
 void validate_engine_options(const EngineOptions& options, models::Architecture architecture,

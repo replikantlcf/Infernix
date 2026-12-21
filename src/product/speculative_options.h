@@ -124,6 +124,7 @@ inline void apply_draft_tokens(SpeculativeOptions& options, std::string_view val
 // Applies a --ngram-draft-tokens value: "auto" lets the Engine choose the copy window and minimum
 // match (ngram_draft_tokens 0 until it resolves them), anything else a fixed window (0: off).
 inline void apply_ngram_draft_tokens(SpeculativeOptions& options, std::string_view value) {
+    options.ngram_draft_tokens_set  = true;
     options.ngram_draft_tokens_auto = value == "auto";
     options.ngram_draft_tokens      = 0;
     if (options.ngram_draft_tokens_auto) { return; }
@@ -217,7 +218,7 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     }
     if (draft_tree_enabled(options)) {
         if (!speculation_requested(options)) {
-            throw std::invalid_argument("--draft-tree-nodes requires --spec mtp, dflash, dflash2 or auto");
+            throw std::invalid_argument("--draft-tree-nodes requires --spec mtp, dflash, dflash2, dspine or auto");
         }
         if (options.draft_tree_auto &&
             std::any_of(options.draft_tree_nodes.begin(), options.draft_tree_nodes.end(),
@@ -258,14 +259,8 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         if (options.draft_model.empty()) {
             throw std::invalid_argument("--spec dspine requires --draft-model FILE (a DSpine drafter artifact)");
         }
-        // The drafter ranks the full head's candidates (its proposal shortlist cost acceptance) and drafts
-        // chains: the serial refinement draws each draft from the one before it.
-        if (options.proposal_head == ProposalHead::Optimized) {
-            throw std::invalid_argument("--spec dspine drafts from the full head: it takes no --lm-head-draft");
-        }
-        if (draft_tree_enabled(options)) {
-            throw std::invalid_argument("--spec dspine verifies chains: it takes no --draft-tree-nodes");
-        }
+        // The model decides the rest: Qwen3.5's DSpine drafter takes neither --lm-head-draft nor trees (its startup
+        // refuses them); Qwen4's DSpine2 drafter takes both.
     }
     if (options.draft_tree_paths < 2 || options.draft_tree_paths > 8) {
         throw std::invalid_argument("--draft-tree-paths must be in [2,8]");

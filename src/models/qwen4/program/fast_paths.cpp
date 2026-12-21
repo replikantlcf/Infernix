@@ -999,12 +999,17 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // attention paths have nothing to change.
     case FastPath::AdaptiveSpeculation: return options.speculative.backend == SpeculativeBackend::Mtp;
     // The same two-row rounds with the DFlash2 drafter: its own entry, since a configuration's
-    // qualification names no drafter and adaptive-speculation's MTP verdicts do not cover it.
-    case FastPath::DFlash2Pairs: return options.speculative.backend == SpeculativeBackend::DFlash2;
-    // Rounds of several rows with DFlash2 (ProgramOptions::row_speculation; up to four rows with resident experts, seven
-    // with offloaded ones): several lanes.
+    // qualification names no drafter and adaptive-speculation's MTP verdicts do not cover it. The DSpine2 drafter
+    // runs the same rounds (DFlash2's round machinery, its own proposal; execution/dspine2.h).
+    case FastPath::DFlash2Pairs:
+        return options.speculative.backend == SpeculativeBackend::DFlash2 ||
+               options.speculative.backend == SpeculativeBackend::DSpine;
+    // Rounds of several rows with DFlash2 or DSpine2 (ProgramOptions::row_speculation; up to four rows with resident
+    // experts, seven with offloaded ones): several lanes.
     case FastPath::DFlash2Rows:
-        return options.speculative.backend == SpeculativeBackend::DFlash2 && options.max_concurrency > 1;
+        return (options.speculative.backend == SpeculativeBackend::DFlash2 ||
+                options.speculative.backend == SpeculativeBackend::DSpine) &&
+               options.max_concurrency > 1;
     // The same rounds of several rows with the MTP drafter (row_speculation with MTP bound): its own entry, as
     // adaptive-speculation is MTP's and dflash2-rows DFlash2's.
     case FastPath::MtpRows:
@@ -1014,7 +1019,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // Prefill groups across width-routed expert jobs: several prompts at once.
     case FastPath::PrefillGroups: return options.max_concurrency > 1;
     case FastPath::PromptPv16:
-    case FastPath::PromptInt8Scores: return false; // Inkling 2's prompt attention only
+    case FastPath::PromptInt8Scores: return false; // Inkling 2's and Muse Glimmer 1.5's prompt attention only
     // Qwen4-35B-A3B's wide Q8 dense projections (the problems ops/linear/q8/q8_dual_int8_ops.h admits).
     case FastPath::Q8DualInt8: return configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
     case FastPath::BatchedDecode:
@@ -1086,7 +1091,10 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // fp8_expert_a8.cuh's tiles are built for, Qwen4-35B-A3B FP8's 2,048 / 512. Flash-Next's official FP8 import
     // (2,560 / 512) has no such tiles.
     case FastPath::ExpertFp8Pair: return configuration.fp8_experts && configuration.hidden == kQwen4MoeHidden;
+    case FastPath::PromptA4Residual: return false; // Muse Glimmer 1.5's
     case FastPath::Q8DualInt8Input: return false; // Qwen3.6-35B-A3B only (the Qwen3.5 family's input projections)
+    case FastPath::Bf16PromptMma:
+    case FastPath::Mxfp4Bf16Prompt: return false; // Mistral 5 only
     // Qwen3.5's dense causal attention only (Flash-Next attends through QSA).
     case FastPath::Bf16PromptSplit: return false;
     // Every Flash-Next artifact's BF16 router (512 experts plus the shared expert's score).
@@ -1096,15 +1104,16 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // (--screen-heads) or with a head other than BF16 or row-split q8_g32_fp16 (every non-GGUF recipe
     // stores one of those); qualified, it runs where the loader bound the screen (select_fast_paths).
     case FastPath::ScreenedLmHead:
-        // The head widths the screen kernels are built for (ops::screened_head_width: 2,560 and 2,048).
+        // Applicability follows the shared screen kernels. Qualification is model-specific.
         return options.purpose == EnginePurpose::Generation && configuration.dense != DenseKernels::Ggml &&
                ops::screened_head_width(static_cast<std::int32_t>(configuration.hidden));
     // Every Flash-Next artifact's 36 GDN layers.
     case FastPath::Fp16GdnState: return true;
-    // Chains whose drafts carry their proposal laws: DFlash2's (--draft-model) and MTP's under
-    // sampled-mtp-drafts.
+    // Chains whose drafts carry their proposal laws: DFlash2's (--draft-model), DSpine2's (its tail's filtered law
+    // over the 16 rescored candidates, in DFlash2's frame) and MTP's under sampled-mtp-drafts.
     case FastPath::BlockVerification:
         return options.speculative.backend == SpeculativeBackend::DFlash2 ||
+               options.speculative.backend == SpeculativeBackend::DSpine ||
                options.speculative.backend == SpeculativeBackend::Mtp;
     case FastPath::UniverTrees: return false; // Qwen3.5's tree rounds only
     case FastPath::GdnTreeClosedForm: return false; // Qwen3.5's tree rounds only

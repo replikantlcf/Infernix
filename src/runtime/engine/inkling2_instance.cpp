@@ -218,14 +218,6 @@ HostTierSize cache_host_tier(const EngineOptions& options, std::uint64_t pinned_
     return out;
 }
 
-std::string read_text(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) { throw std::invalid_argument("cannot read the chat template " + path.string()); }
-    std::ostringstream text;
-    text << file.rdbuf();
-    return text.str();
-}
-
 } // namespace
 
 std::uint64_t inkling2_kv_fit_bytes(const VramSnapshot& vram, bool automatic, std::uint64_t headroom, std::uint64_t retry,
@@ -434,7 +426,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     if (options.prefill_chunk == 0) { options.prefill_chunk = models::inkling2::kDefaultPrefillChunk; }
     refuse(options.prefill_chunk > static_cast<std::uint32_t>(models::inkling2::kMaxPrefillChunk),
            "prefill chunks are at most 8191 columns");
-    // The prefix cache (models/inkling2/program/prefix_cache.h): generation only, its snapshots born in the Host tier.
+    // The prefix cache (runtime/prefix_cache/paged_cache.h): generation only, its snapshots born in the Host tier.
     // What it does not have is refused on every purpose.
     ContextCacheOptions& cache = options.context_cache;
     {
@@ -759,7 +751,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         // template's syntax is parsed when the frontend is built, which a plan does not do).
         if (!options.chat_template_path.empty()) {
             try {
-                (void)read_text(options.chat_template_path);
+                (void)read_chat_template(options.chat_template_path);
             } catch (const std::exception& error) {
                 plan_refuse(*planned, error.what());
                 return {};
@@ -860,7 +852,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     // --chat-template is read before the weights load, so a file that cannot be read fails the start at once (a
     // template that does not parse still fails when the frontend is built, after the load).
     std::string template_override;
-    if (!options.chat_template_path.empty()) { template_override = read_text(options.chat_template_path); }
+    if (!options.chat_template_path.empty()) { template_override = read_chat_template(options.chat_template_path); }
     const std::uint64_t pinned_bytes =
         reused ? kept->storage_stats().pinned_bytes : load_plan->materialization().pinned_capacity_bytes;
     // The kernel images load beside the weights: the RAM plan above counted them as the process's growth.

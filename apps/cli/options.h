@@ -1,6 +1,7 @@
 #pragma once
 
 #include "infernix/types.h"
+#include "product/launch_model_limits.h"
 #include "product/logging/logging.h"
 
 #include <cstdint>
@@ -12,6 +13,7 @@
 namespace infernix::cli {
 
 struct Options {
+    std::string artifact_architecture;
     bool help_requested = false;
 
     std::filesystem::path artifact_path;
@@ -56,12 +58,16 @@ struct Options {
     bool expert_a16_activations    = false; // EngineOptions::expert_a16_activations (--a16-activations)
     bool a8_activations            = false; // EngineOptions::a8_activations
     bool q8_weights                = false; // EngineOptions::q8_weights
+    Mistral5Weights weights        = Mistral5Weights::Automatic;
+    bool reference = false;
+    std::optional<Mistral5ReferenceExperts> reference_experts;
     bool embedding_host            = false; // EngineOptions::embedding_host
     bool head_screens              = true;  // EngineOptions::head_screens (--no-head-screens)
     std::uint32_t prefill_chunk  = 0; // 0: the model's default (EngineOptions)
     int device                   = 0;
 
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+    bool kv_cache_auto      = true; // no --kv-dtype: the model's default (EngineOptions::kv_cache_auto)
     std::optional<KvCacheStorage> kv_window_cache; // EngineOptions::kv_window_cache (--kv-window-dtype; empty: auto)
     LogitsDtype logits_dtype = LogitsDtype::FP32;
     // INT8 KV prefills with the fast prompt kernel unless the original kernel is selected.
@@ -107,7 +113,7 @@ struct Options {
 // argv[1] is the model path and the rest are options. `--config FILE` reads further options, and the
 // model path when the command line has none, from a TOML file (product/config/config_file.h);
 // options on the command line override the file.
-[[nodiscard]] Options parse_options(int argc, char** argv);
+[[nodiscard]] Options parse_options(int argc, char** argv, product::ArtifactArchitectureReader reader = nullptr);
 [[nodiscard]] std::string usage_text(const char* argv0);
 
 } // namespace infernix::cli

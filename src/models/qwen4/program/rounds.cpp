@@ -102,7 +102,7 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
         return_wide_work();
     }
     lane.state_tokens += static_cast<std::uint32_t>(width);
-    if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
+    if (dflash2_) { context_advanced(lane, static_cast<std::uint32_t>(width)); }
     prefix_after_prefill_call(lane, index, last);
     // The probe decides before anything is sampled: a cut request prefills its prompt again with the cut.
     if (probing && ablation_decide(lane, index)) {
@@ -610,7 +610,7 @@ runtime::ExecutionTiming ProgramImpl::append_forced(std::span<const SequenceHand
                                 staged_lane());
         apply_vram_target(false);
         lane.state_tokens += stride;
-        if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
+        if (dflash2_) { context_advanced(lane, static_cast<std::uint32_t>(stride)); }
     }
     return timing.finish();
 }
@@ -640,7 +640,7 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending, std::span<const runtime
     out.row_count = rows.size();
     // After a plain decode round the drafter writes the round's cell (its pending cell moves
     // one position); after the prefill's first token the pending cell stays the prompt's last.
-    const bool catch_up = (mtp_ || dflash2_) && plain_round_;
+    const bool catch_up = (mtp_ || keeps_context(plan_, static_cast<std::int32_t>(rows.size()))) && plain_round_;
     std::int32_t* commit = catch_up ? spec_host(spec_layout_.commit) : nullptr;
     bool any_cell        = false;
     for (std::size_t row = 0; row < rows.size(); ++row) {
@@ -892,7 +892,7 @@ void ProgramImpl::release_all() noexcept {
 // The KV pool's device bytes, whichever backing holds it: an elastic range, a topped-up range (which maps even the floor)
 // or one allocation. memory() and memory_usage() both read it (candidates EA-08).
 std::uint64_t ProgramImpl::kv_mapped_bytes() const noexcept {
-    if (kv_vmm_) { return kv_vmm_->mapped_bytes(); }
+    if (kv_elastic_) { return kv_elastic_->mapped_bytes(); }
     if (kv_top_up_vmm_) { return kv_top_up_vmm_->mapped_bytes(); }
     return kv_backing_.bytes;
 }
@@ -925,16 +925,16 @@ MemorySummary ProgramImpl::memory() const noexcept {
         // under the VRAM monitor, so without it the startup frames are today's.
         ExpertCacheMemorySummary cache;
         cache.frames         = residency_->frames();
-        cache.startup_frames = monitor_ ? startup_frames_ : cache.frames;
+        cache.startup_frames = options_.vram_monitor && frames_ ? frames_->startup_frames() : cache.frames;
         cache.routed_experts = static_cast<std::uint64_t>(c_.stored_layers()) * c_.moe.experts;
         cache.frame_bytes    = residency_->frame_bytes();
         cache.staging_bytes  = plan_.staging;
         cache.ssd_tier       = tier_ != nullptr;
         cache.host_ram_bytes = tier_ ? options_.expert_ram_bytes + options_.expert_unpinned_bytes : bank_host_bytes_;
-        if (kv_vmm_ && residency_->elastic()) {
+        if (kv_elastic_ && residency_->elastic()) {
             cache.kv_backed_pages   = pool_->backed_pages();
             cache.kv_capacity_pages = pool_->capacity_pages();
-            cache.kv_backed_bytes   = kv_vmm_->mapped_bytes();
+            cache.kv_backed_bytes   = kv_elastic_->mapped_bytes();
         }
         out.expert_cache = cache;
     }
@@ -953,7 +953,7 @@ MemoryUsage ProgramImpl::memory_usage() const noexcept {
     out.device.staging          = plan_.bytes.staging + plan_.bytes.residency;
     out.device.cuda_graphs      = graph_set_.bytes > 0 ? static_cast<std::uint64_t>(graph_set_.bytes) : 0;
     out.device.kv               = kv_mapped_bytes();
-    if (const std::uint32_t backed = kv_vmm_ ? pool_->backed_pages() : pool_->capacity_pages(); backed != 0) {
+    if (const std::uint32_t backed = kv_elastic_ ? pool_->backed_pages() : pool_->capacity_pages(); backed != 0) {
         // The pages only the prefix cache holds are its part (each page's share of the pool with its tables).
         const std::uint64_t page      = out.device.kv / backed;
         const std::uint32_t allocated = std::min(pool_->allocated_pages(), backed);

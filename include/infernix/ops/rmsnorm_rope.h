@@ -10,7 +10,7 @@ namespace infernix::ops {
 /**
  * Apply plain per-head RMSNorm followed by full-head split-half 1-D RoPE in place.
  *
- * The pair profile is q BF16 [128,32,W,B], k BF16 [128,8,W,B], q_norm_weight and
+ * The pair profile is q BF16 [128,32,W,B] (or 24 heads: Mistral 5 Nano's DFlash2), k BF16 [128,8,W,B], q_norm_weight and
  * k_norm_weight BF16 [128], and positions I32 [W,B], with W=2..16 and B=1..8. For each head and
  * physical token, the complete mathematical operation is
  *
@@ -43,9 +43,11 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& norm_weight, Tensor& x,
 // Same fused formula, replacing its RoPE coefficients by the prepared 1-D formula in rope.h
 // (R=128, the prepared theta and YaRN factor: Qwen3.8-Flash-Next's DFlash2 rotates by theta=1e4).
 // No intermediate BF16 normalization boundary is introduced. theta=1e7 with factor=1 delegates
-// to the original exact implementation; no allocation or mutable state.
+// to the original exact implementation; no allocation or mutable state. `epsilon` replaces the
+// formula's 1e-6 (Muse Glimmer 1.5's drafter: 1e-5).
 void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Tensor& k_norm_weight,
-                  const PreparedRope& prepared, Tensor& q, Tensor& k, cudaStream_t stream);
+                  const PreparedRope& prepared, Tensor& q, Tensor& k, cudaStream_t stream,
+                  float epsilon = 1.0e-6F);
 void rmsnorm_rope(const Tensor& positions, const Tensor& norm_weight, const PreparedRope& prepared,
                   Tensor& x, cudaStream_t stream);
 

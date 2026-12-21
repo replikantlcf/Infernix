@@ -397,8 +397,7 @@ int main() {
         failures += check(rejected, "--tolerant-tool-calls accepted a value other than on or off");
     }
     {
-        // Only Qwen3.8-Flash-Next reads the stored CPU rates: given to any other model, --cpu-rates is refused by
-        // name instead of doing nothing; its default is no reason to refuse.
+        // A model without saved rates refuses an explicit selection.
         const auto refused_for = [&](const char* architecture, std::vector<std::string> arguments) {
             try {
                 infernix::serve::refuse_unsupported_options(parse(arguments), architecture);
@@ -407,6 +406,8 @@ int main() {
             }
             return false;
         };
+        failures += check(!refused_for("MistralLarge5ForCausalLM", {"infernix-serve", "model.infernix", "--cpu-rates", "measure"}),
+                          "Mistral 5 refused --cpu-rates");
         failures += check(!refused_for("Qwen4ExpForCausalLM", {"infernix-serve", "model.ninfer", "--cpu-rates", "measure"}),
                           "Flash-Next refused --cpu-rates");
         failures += check(!refused_for("Qwen4MoeForCausalLM", {"infernix-serve", "model.ninfer", "--cpu-rates", "measure"}),
@@ -430,6 +431,12 @@ int main() {
     failures += check(parse({"infernix-serve", "model.ninfer", "--q8-weights"}).q8_weights &&
                           !parse({"infernix-serve", "model.ninfer"}).q8_weights,
                       "--q8-weights did not parse (default off)");
+    failures += check(make_engine_options(parse({"infernix-serve", "model.infernix", "--weights", "mixed8"}))
+                          .mistral5_weights == infernix::Mistral5Weights::Mixed8, "Mistral 5 mixed8 weight selection");
+    failures += check(make_engine_options(parse({"infernix-serve", "model.infernix", "--lossless"}))
+                          .mistral5_weights == infernix::Mistral5Weights::Automatic &&
+                      make_engine_options(parse({"infernix-serve", "model.infernix", "--weights", "dense8"}))
+                          .mistral5_weights == infernix::Mistral5Weights::Dense8, "omitted versus explicit Mistral weights");
     failures += check(parse({"infernix-serve", "model.ninfer", "--embedding-host"}).embedding_host &&
                           !parse({"infernix-serve", "model.ninfer"}).embedding_host,
                       "--embedding-host did not parse (default off)");
@@ -509,18 +516,19 @@ int main() {
                           dspine.speculative.draft_model == std::filesystem::path("dspine.ninfer") &&
                           dspine.speculative.draft_tokens_auto && dspine.speculative.ngram_draft_tokens_auto,
                       "--spec dspine did not keep its drafter, --draft-tokens auto and --ngram-draft-tokens auto");
-    for (const std::vector<std::string>& refused :
-         {std::vector<std::string>{"infernix-serve", "model.ninfer", "--spec", "dspine", "--draft-tokens", "7"},
-          std::vector<std::string>{"infernix-serve", "model.ninfer", "--spec", "dspine", "--draft-tokens", "7",
-                                   "--draft-model", "dspine.ninfer", "--lm-head-draft"},
-          std::vector<std::string>{"infernix-serve", "model.ninfer", "--spec", "dspine", "--draft-tokens", "7",
-                                   "--draft-model", "dspine.ninfer", "--draft-tree-nodes", "auto"}}) {
+    {
         bool rejected = false;
         try {
-            (void)parse(refused);
+            (void)parse({"infernix-serve", "model.ninfer", "--spec", "dspine", "--draft-tokens", "7"});
         } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "--spec dspine admitted a missing drafter, --lm-head-draft or trees");
+        failures += check(rejected, "--spec dspine admitted a missing drafter");
     }
+    // The model decides the drafting head and trees: Qwen3.5's DSpine startup refuses both, Qwen4's DSpine2 runs both.
+    const auto dspine_full = parse({"infernix-serve", "model.ninfer", "--spec", "dspine", "--draft-tokens", "7",
+                                    "--draft-model", "dspine.ninfer", "--lm-head-draft", "--draft-tree-nodes", "auto"});
+    failures += check(dspine_full.speculative.draft_tree_auto &&
+                          dspine_full.speculative.proposal_head == infernix::ProposalHead::Optimized,
+                      "--spec dspine did not keep --lm-head-draft and trees for the model to decide");
     // DFlash2 tree table: entry c applies to rounds of c rows and the last entry to larger batches.
     using TreeTable  = std::array<std::uint32_t, infernix::kMaximumConcurrency>;
     const auto table = parse({"infernix-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens",

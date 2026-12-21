@@ -4,6 +4,9 @@ infernix_test_includes(infernix_linear_test_support)
 infernix_op_oracle_options(infernix_linear_test_support)
 target_link_libraries(infernix_linear_test_support PUBLIC infernix_ops)
 
+infernix_add_family_op_test(infernix_load_weight_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_load_weight.cpp")
+
 infernix_add_family_op_test(infernix_linear_q4_a16_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q4_a16.cpp"
   LIBRARIES infernix_linear_test_support)
@@ -42,12 +45,25 @@ infernix_add_family_op_test(infernix_linear_nvfp4_a8_test FAMILY linear
   LIBRARIES infernix_linear_test_support)
 set_tests_properties(infernix_linear_nvfp4_a8_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# The DSpine2 drafter's projections finished in their own launch (ops::dspine2_linear).
+infernix_add_family_op_test(infernix_dspine2_linear_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspine2_linear.cpp"
+  LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_dspine2_linear_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # ModelOpt's NVFP4 multiplier form (NVIDIA's NVFP4-QAD 27B): the output scales bit for bit, the 27B shapes on
 # the A16 and A4 routes against the FP64 oracle, and the NVFP4 head's column invariance.
 infernix_add_family_op_test(infernix_linear_nvfp4_mul_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_mul.cpp"
   LIBRARIES infernix_linear_test_support)
 set_tests_properties(infernix_linear_nvfp4_mul_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# Muse Glimmer 1.5's NVFP4 problems: the attention projections and the statically calibrated W4A4 MLP against FP64
+# oracles over dense weights (the MLP's activations encoded independently), and their column invariance.
+infernix_add_family_op_test(infernix_linear_nvfp4_muse_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_muse.cpp"
+  LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_linear_nvfp4_muse_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # Back-to-back TMA staging race probe for both the plain Linear and fused LinearSwiGLU routes:
 # distinct weights fired without inter-launch sync, each checked against an isolated reference.
@@ -69,10 +85,20 @@ infernix_add_family_op_test(infernix_fp8_a8_pair_repeat_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fp8_a8_pair_repeat.cu"
   LIBRARIES infernix_linear_test_support)
 
-# MXFP8 (fp8_e4m3fn_g32_e8m0) with 16-bit activations: NVIDIA FP4-Local's Flash-Next shapes.
+# MXFP8 (fp8_e4m3fn_g32_e8m0) with 16-bit activations: NVIDIA FP4-Local's Flash-Next shapes and Mistral 5's.
 infernix_add_family_op_test(infernix_linear_mxfp8_a16_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp8_a16.cpp" "${CMAKE_CURRENT_LIST_DIR}/../dirty_shared_memory.cu"
   LIBRARIES infernix_linear_test_support)
+
+infernix_add_family_op_test(infernix_mxfp8_activation_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp8_activation.cpp"
+  LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_mxfp8_activation_test PROPERTIES SKIP_RETURN_CODE 77)
+
+infernix_add_family_op_test(infernix_mxfp8_product_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp8_product.cpp"
+  LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_mxfp8_product_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 # f16-accumulate-prefill (FP16 Tensor Cores, FP16 chunk sums, FP32 carry) on the FP8 and MXFP8
 # problems: FP64 oracle beside the exact route's error, encoder exactness, worst-case overflow,
@@ -122,7 +148,8 @@ infernix_add_family_op_test(infernix_tma_staging_test FAMILY linear NO_TEST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tma_staging.cu")
 if(WIN32)
   foreach(tma_test infernix_linear_fp8_a8_test infernix_linear_fp8_a16_test infernix_fp8_a8_pair_repeat_test
-          infernix_linear_mxfp8_a16_test infernix_linear_f16_accumulate_test infernix_linear_nvfp4_a4_test
+          infernix_linear_mxfp8_a16_test infernix_mxfp8_product_test
+          infernix_linear_f16_accumulate_test infernix_linear_nvfp4_a4_test
           infernix_nvfp4_tma_staging_race_test infernix_tma_moe_overlap_test infernix_linear_bf16_a16_test
           infernix_linear_bf16_p12_test)
     string(REGEX REPLACE "^infernix_(.*)_test$" "\\1" tma_member "${tma_test}")

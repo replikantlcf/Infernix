@@ -13,6 +13,8 @@ export type ModelFamily =
   | "qwen3.6-27b"
   | "qwen3.5"
   | "inkling2-mini"
+  | "mistral5-nano"
+  | "muse-glimmer-30b"
   | "unknown";
 
 // ---------------------------------------------------------------------------------------------
@@ -215,13 +217,16 @@ export interface ModelArtifact {
     unsupported: string[];
     /** The --spec values it takes. */
     spec_values: string[];
+    /** The Mistral sparse cache with four scales per key/value pair. */
+    fp8_blocked: boolean;
     /** Whether it takes --max-context auto. */
     context_auto: boolean;
   };
   offloaded_experts: boolean;
   /** Qwen3.8-Flash-Next and Qwen4-35B-A3B: need an n-gram volume and take --draft-model. */
   needs_ngram_volume: boolean;
-  /** Takes a drafter artifact (--draft-model): Flash-Next a DFlash2 companion, the Qwen3.8-27B a DSpine drafter. */
+  /** Takes a drafter artifact (--draft-model): Flash-Next a DFlash2 companion, the Qwen3.8-27B a DSpine drafter,
+   * Qwen4-35B-A3B a DSpine2 drafter (or a DFlash2 companion where it bundles no DFlash2 drafter). */
   accepts_draft_model: boolean;
   native_context: number;
   hidden_size: number;
@@ -977,8 +982,10 @@ export interface CatalogEntry {
   source_repo: string | null;
   tags: string[];
   approx_bytes: number;
-  /** What the model also needs, as catalog repos ("Wallawalla47/...") or repo:file pairs. */
-  drafter_repo: string | null;
+  /** A drafter artifact for the model, in a repository of its own. `optional`: offered but not preselected (the
+   * model drafts without it), and never used until a configuration names it. */
+  drafter: { repo: string; name: string; note: string; optional: boolean } | null;
+  /** The n-gram volumes the model runs with. */
   ngram_options: { repo: string; file: string; format: NgramFormat; bytes: number; recommended: boolean }[];
   notes: string | null;
 }
