@@ -99,6 +99,7 @@ struct ProgramLayout {
     std::size_t prompt_required = 0;
     TensorRegion ids, positions, every_key, pages, missing, hidden, logits, readout, invalid;
     TensorRegion logprobs, top_ids, top_values, candidates, candidate_values;
+    LayoutRegion kept_state; // scoring: the recurrent state after a window's first tokens
     TensorRegion rows, slots, locations, append, configs, sampled, counts, masks, nonfinite;
     TensorRegion packed_failures;
     LayoutRegion sample;
@@ -144,6 +145,10 @@ struct ProgramLayout {
         return state.spec.main_pages - static_cast<std::uint32_t>(shadow_pages());
     }
     TensorRegion path_slots, runner_ids, runner_scores;
+    // With a windowed KV storage: the exact rows a tree's paths keep to themselves, a sparse layer's
+    // block every held_bytes (core/kv_window_rows.h).
+    LayoutRegion held;
+    std::size_t held_bytes = 0;
     int decode_columns() const noexcept {
         return std::max({lanes * (drafts + 1), copies + 1, paths * (tree_drafts() + 1)});
     }
@@ -195,6 +200,10 @@ public:
     [[nodiscard]] MemorySummary memory_summary() const;
     void reset_memory_peaks() noexcept;
     [[nodiscard]] ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first, const ScoreOptions& options);
+    // Before causal_score(window): the window that waits behind it, or null. Its shared beginning is then kept while
+    // `window` is computed. causal_score compares the token ids again before it reuses anything.
+    void expect_score(const PreparedPrompt& window, const PreparedPrompt* next, std::uint32_t next_first,
+                      const ScoreOptions* next_options);
 
     [[nodiscard]] RequestBasePlan plan_request(PreparedPrompt&&, const runtime::ResolvedExecutionOptions&);
     [[nodiscard]] BindingReservation start_binding(const RequestBasePlan&, runtime::LaneId, const SourceCandidate&,
@@ -364,6 +373,7 @@ private:
                          std::uint32_t remaining, const runtime::TokenMaskProvider* masks);
     DraftPaths draft_tree(SequenceHandle s, int drafts, const runtime::TokenMaskProvider* masks);
     SparseMqaCall path_call(SequenceHandle s, const DraftPaths& paths);
+    PagedKVWindowView held_rows(std::size_t layer, int width, int paths);
     void commit_path(SequenceHandle s, const PendingBatch& batch, int accepted);
     void trace_draw(ConstrainedDraw& draw, const TokenConstraint& constraint, std::size_t step,
                     const float* logits);
@@ -394,10 +404,10 @@ private:
     std::unique_ptr<PinnedHostBuffer> flags_;
     StateViews state_;
     // Scoring: the last window, whose KV is still in place, and the
-    // recurrent state after its first `saved_at_` tokens.
+    // recurrent state after its first `saved_at_` tokens (ProgramLayout::kept_state).
     std::vector<TokenId> scored_;
-    std::vector<std::byte> saved_state_;
     int saved_at_ = 0;
+    std::optional<int> next_shares_; // expect_score's answer for the next causal_score
     GdnReplayRecords records_;
     std::vector<ops::GdnReplayFoldPlan> folds_;
     // Destroy lane permits before the pool, and the pool before its backing.

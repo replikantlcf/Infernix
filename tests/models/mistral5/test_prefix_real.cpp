@@ -5,6 +5,7 @@
 #include "models/mistral5/program/state.h"
 #include "models/mistral5/load/gdp.h"
 #include "models/mistral5/load/ffn.h"
+#include "core/paged_kv_storage.h"
 #include "real_matrix.h"
 
 #include <array>
@@ -168,7 +169,7 @@ void state_sizes(const m::TextConfig& cfg) {
     struct Case { K type; std::size_t row_bytes; };
     constexpr Case cases[] = {{K::BFloat16, 1024}, {K::Bf16Packed, 784}, {K::Int8Group64, 528},
                               {K::Fp8E4M3Row256, 516}, {K::Fp8Blocked, 528}, {K::Nvfp4Group16, 288},
-                              {K::Fp8KeyNvfp4Value, 402}, {K::Q4KeyVq2Value, 196}, {K::Vq2, 132}};
+                              {K::Fp8KeyNvfp4Value, 402}, {K::Q4KeyVq2Value, 196}};
     for (const auto& c : cases) {
         // Three main pages and a distinct one-page draft pool. Two
         // independent slots. The single-byte scales can leave alignment gaps.
@@ -176,7 +177,7 @@ void state_sizes(const m::TextConfig& cfg) {
         const auto payload = (c.row_bytes + 132) * 8 * 3 * 64;
         check(layout.main.payload_bytes() == payload && layout.draft->payload_bytes() == 1156 * 64,
               "physical capacity");
-        const bool window = c.type == K::Vq2 || c.type == K::Q4KeyVq2Value;
+        const bool window = kv_storage_has_exact_window(c.type); // k4v2 and nvfp4
         const std::size_t side = window ? 8 * 2 * 1088 * (512 + 16 + 8) : 0;
         const auto minimum = payload + 1156 * 64 + 32 * 2 * (S * 4 + C * 3 * 2) + side;
         check(layout.bytes >= minimum && layout.bytes < minimum + layout.main.planes.size() * 256,
@@ -211,10 +212,17 @@ void geometry(const artifact::Reader& reader, m::WeightSet set) {
     check(count == (set == m::WeightSet::Dense8 ? 209 : set == m::WeightSet::Mixed8 ? 88 : 0),
           "conversion coverage");
     const auto encoded = plan.converted.bytes;
+    // The sets other than dense8 pack the BF16 head to 12 bits at load (bf16_p12), unless the packing is switched off.
+    const bool packed_head = std::find(plan.packed_objects.begin(), plan.packed_objects.end(), plan.head) !=
+                             plan.packed_objects.end();
+    const auto packed_bytes = plan.packed_bytes; // the plan's bound on the packed matrices' device bytes
     const auto trunk = m::load_trunk(reader, std::move(plan), nullptr);
     if (set == m::WeightSet::Dense8) { state_sizes(trunk.config); }
     check(trunk.layers.size() == 40 && trunk.embedding.n == 262144 && trunk.head.n == 262144, "trunk geometry");
-    check(trunk.head.qtype == (set == m::WeightSet::Dense8 ? QType::Q8_G32_FP16 : QType::BF16), "head type");
+    check(trunk.head.qtype == (set == m::WeightSet::Dense8 ? QType::Q8_G32_FP16
+                               : packed_head                 ? QType::BF16_P12
+                                                             : QType::BF16),
+          "head type");
     check(trunk.converted.prefixes.size() == (set == m::WeightSet::Dense8 ? 28 : 0), "mixed parents");
     std::uint64_t records = 0;
     for (const auto& layer : trunk.layers) {
@@ -224,7 +232,7 @@ void geometry(const artifact::Reader& reader, m::WeightSet set) {
         records += bank.record_stride * bank.experts;
     }
     check(records == 28ULL * 512 * 3342336 && pinned == records + 262144ULL * H * 2, "pinned budget");
-    check(bytes == trunk.backing.stats().device_capacity_bytes + encoded +
+    check(bytes == trunk.backing.stats().device_capacity_bytes + encoded + packed_bytes +
                    trunk.config.blocks_of(m::Mixer::Gdp) * sizeof(m::GdpConstants) + 131072, "device budget");
     const auto workspace = m::trunk_workspace_bytes(trunk, 16, 8192, KvCacheStorage::BFloat16);
     std::printf("trunk set %d conversions %zu device %llu pinned %llu scratch %zu\n", static_cast<int>(set),

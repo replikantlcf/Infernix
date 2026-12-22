@@ -9,7 +9,7 @@
 // model's output gate follows: out = bf16(out * bf16(1 / (1 + exp(-g)))).
 //
 // A history may hold its rows as a codec's codes and side records instead (ops/inkling2/kv_codec.cuh), as INT8-G64's codes c and an
-// FP16 scale s a 64 values of a head. Its represented values are bf16(c s) for a key and fp16(c s) for a value. Those of vq2 and k4v2
+// FP16 scale s a 64 values of a head. Its represented values are bf16(c s) for a key and fp16(c s) for a value. Those of k4v2
 // are of rotated rows, 2^-3 H128 k and 2^-3 H128 v: q is then bf16(2^-4 H128 q), which gives the same scores, and the output
 // 2^-4 H128 of the reduction, in FP32.
 //
@@ -37,7 +37,7 @@ struct TargetAttentionCall {
     // Committed keys and values by slot, BF16 / FP16 [128, 2, slots]: slot p of position p, or p mod 2048 under `ring`.
     const std::uint16_t* history_k;
     const std::uint16_t* history_v;
-    // The call's own rows [128, 2, batch * rows], which only their own lane's rows read, or null when history_k/v already hold them in their slots (a ring holds one
+    // The own rows [128, 2, rows] of a call of one lane, or null when history_k/v already hold them in their slots (a ring holds one
     // such row: the slot it overwrote has just left the window).
     const std::uint16_t* trial_k;
     const std::uint16_t* trial_v;
@@ -58,6 +58,7 @@ struct TargetAttentionCall {
     std::uint32_t ring_slots     = 2048; // whole 64-key units, at least the window
     std::uint32_t lane_rows      = 2048;
     bool whole                   = false; // no row's segments across CTAs: no scratch
+    bool aligned                 = false; // every lane's first position is a multiple of four: no row starts within a block
     // Another codec than Bf16: history_k and history_v are a head's codes [2, slots] (kv_row_bytes), these its side records [2, slots].
     // No trial rows.
     ops::inkling2::KvCodec codec    = ops::inkling2::KvCodec::Bf16;
@@ -68,7 +69,20 @@ struct TargetAttentionCall {
     // bits still depend only on its position, its query and its keys.
     bool int8_scores = false;
     bool pv8         = false;
+    // A node call: `batch` blocks of rows = 4 columns, each column a node of its block's lane. `position` then holds each block's
+    // frontier F, the position of the lane's first uncommitted token; nodes[c] is column c's own position, F + its depth, and
+    // lasts[b] the largest of block b's lane's. The lane's column i keeps its key and value in slot F + i, and column c reads position
+    // F + j from slot F + ancestors[c][j], for j up to its depth. Every position of a lane lies before target_segment_end(F). Device
+    // I32 [4 batch], I32 [batch] and U8 [4 batch][kTargetNodeDepth]; no trial rows.
+    const int* nodes              = nullptr;
+    const int* lasts              = nullptr;
+    const std::uint8_t* ancestors = nullptr;
 };
+
+// A node call's greatest depth and one; also the most columns of a lane.
+inline constexpr std::uint32_t kTargetNodeDepth = 64;
+// The first position past `position` whose global rows fold longer segments: a node call's positions of one lane share their length.
+[[nodiscard]] std::uint32_t target_segment_end(std::uint32_t position) noexcept;
 
 // Slots of a lane's ring: the window and one spare unit, so a call of up to kRingSpareRows rows writes its keys and values
 // straight into the ring. It overwrites only slots that left the window, whether or not its rows are later kept.
