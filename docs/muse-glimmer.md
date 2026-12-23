@@ -111,8 +111,8 @@ On Windows, with the downloaded file (or the one you prepared):
 
 ```powershell
 $model = '.\Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix'
-infernix $model --spec dflash2 --draft-tokens auto --prompt 'Explain how a bicycle stays upright.'
-infernix-serve $model --spec dflash2 --draft-tokens auto --vision --max-concurrency 4 --host 127.0.0.1 --port 8080
+infernix $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens auto --prompt 'Explain how a bicycle stays upright.'
+infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens auto --vision --max-concurrency 4 --host 127.0.0.1 --port 8080
 ```
 
 - **Drafter.** `--spec dflash2` (or `auto`) uses the artifact's DFlash2 drafter; `--draft-model FILE` a companion's. A request's output is the same with and without
@@ -123,9 +123,12 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --vision --max-concurre
   (361 MiB of VRAM); `--no-head-screens` uses the whole head instead.
 - **Copied text.** `--ngram-draft-tokens N`, 1 to 63, or `auto` also proposes text the request already contains, such as code
   it is editing, where the last `--ngram-min-match` tokens (12) occurred before. Copies are branches of the same tree. It works with the
-  drafter or without it and does not change the output either. `--ngram-archive-mib` also copies from the session's earlier requests.
+  drafter or without it and does not change the output either. File edits decode 1.2 to 4.6 times as fast, other text alike
+  ([measurements](ngram.md#automatic-window)). `--spec auto` copies by itself on one to four lanes; with eight requests at once other text
+  loses 2.2 %. `--ngram-draft-tokens 0` turns it off. `--ngram-archive-mib` also copies from the session's earlier requests.
 - **Requests at once.** `--max-concurrency` takes 1 to 8. The requests share one pool of context memory and the prefix cache
-  (`--no-prefix-reuse` turns the cache off).
+  (`--no-prefix-reuse` turns the cache off). The cache keeps prompts, not replies: a conversation's next turn computes the
+  model's last reply once more, as part of its prompt.
 - **Context.** Up to 1,048,576 tokens (`--max-context`), as far as the GPU's memory allows; `infernix-serve` with
   `--plan -` prints what fits without loading the model.
 - **KV cache.** `--kv-dtype int8` is the default. It takes 6,864 bytes a token instead of `bf16`'s 13,312 in the 13 layers

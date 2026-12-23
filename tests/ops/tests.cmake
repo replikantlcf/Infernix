@@ -163,6 +163,10 @@ infernix_add_family_op_test(infernix_fp8_row_f32_test FAMILY projection
 # head; Qwen3.8-Flash-Next FP4-Local's vision MLP and merger) on the GEMV and integer tensor-core routes,
 # FP32 and BF16 outputs, against the CPU engine's exact row sums bit for bit, and the vision shapes'
 # BF16 outputs against an FP64 oracle over independently decoded weights.
+infernix_add_test(infernix_linear_route_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/linear/test_linear_route.cpp"
+  LIBRARIES infernix_ops)
+
 infernix_add_family_op_test(infernix_rg16_linear_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rg16_linear.cu"
   LIBRARIES infernix_ops)
@@ -499,6 +503,10 @@ infernix_add_family_op_test(infernix_gated_delta_net_replay_record_conv_test FAM
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_net_replay_record_conv.cpp"
   LIBRARIES infernix_ops)
 
+infernix_add_family_op_test(infernix_silu_in_range_test FAMILY recurrent
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_silu_in_range.cu"
+  LIBRARIES infernix_ops)
+
 infernix_add_family_op_test(infernix_gdn_replay_fold_test FAMILY recurrent
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_replay_fold.cpp"
   LIBRARIES infernix_ops)
@@ -669,6 +677,22 @@ infernix_add_family_op_test(infernix_mxfp4_exact_test FAMILY offloaded_moe
 infernix_add_family_op_test(infernix_offloaded_moe_mxfp4_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_mxfp4.cu"
   LIBRARIES infernix_ops)
+# Mistral 5's way from a block's input to its routed experts in one kernel (latent_front), bit-equal to the calls it stands
+# for, eagerly and captured, with staged and with CPU-served misses.
+infernix_add_family_op_test(infernix_latent_front_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_latent_front.cpp"
+  LIBRARIES infernix_ops)
+# Qwen4-35B-A3B's way from the MoE's input to its experts in one kernel (moe_front), bit-equal to the calls it stands for,
+# eagerly and captured, over a bank read in place and one in frames.
+infernix_add_family_op_test(infernix_moe_front_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_front.cpp"
+  LIBRARIES infernix_ops)
+# The lines l2_prefetch is asked for are in L2 behind it and others are not, by the time of a load of each; RUN_SERIAL: another
+# test's traffic would push them out.
+infernix_add_family_op_test(infernix_l2_prefetch_test FAMILY projection
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_l2_prefetch.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_l2_prefetch_test PROPERTIES RUN_SERIAL TRUE)
 # The CPU route of MXFP4 expert banks (Mistral 5) on every ISA and width 1-8, bit-equal to the exact expert and within
 # its bounds of an FP64 oracle; checkpoint experts with INFERNIX_MXFP4_EXPERT_FIXTURE; host-only.
 infernix_add_family_op_test(infernix_offloaded_moe_mxfp4_cpu_test FAMILY offloaded_moe
@@ -746,8 +770,8 @@ infernix_add_family_op_test(infernix_offloaded_moe_layer_test FAMILY offloaded_m
   ARGS --no-idle)
 
 # The grouped causal-cache planners (FP8, INT8, K8V4, NVFP4) pinned to their plans and workspaces (CU-06): host
-# planning only, no GPU.
-infernix_add_test(infernix_causal_cache_plans_test CPU
+# planning only, no kernel, but a planner asks CUDA for its current device.
+infernix_add_test(infernix_causal_cache_plans_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_causal_cache_plans.cpp"
   NEEDS_SOURCE_DIR
   LIBRARIES infernix_ops)

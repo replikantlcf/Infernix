@@ -43,9 +43,6 @@ void refuse_option(bool given, const char* flag, const char* why) {
     if (given) { throw std::invalid_argument(std::string("Inkling 2: ") + flag + " " + why); }
 }
 
-constexpr const char* kNoNgramArchive =
-    "sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own "
-    "history: --ngram-draft-tokens)";
 // The idle next-turn prefill's default quiet period (--cache-next-turn-ms; see normalize's note).
 constexpr std::chrono::milliseconds kInkling2NextTurnPrefillQuiet{150};
 
@@ -63,16 +60,19 @@ models::inkling2::FrontendOptions frontend_options(const models::inkling2::Model
             .thinking_budget_message = options.thinking_budget_message,
             .vision                  = model.config().vision,
             .vision_max_cells        = vision_max_cells(options),
-            .grammar_cache_bytes     = options.grammar_cache_bytes};
+            .grammar_cache_bytes     = options.grammar_cache_bytes,
+            .listings                = options.speculative.ngram_draft_tokens != 0};
 }
 
 // The fast paths registered for this configuration (docs/maintainer/model-quality.md 6.7): prompt-int8-scores on the default route
 // over INT8 KV (2026-12-02: paired mean KLD -1.3e-4 [-3.6e-4, +7.3e-5], 32K-context perplexity +0.015 % [-0.034, +0.065]; a 32K prompt
 // call -7 %); expert-a4-residual-3 on the 16-bit route (--a16-activations without --q8-weights; 2026-12-08: paired mean KLD against
 // the A16 prompt experts -1.39e-4 [-2.26e-4, -5.8e-5], perplexity and same-top not distinguishable; prompt calls 17-22 % faster). The
-// 8-bit and Q8-weight routes and the lossless and reference routes register none.
+// 8-bit and Q8-weight routes and the lossless and reference routes register none. screened-lm-head (generation, every KV format: it reads none;
+// not with --no-head-screens): a round's head from its 2-bit screen and 128 exact rows.
 bool registered(const EngineOptions& options, FastPath path) {
     if (options.lossless || options.reference || options.a8_activations || options.q8_weights) { return false; }
+    if (path == FastPath::ScreenedLmHead) { return options.purpose == EnginePurpose::Generation && options.head_screens; }
     if (path == FastPath::ExpertA4Residual3) { return options.expert_a16_activations; }
     return path == FastPath::PromptInt8Scores && options.kv_cache == KvCacheStorage::Int8Group64 && !options.expert_a16_activations;
 }
@@ -86,6 +86,13 @@ bool listed(const std::vector<FastPath>& paths, FastPath path) {
 bool selects(const EngineOptions& options, FastPath path) {
     return listed(options.fast_path_candidates, path) ||
            (options.fast_paths && registered(options, path) && !listed(options.fast_path_exclusions, path));
+}
+
+// Whether the load fits the target head's screen: where generation takes screened-lm-head, a scoring start included, so that one kept Model
+// serves both (model_shelf.h).
+bool loads_screen(EngineOptions options) {
+    options.purpose = EnginePurpose::Generation;
+    return selects(options, FastPath::ScreenedLmHead);
 }
 
 // The sliding windows' storage: --kv-window-dtype's, or --kv-dtype's default (normalize_inkling2_options refuses a
@@ -151,6 +158,7 @@ models::inkling2::ProgramOptions program_options(const EngineOptions& options, s
             .expert_a16        = options.expert_a16_activations,
             .prompt_a4r3       = selects(options, FastPath::ExpertA4Residual3),
             .a8                = options.a8_activations,
+            .screened_lm_head   = options.purpose == EnginePurpose::Generation && selects(options, FastPath::ScreenedLmHead),
             .prompt_pv16        = selects(options, FastPath::PromptPv16),
             .prompt_int8_scores = selects(options, FastPath::PromptInt8Scores),
             .lora_rank         = lora_rank,
@@ -265,12 +273,20 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     // The other families' options, which nothing on Inkling 2's path reads (docs/inkling2-mini.md, "Not supported"),
     // as the option table states them (infernix/option_table.h; the rest below, in this family's words).
     // Options that take a default are refused when they differ from it: a default given explicitly asks for nothing.
-    refuse_inapplicable_options(options, option_models(OptionModel::Inkling2), "Inkling 2: ");
+    refuse_inapplicable_options(options, option_models(OptionModel::Inkling2), model_kind(OptionModel::Inkling2).refusal_prefix);
     for (const FastPath path : options.fast_path_candidates) {
-        refuse_option(path != FastPath::PromptPv16 && path != FastPath::PromptInt8Scores && path != FastPath::ExpertA4Residual3,
+        refuse_option(path != FastPath::PromptPv16 && path != FastPath::PromptInt8Scores && path != FastPath::ExpertA4Residual3 &&
+                          path != FastPath::ScreenedLmHead,
                       "--fast-path",
-                      "names a path of another model; Inkling 2's are prompt-pv16, prompt-int8-scores and (with --a16-activations) "
-                      "expert-a4-residual-3 (and its approximate routes --q8-weights and --a8-activations)");
+                      "names a path of another model; Inkling 2's are screened-lm-head, prompt-pv16, prompt-int8-scores and (with "
+                      "--a16-activations) expert-a4-residual-3 (and its approximate routes --q8-weights and --a8-activations)");
+        if (path == FastPath::ScreenedLmHead && (options.lossless || options.q8_weights || options.a8_activations)) {
+            throw std::invalid_argument("--fast-path screened-lm-head reads the head's exact weights: it excludes --lossless, --q8-weights and "
+                                        "--a8-activations");
+        }
+        if (path == FastPath::ScreenedLmHead && !options.head_screens) {
+            throw std::invalid_argument("--fast-path screened-lm-head needs the head's screen, which --no-head-screens leaves out");
+        }
         if (path == FastPath::PromptInt8Scores && options.kv_cache != KvCacheStorage::Int8Group64) {
             throw std::invalid_argument("--fast-path prompt-int8-scores needs --kv-dtype int8: its scores read the pool's key codes");
         }
@@ -281,6 +297,9 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
         report(options, path == FastPath::PromptPv16
                             ? "Inkling 2: --fast-path prompt-pv16: prompts accumulate attention's P x V in FP16 over each 64-key unit "
                               "(changes the output; perplexity +0.06 % [+0.02, +0.11] at 32K contexts measured with it alone)"
+                        : path == FastPath::ScreenedLmHead
+                            ? "Inkling 2: --fast-path screened-lm-head: rounds score the vocabulary on a 2-bit copy of the head and give the "
+                              "128 best rows their exact logits (a token could differ only where the exact choice is not among them)"
                         : path == FastPath::PromptInt8Scores
                             ? "Inkling 2: --fast-path prompt-int8-scores: prompts compute full attention's scores on the INT8 KV pool's "
                               "own key codes with the queries rounded to 8 bits (changes the output; no measurable quality change)"
@@ -290,8 +309,8 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     }
     for (const FastPath path : options.fast_path_exclusions) {
         refuse_option(!options.fast_paths || !registered(options, path) || listed(options.fast_path_candidates, path), "--no-fast-path",
-                      "leaves out a fast path this configuration registers; Inkling 2 registers prompt-int8-scores on the default route "
-                      "with --kv-dtype int8 and expert-a4-residual-3 with --a16-activations");
+                      "leaves out a fast path this configuration registers; Inkling 2 registers screened-lm-head, prompt-int8-scores on the "
+                      "default route with --kv-dtype int8 and expert-a4-residual-3 with --a16-activations");
     }
     if (selects(options, FastPath::PromptInt8Scores) && !listed(options.fast_path_candidates, FastPath::PromptInt8Scores)) {
         report(options, "Inkling 2: prompt-int8-scores (registered for --kv-dtype int8): prompts compute full attention's scores on the "
@@ -356,10 +375,9 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
                                 (packed ? "; a request with a row that has no packed form fails" : ""));
         }
     }
-    refuse(!options.head_screens, "--no-head-screens does not apply: Inkling 2 has no head screens (its DSpark and "
-                                  "DFlash2 shortlist is --lm-head-draft)");
-    refuse(options.rope_yarn_factor != 1.0F, "--rope-yarn does not apply: the model has no RoPE (its relative attention "
-                                             "and log-scaled scores reach 1,048,576 positions natively)");
+    if (!options.head_screens) {
+        report(options, "Inkling 2: --no-head-screens: every head is computed whole (no 2-bit screen; screened-lm-head is not selected)");
+    }
     if (options.embedding_host) {
         report(options, "Inkling 2: --embedding-host: the token embedding (0.86 GiB) stays in pinned host memory, its "
                         "rows read over the link");
@@ -396,14 +414,8 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
            "--ngram-tree-nodes must be 0 or in [4,32]");
     refuse_option(asked.ngram_batch_draft_tokens != 0, "ngram_batch_draft_tokens",
                   "is --ngram-draft-tokens auto's batch window, which Inkling 2 does not have");
-    refuse_option(asked.ngram_archive_bytes != 0, "--ngram-archive-mib", kNoNgramArchive);
-    // The resolved options carry 0 (below), and a start from them is the same start.
-    refuse_option(asked.ngram_session_bytes != defaults.ngram_session_bytes && asked.ngram_session_bytes != 0,
-                  "--ngram-session-mib", kNoNgramArchive);
     refuse_option(!asked.draft_model.empty() && asked.backend != SpeculativeBackend::DFlash2 && !asked.backend_auto,
                   "--draft-model", "names the DFlash2 drafter's companion artifact (--spec dflash2 or --spec auto)");
-    refuse_option(asked.draft_min_p.has_value(), "--spec-min-p",
-                  "tunes the Qwen families' rounds; Inkling 2's drafters draft --draft-tokens");
     // DFlash2 trees (--draft-tree-nodes, ProgramOptions::draft_tree_nodes): a one-row DFlash2 round may verify its
     // lattice's tree; the first entry sizes it (rounds of several rows verify chains), and auto takes kAutoTreeNodes
     // where trees run. Checked with the drafter below.
@@ -427,16 +439,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     refuse(options.prefill_chunk > static_cast<std::uint32_t>(models::inkling2::kMaxPrefillChunk),
            "prefill chunks are at most 8191 columns");
     // The prefix cache (runtime/prefix_cache/paged_cache.h): generation only, its snapshots born in the Host tier.
-    // What it does not have is refused on every purpose.
     ContextCacheOptions& cache = options.context_cache;
-    {
-        const HybridPrefixCacheOptions& hybrid = cache.hybrid;
-        refuse(hybrid.device_snapshot_slots.value_or(0U) != 0, "the prefix cache has no Device snapshot slots");
-        refuse(hybrid.host_state_precision != HybridHostStatePrecision::Fp32,
-               "the prefix cache keeps snapshot state exact (--cache-host-state fp32)");
-        refuse(hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() != 0,
-               "the prefix cache has no tool-call holds");
-    }
     if (options.purpose == EnginePurpose::Generation) {
         // The VRAM and RAM figures size --max-context auto, --kv-capacity auto (the KV pool the lanes share) and the
         // automatic Host tier (--host-context-mib auto); a start that sizes none of them would leave them unread.
@@ -716,6 +719,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     if (!models::inkling2::is_inkling2(reader)) { throw std::invalid_argument("artifact is not Inkling2LoopForCausalLM"); }
     EngineOptions options    = requested; // --max-context auto resolves below
     models::LoadOptions load = models::load_options(options, models::Architecture::Inkling2Loop);
+    load.screened_lm_head    = loads_screen(options);
     // A start on an EngineHost takes the Model the host kept for these weights (model_shelf.h), before the free memory
     // is read (a kept Model of other weights is freed there), and binds its own --lora and --ablate to it. A start that
     // fails before its instance holds the Model gives it back.

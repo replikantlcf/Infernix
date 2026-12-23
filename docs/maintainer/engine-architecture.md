@@ -110,11 +110,18 @@ resuming can acquire a different lane.
 EngineCore requires one contract of every family's Program beyond its rounds and transactions,
 `runtime::EngineProgramContract` (`src/runtime/contract/program.h`), and `static_assert`s it: maintenance
 outside rounds and its waker, the round thread's CPU placement, the prefix cache's SSD polling, idle
-write-back and resume grid, the periodic save, the expert cache's totals, and what a finished or refused
-request reports. A family without a feature implements its member as a no-op (Flash-Next places no round
+write-back and resume grid, the periodic save, the expert cache's totals, prefill groups, and what a finished
+or refused request reports. A family without a feature implements its member as a no-op (Flash-Next places no round
 thread, which then runs on a hybrid CPU's fast cores like every round thread its Program does not place;
 Qwen3.5's binding never refuses on its own), so a new family's Program that lacks one fails
 to compile instead of silently losing SSD polling, resizes or a periodic save.
+
+Where the Engine takes another path without a feature (round groups, a finish held beside an open
+transaction, a cancellable media binding, ...), each family's `RuntimeTypes::kFeatures`
+(`src/runtime/contract/program_features.h`) says `kBuilt` or `absent("why")` for every one. The Engine branches
+on that word, and `ProgramFeatureCheck` compares it with the Program's members at compile time: a feature that
+was forgotten, built without being declared or lost to a changed signature fails to compile. No `requires` at a
+point of use decides a feature.
 
 ### 2.3 HybridResourceManager
 
@@ -380,8 +387,8 @@ prompt, which bounds its wait. A prefilling or replaying decision goes ahead of 
 that is not a decision has passed that bound (resource-scheduling §5.4). Only the order of chunks changes:
 each request keeps its own chunk grid, so no output bit depends on it.
 
-**Prefill groups.** A Program whose prompt calls take several lanes (Inkling 2, Qwen3.8-Flash-Next and Qwen3.5:
-`prefill_joins`, `advance_prefill_group`) runs the permit's unit with companions: each other prefilling lane
+**Prefill groups.** Every family's Program can take several lanes in one prompt call
+(`prefill_joins`, `advance_prefill_group`) and runs the permit's unit with companions: each other prefilling lane
 whose whole remaining prompt is one unit the Program admits joins the permit's prompt call, on a unit
 reservation of its own taken after the cycle's other rows'. A companion never reclaims, pauses or waits for
 capacity, and none joins during a service turn or a hand-over; a Replay, the next-turn pass and a lane
@@ -410,6 +417,12 @@ companions: one prompt a call.
   width (`ops/linear.h`), so groups form only with the request-coupling `prefill-groups` fast path; the last layer
   runs untrimmed and one head samples every finishing lane. A pair window without room cuts that lane's pass at its
   tap, as alone, and the lane stays prefilling (`infernix_qwen3_5_prefill_group_real_test`).
+- Mistral 5 Nano, with the `prefill-groups` fast path only, admits a lane's last prompt call without a tap, an image
+  or a gate probe in it, the group within 128 columns (its resident scratch, so no group borrows expert frames). Every
+  request's mixers run on its own columns and state (`src/models/mistral5/program/prefill_group.cpp`).
+- Muse Glimmer admits short prompts, and the short ends of prompts a cached prefix covers, at most 256 tokens a lane.
+  Every column takes the kernels a decode round does, so its bits are the ones it has alone
+  (`src/models/muse_glimmer/program/prompt_group.h`).
 
 The Program's `reserve_units` atomically acquires the typed incremental demand of one call set; the
 Engine calls it row by row to form the runnable subset. One row lacking resources does not stop other
@@ -633,15 +646,19 @@ no cached prefix that external requests could hit.
 |---|---|
 | Public Engine facade | `include/infernix/engine.h`, `src/runtime/engine/engine.cpp` |
 | Request lifecycle, scheduling and observation | `src/runtime/engine/engine_core.h`, `request_record.h`, `scheduler.h`, `engine_metrics.inl`, `next_turn_prefill.inl` |
-| Instance construction | each family's own start-up sequence: `src/runtime/engine/model_instance.*` (Qwen3.5 family), `qwen4_instance.*`, `inkling2_instance.*`; the steps they share as plain functions, no base class: `instance_common.*` (companion search, prefix-cache signature and restore record, load summary, shared refusals and reports), `engine_plan.*`, `expert_memory.*`, `kv_capacity.*`, `model_shelf.*` |
+| The model families the Engine runs | `src/runtime/engine/model_families.*` (one list: start, plan and dispatch), `include/infernix/model_kinds.h` (what the front ends know of each kind) |
+| Instance construction | each family's own start-up sequence: `src/runtime/engine/model_instance.*` (Qwen3.5 family), `qwen4_instance.*`, `inkling2_instance.*`, `mistral5_instance.*`, `muse_glimmer_instance.*`; the steps they share as plain functions, no base class: `instance_common.*` (companion search, prefix-cache signature and restore record, load summary, shared refusals and reports), `engine_plan.*`, `expert_memory.*`, `kv_capacity.*`, `model_shelf.*` |
 | Engine connection to the prefix cache | `src/runtime/engine/context_cache/` |
 | Model-agnostic prefix index, tap planner and cost model | `src/runtime/prefix_cache/` |
+| The paged prefix cache of Inkling 2, Mistral 5 Nano and Muse Glimmer: its store, a lane's use of it (sources, blocks, snapshots, release), and withdrawals and the cache file | `src/runtime/prefix_cache/paged_cache.*`, `lane_cache.*`, `cache_ledger.*`. Qwen3.5 and Qwen4 keep stores of their own in `program/prefix/` |
 | Model-agnostic speculative policies and sources (the block drafters' calibrated draft length; the n-gram archive, proposer and tree) | `src/runtime/speculative/` |
-| Public request, execution and resource contracts | `src/runtime/contract/` |
-| Model config, binding and read-only data | `src/models/qwen3_5/config.*`, `load/`, `model.*` |
-| Native parameters and fixed model calls | `src/models/qwen3_5/execution/` |
-| Program planning, stores, context and model transactions | `src/models/qwen3_5/program/` |
-| Frontend and model state layout | `src/models/qwen3_5/frontend/`, `state/` |
+| Public request, execution and resource contracts | `src/runtime/contract/`; `program_features.h` is each family's word on every feature it may leave out |
+| The Engine's public types | `include/infernix/types.h`, whose parts are `include/infernix/types/*.h`: a header inside the engine includes the parts it uses |
+| Model config, binding and read-only data | each family's `config.*`, `load/` and `model.*` in `src/models/<family>` (`qwen3_5`, `qwen4`, `inkling2`, `mistral5`, `muse_glimmer`) |
+| Native parameters and fixed model calls | the family's `execution/` |
+| Program planning, stores, context and model transactions | the family's `program/` |
+| Frontend and model state layout | the family's `frontend/`, and `state/` where it has one |
+| What the frontends share | `src/models/*.h`: published output and stop strings (`published_output.*`), a turn's matcher (`turn_grammar.*`), tool choice and marker grammars (`tool_policy.*`), the reasoning-loop guard (`reasoning_loop.*`), the media cache |
 | Tensors, arenas, graphs, physical KV and raw transfers | `src/core/` |
 | Generic artifact framing and materialization | `src/artifact/` |
 | Closed compute and state-transition Ops | `src/ops/`, `include/infernix/ops/` |
@@ -659,7 +676,7 @@ structure that the table above describes:
   never include `runtime` or `models` (they reach a model through the public Engine).
 - In `src/runtime`, only the Engine's model instances (`src/runtime/engine`) include model
   headers.
-- A model family (`src/models/qwen3_5`, `qwen4`, `inkling2`) includes another family only where
+- A model family (a directory of `src/models` with a `program/`) includes another family only where
   `tools/source_rules/source_rules_allowlist.json` lists that include with its reason. The list may
   only shrink: an entry whose include is gone fails the check until it is removed. Code that two
   families share and that needs nothing family-specific moves to a shared area instead (the n-gram

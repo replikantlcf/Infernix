@@ -1,6 +1,9 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/cancellation.h"
+#include "infernix/types/prompt.h"
+#include "infernix/types/request.h"
 #include "models/muse_glimmer/vision/prompt_media.h"
 #include "models/muse_glimmer/frontend/output_session.h"
 #include "runtime/prefix_cache/tap_planner.h"
@@ -29,6 +32,7 @@ struct FrontendOptions {
     std::size_t media_live_bytes = 2ULL << 30; // the patches of one prompt's media
     bool ngram_archive           = false; // prompts name their messages for the session's copy archive
     bool exact_budget            = false; // OutputSession::Settings::exact_budget
+    bool listings                = false; // prompts carry their numbered tool listings for copy drafting
 };
 
 struct PreparedPromptData {
@@ -53,6 +57,7 @@ struct PreparedPromptData {
         runtime::speculative::NgramSourceKind kind{};
     };
     std::vector<CopySource> copy_sources;
+    std::vector<std::vector<TokenId>> listings; // the numbered tool listings without their numbers (ngram_listings.h)
     std::shared_ptr<const runtime::speculative::NgramSnapshot> copy_snapshot;
     [[nodiscard]] bool can_restore(std::uint32_t frontier) const noexcept {
         for (const auto& span : media_exclusions) {

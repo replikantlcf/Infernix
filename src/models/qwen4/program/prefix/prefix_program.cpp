@@ -672,11 +672,14 @@ bool ProgramImpl::prefix_await_sibling(const qwen3_5::PreparedPromptData& prompt
             wait = Wait{.lane = i, .target = aligned, .plan_tap = true};
         }
         // An exact tap the lane already plans near the divergence serves instead, unless prefilling
-        // the tokens between it and the new tap costs more than the split.
+        // the tokens between it and the new tap costs more than the split. (With resident experts the tokens join a
+        // call this request makes anyway, so their call is not counted.)
+        const double own_call = cost.call_route_fraction <= 0.0 ? cost.chunk_seconds : 0.0;
         for (const pc::PlannedTap& tap : lane.prefix.taps) {
             if (tap.position > shared) { break; }
             if (tap.placement != pc::TapPlacement::Exact || !realizable(tap.position) || tap.position <= reuse) { continue; }
-            if (tap.position >= aligned || cost.prefill_seconds(tap.position, aligned - tap.position) <= cost.chunk_seconds) {
+            if (tap.position >= aligned ||
+                cost.prefill_seconds(tap.position, aligned - tap.position) - own_call <= cost.chunk_seconds) {
                 wait = Wait{.lane = i, .target = tap.position, .plan_tap = false};
             }
         }
@@ -829,14 +832,16 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
         throw;
     }
     // The slot no longer holds the endpoint image once anything is admitted into it.
-    prefix_->forget_capture(lane.prefix.resident_capture);
+    if (!lane.prefix.capture_lent || lane.prefix.resident_capture != lane.prefix.capture) {
+        prefix_->forget_capture(lane.prefix.resident_capture);
+    }
     lane.prefix.resident_capture = 0;
     // The earlier request's capture on this slot: its copy-out is ordered above, and once it has landed its id
     // names nothing this request waits for. Left set, a forgotten id read as a capture still in flight, and a
     // request sharing this lane's prefix waited for it until the lane's first capture or release
     // (prefix_await_sibling). One still copying keeps its id: the lane's first call waits on it per layer.
     if (lane.prefix.capture != 0 && !prefix_->capture_pending(lane.prefix.capture)) {
-        prefix_->forget_capture(lane.prefix.capture);
+        prefix_forget_latest(lane);
         lane.prefix.capture = 0;
     }
     lane.prefix.captured         = false;
@@ -869,9 +874,6 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
         lane.dflash_frontier = std::min(meta.draft_frontier, s.frontier);
         // A snapshot's ring is complete up to its draft frontier (below).
         lane.dflash_run = std::min(3U, lane.dflash_frontier);
-        // Penalty counts restart with the request; the lane's state came from the snapshot.
-        CUDA_CHECK(cudaMemsetAsync(static_cast<std::int32_t*>(token_counts_.p) + index * static_cast<std::size_t>(token_domain_),
-                                   0, 4ULL * token_domain_, stream));
     }
     // Taps for this prompt beyond the resume frontier, realized at the plan's call boundaries.
     lane.prefix.taps = s.plan.taps;
@@ -1123,16 +1125,26 @@ void ProgramImpl::prefix_retry_tap(Lane& lane, std::uint32_t B, bool forward) {
     lane.prefix.retried_tap = true; // its capture counts in taps_retried (prefix_after_prefill_call)
 }
 
+void ProgramImpl::prefix_forget_latest(Lane& lane) noexcept {
+    if (!std::exchange(lane.prefix.capture_lent, false)) { prefix_->forget_capture(lane.prefix.capture); }
+}
+
+void ProgramImpl::prefix_resume_published(Lane& lane, ResumeStateImpl& r) noexcept {
+    if (!prefix_) { return; }
+    paused_captures_.resumed(r.captures_token);
+    static_cast<PrefixPublished&>(lane.prefix) = std::move(r.published);
+}
+
 void ProgramImpl::prefix_captured(Lane& lane, std::uint64_t id, std::uint32_t F) {
     // The request's earlier captures stay known until its release, where a non-finite failure
     // withdraws their snapshots; an earlier request's capture on the slot is forgotten now.
     if (lane.prefix.captured) {
         lane.prefix.captures.push_back(lane.prefix.capture);
     } else {
-        prefix_->forget_capture(lane.prefix.capture);
-        // Its first accepted capture is the one that supersedes the snapshot it resumed from (prefix_capture_at):
+        prefix_forget_latest(lane);
+        // A binding's first accepted capture is the one that supersedes the snapshot it resumed from (prefix_capture_at):
         // a withdrawal undoes that supersession, and only that one (a refused capture superseded nothing).
-        if (lane.prefix.resume) { lane.prefix.superseded = *lane.prefix.resume; }
+        if (lane.prefix.resume) { lane.prefix.superseded.push_back(*lane.prefix.resume); }
     }
     lane.prefix.capture  = id;
     lane.prefix.captured = true;
@@ -1317,16 +1329,19 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
         prefix_withdraw(lane);
     } else {
         for (const std::uint64_t id : lane.prefix.captures) { prefix_->forget_capture(id); }
-    }
-    // Entries an earlier withdrawal found pinned go once nothing pins them.
-    if (!prefix_withdrawal_.empty()) {
-        try {
-            (void)prefix_->index().withdraw(prefix_withdrawal_);
-        } catch (...) { clear_prefix_on_release_ = true; }
+        // Entries an earlier withdrawal found pinned go once no lane pins them. The copies of this lane's own finish are in
+        // flight over the blocks it shares with them, so they land first: else each request over that prefix would leave
+        // the entries pending and lose its own snapshots with them.
+        if (!prefix_withdrawal_.empty()) {
+            try {
+                prefix_->drain();
+                (void)prefix_->index().withdraw(prefix_withdrawal_);
+            } catch (...) { clear_prefix_on_release_ = true; }
+        }
     }
     lane.prefix.owned.clear();
     lane.prefix.captures.clear();
-    lane.prefix.superseded.reset();
+    lane.prefix.superseded.clear();
     lane.prefix.withdraw  = false;
     lane.prefix.abandoned = false;
     lane.prefix.path.clear();
@@ -1343,6 +1358,7 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
     lane.prefix.close_endpoint = false;
     lane.prefix.follow         = PrefixFollow::Unknown;
     lane.prefix.lineage_echo   = false;
+    paused_captures_.sweep(*prefix_);
     testing::record_known_captures(prefix_->known_captures());
 }
 
@@ -1365,11 +1381,11 @@ void ProgramImpl::prefix_withdraw(Lane& lane) noexcept {
         prefix_withdrawal_.nodes.insert(prefix_withdrawal_.nodes.end(), lane.prefix.owned.begin(),
                                         lane.prefix.owned.end());
         const std::uint32_t removed = prefix_->index().withdraw(prefix_withdrawal_);
-        // The snapshot its first capture superseded serves again.
-        if (lane.prefix.superseded && prefix_->index().valid(*lane.prefix.superseded)) {
-            prefix_->index().unsupersede(*lane.prefix.superseded);
+        // The snapshots its bindings' first captures superseded serve again.
+        for (const pc::SnapshotRef snapshot : lane.prefix.superseded) {
+            if (prefix_->index().valid(snapshot)) { prefix_->index().unsupersede(snapshot); }
         }
-        lane.prefix.superseded.reset();
+        lane.prefix.superseded.clear();
         // The slot holds the failed state: nothing resumes from it in place.
         if (lane.prefix.captured) { lane.prefix.capture = 0; }
         lane.prefix.captured         = false;

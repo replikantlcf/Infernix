@@ -13,7 +13,10 @@
 // refuses what later milestones add: video, continuing a final assistant message, the next-turn history prefill and the
 // reasoning-loop guard.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/cancellation.h"
+#include "infernix/types/prompt.h"
+#include "infernix/types/request.h"
 #include "models/inkling2/frontend/image.h"
 #include "models/inkling2/frontend/output_session.h"
 #include "models/inkling2/model.h"
@@ -40,6 +43,7 @@ struct FrontendOptions {
     std::uint32_t vision_max_cells = 32768;
     // The constraint compiler's cache of compiled grammars (EngineOptions::grammar_cache_bytes).
     std::size_t grammar_cache_bytes = 0;
+    bool listings = false; // prompts carry their numbered tool listings for copy drafting
 };
 
 // One image of a prompt: its image tokens [first_token, first_token + cells) and its processed patches.
@@ -71,6 +75,8 @@ struct PreparedPromptData {
     // thresholds (false: the template's lowest effort, "none"; true: every other effort).
     bool gateable      = false;
     bool gate_thinking = true;
+    // The numbered tool listings without their numbers, spelled as a tool call's JSON arguments hold them (ngram_listings.h).
+    std::vector<std::vector<TokenId>> listings;
     PromptPreparationStats stats;
 };
 

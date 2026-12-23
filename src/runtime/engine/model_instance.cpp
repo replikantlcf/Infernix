@@ -116,6 +116,9 @@ void validate_common_engine_options(const EngineOptions& options, bool mistral5)
         throw std::invalid_argument("--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
     }
     // Mistral 5 also pairs reference generation against causal scoring.
+    if (!mistral5 && options.mistral5_reference_experts) {
+        throw std::invalid_argument("--reference-experts requires Mistral 5");
+    }
     if (!mistral5 && options.kv_cache == KvCacheStorage::Fp8Blocked) {
         throw std::invalid_argument("--kv-dtype fp8-blocked requires Mistral 5");
     }
@@ -140,7 +143,7 @@ OptionModels option_models_of(models::Architecture architecture, bool offloaded_
     case models::Architecture::Qwen4: return kQwen4Models;
     case models::Architecture::Inkling2Loop: return option_models(OptionModel::Inkling2);
     case models::Architecture::Mistral5: return option_models(OptionModel::Mistral5);
-    case models::Architecture::MuseGlimmer: return 0; // validated by its own instance builder
+    case models::Architecture::MuseGlimmer: return option_models(OptionModel::MuseGlimmer);
     }
     return 0;
 }
@@ -733,6 +736,12 @@ void resolve_auto_speculative_backend(EngineOptions& options, models::Architectu
         }
         break;
     }
+    // Copies of repeated text beside DFlash2, unless --ngram-draft-tokens says otherwise (0: none), with the window
+    // measured for the model (resolve_auto_ngram, construct_qwen4): an edit of a file the request holds decodes faster,
+    // other text as fast (docs/ngram.md).
+    if (speculative.backend == SpeculativeBackend::DFlash2 && !speculative.ngram_draft_tokens_set && speculative.ngram_draft_tokens == 0) {
+        speculative.ngram_draft_tokens_auto = true;
+    }
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "--spec auto: %s (%s)", chosen, why.c_str());
 }
 
@@ -873,11 +882,6 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "--no-head-screens: every head is computed whole (no 2-bit screen; screened-lm-head is not "
                            "selected)");
-    }
-    // The automatic copy window is measured on the Qwen3.5 family's drafters only.
-    if (options.speculative.ngram_draft_tokens_auto && qwen4) {
-        throw std::invalid_argument("--ngram-draft-tokens auto applies to Qwen3.8-27B / Qwen3.6-35B-A3B; "
-                                    "give Qwen3.8-Flash-Next a window (docs/qwen3_8-flash-next.md)");
     }
     // The model's default prefill chunk. Qwen3.8-Flash-Next's exact route split at 1,024, 4,096
     // and 12,288 tokens gave identical bits (36 perplexity windows of 14,336 tokens; its calls
@@ -1510,7 +1514,8 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
                                "--ngram-draft-tokens auto: copy proposals of up to %u drafts, minimum match %u",
                                window, options.speculative.ngram_min_match);
         } else {
-            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+            publish_diagnostic(options.diagnostic_observer,
+                               options.speculative.ngram_draft_tokens_set ? DiagnosticLevel::Info : DiagnosticLevel::Debug,
                                "--ngram-draft-tokens auto: no copy window was measured faster for this "
                                "artifact, drafter and route, so copy proposals are off");
             if (options.speculative.ngram_archive_bytes != 0) {

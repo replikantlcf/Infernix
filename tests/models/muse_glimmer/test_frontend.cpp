@@ -236,6 +236,8 @@ void thinking_budget(const muse::Frontend& f) {
     for (const TokenId id : generated(f, " to=user<|message|>Because")) { (void)feed({&id, 1}); }
     require(session.thinking_stats().applied && session.reasoning_tokens() == 4 && session.model_token_budget_remaining(512) == 512,
             "the answer runs free after the control");
+    // Raw output counts no reasoning, so a budget there would never act: refused, not ignored.
+    rejects([&] { (void)f.make_output_session(prepared, {}, {.raw = true}, {.budget = 4}); }, "raw output took a thinking budget");
 }
 
 // Reasoning that rewrites one passage: stop ends the turn, conclude closes the reasoning, and reasoning opened again after
@@ -343,6 +345,66 @@ void opened_answers(const muse::Frontend& f) {
     const auto continued = f.prepare(input);
     const auto tail      = generated(f, "<|start|>assistant to=user<|message|>It is");
     require(std::ranges::equal(continued.token_ids().last(tail.size()), tail), "a continued message stays open");
+}
+
+// A request cancelled or expired while its prompt is prepared ends as it does on every family (PreparationControl), with or
+// without media: the server answers it by its kind, not as an internal error.
+void preparation_control(const muse::Frontend& f) {
+    PromptInput input;
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Hello"}}});
+    const auto kind = [&](const PreparationControl& control, bool count) {
+        try {
+            if (count) {
+                (void)f.count_tokens(input, control);
+            } else {
+                (void)f.prepare(input, control);
+            }
+        } catch (const RequestError& error) { return std::optional(error.kind()); }
+        return std::optional<RequestErrorKind>{};
+    };
+    PreparationControl cancelled, expired;
+    cancelled.cancellation = CancellationView([] { return true; });
+    expired.deadline       = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    for (const bool count : {false, true}) {
+        require(kind(cancelled, count) == RequestErrorKind::Cancelled, "a cancelled preparation has another kind of error");
+        require(kind(expired, count) == RequestErrorKind::QueueTimeout, "an expired preparation has another kind of error");
+    }
+}
+
+// Tools the conversation withdrew or redefined (PromptOptions::withdrawn_tool_names): the prompt stays as it was, and only what
+// is still offered can be called.
+void withdrawn_tools(const muse::Frontend& f) {
+    const auto tool = [](std::string_view name, std::string_view field) {
+        return R"({"type":"function","function":{"name":")" + std::string(name) +
+               R"(","description":"d","parameters":{"type":"object","properties":{")" + std::string(field) +
+               R"(":{"type":"string"}}}}})";
+    };
+    PromptInput input;
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Hello"}}});
+    input.options.tool_jsons = {tool("weather", "city"), tool("clock", "zone")};
+    const auto listed        = f.prepare(input);
+    const auto named = [&](const muse::PreparedPrompt& prompt, const char* name) {
+        ToolChoice choice;
+        choice.mode          = ToolChoiceMode::Required;
+        choice.allowed_names = std::vector<std::string>{name};
+        (void)f.make_output_session(prompt, {}, {}, {}, {}, choice);
+    };
+    named(listed, "weather");
+    input.options.withdrawn_tool_names = {"weather"};
+    const auto removed                 = f.prepare(input);
+    require(std::ranges::equal(removed.token_ids(), listed.token_ids()), "a withdrawn tool changed the prompt");
+    named(removed, "clock");
+    bool refused = false;
+    try {
+        named(removed, "weather");
+    } catch (const std::exception&) { refused = true; }
+    require(refused, "a withdrawn tool can still be named");
+    input.options.deferred_tool_jsons = {tool("weather", "place")};
+    const auto redefined              = f.prepare(input);
+    require(std::ranges::equal(redefined.token_ids(), listed.token_ids()), "a redefined tool changed the prompt");
+    named(redefined, "weather");
+    const auto& tools = redefined.data().tools->schemas;
+    require(tools.size() == 2 && tools.at("weather").find("place") != std::string::npos, "a redefined tool kept its first schema");
 }
 
 // Whatever the model writes is a turn: garbled headers, missing ends and stray control tokens are text or nothing.
@@ -550,6 +612,27 @@ void shared_beginnings(const Path& root) {
             require(at + 2 * pc::kBlockTokens > shared && a.data().can_restore(at), "no snapshot near the shared picture");
         }
     }
+}
+
+// Copy drafting's sources: a numbered tool listing without its numbers, beside an unchanged prompt.
+void listed_files(const Path& root) {
+    const auto with = [&](bool listings) {
+        return muse::Frontend({read(root / "tokenizer.json"), read(root / "tokenizer_config.json"),
+                               read(root / "generation_config.json"), read(root / "chat_template.jinja")},
+                              {.max_context = 4096, .listings = listings});
+    };
+    PromptInput input;
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "1: read\n2: the\n3: file"}}});
+    input.messages.push_back({.role = ChatRole::Assistant, .tool_calls = {{.id = "a", .name = "read", .arguments_json = "{}"}}});
+    input.messages.push_back({.role = ChatRole::Tool,
+                              .parts = {{.text = "   9\tdef f():\n  10\t    x = \"<|eot|>\"\n  11\t    return x\n"}}, .tool_call_id = "a"});
+    const muse::Frontend plain = with(false), listed = with(true);
+    const auto a = plain.prepare(input), b = listed.prepare(input);
+    require(a.data().token_ids == b.data().token_ids && a.data().block_hashes == b.data().block_hashes, "listings changed the prompt");
+    require(a.data().listings.empty() && b.data().listings.size() == 1 &&
+                listed.detokenize(b.data().listings[0]) == "def f():\n    x = \"<|eot|>\"\n    return x\n" &&
+                std::ranges::count(b.data().listings[0], muse::kEos) == 0,
+            "a numbered listing's source");
 }
 
 // Prompts with images and videos: the official template's tokens, each marker's expansion, and the prefix cache's keys.
@@ -871,7 +954,8 @@ int main() {
             {"argument types", [&] { argument_types(f); }}, {"broken UTF-8", [&] { broken_utf8(f); }},
             {"ignored end", [&] { ignored_end(f); }},       {"budget rounds", [&] { budget_rounds(root); }},
             {"loaded tools", [&] { loaded_tools(f); }},     {"lenient options", [&] { lenient_options(f); }},
-            {"open names", [&] { open_names(f); }}};
+            {"open names", [&] { open_names(f); }},         {"preparation control", [&] { preparation_control(f); }},
+            {"withdrawn tools", [&] { withdrawn_tools(f); }}};
         std::string failed; // each on its own, so one failure does not hide the rest
         for (const auto& [name, run] : behaviours) {
             try {
@@ -906,6 +990,7 @@ int main() {
         rejects([&] { (void)f.prepare(visual); }, "a text frontend accepted media");
         rejects([&] { (void)f.render(visual); }, "a text frontend rendered media");
         media_prompts(root, golden);
+        listed_files(root);
 
         const auto raw = golden["raw"]["text"].get<std::string>();
         const auto raw_ids = golden["raw"]["ids"].get<std::vector<TokenId>>();

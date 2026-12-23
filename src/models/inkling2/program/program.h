@@ -18,10 +18,12 @@
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/ngram.h"
 #include "runtime/contract/execution.h"
+#include "runtime/contract/program_features.h"
 #include "runtime/contract/request.h"
 #include "runtime/contract/resources.h"
 #include "runtime/contract/timing.h"
 #include "runtime/prefix_cache/persist_result.h"
+#include "runtime/prefix_cache/lane_cache.h"
 #include "runtime/prefix_cache/ssd_stats.h"
 
 #include <array>
@@ -84,41 +86,7 @@ struct PhysicalUsageSnapshot {
 
 // The prefix cache's statistics, as the Engine reads them (the common hybrid resource manager); all zero here: this
 // slice has no prefix cache.
-struct HybridPrefixCacheStats {
-    std::uint32_t nodes                   = 0;
-    std::uint32_t snapshots               = 0;
-    std::uint32_t device_resident_blocks  = 0;
-    std::uint32_t device_evictable_blocks = 0;
-    std::uint32_t host_slabs              = 0;
-    std::uint32_t host_free_slabs         = 0;
-    std::uint64_t host_slab_bytes         = 0;
-    std::uint64_t snapshot_hits           = 0;
-    std::uint64_t reused_tokens           = 0;
-    std::uint64_t blocks_inserted         = 0;
-    std::uint64_t blocks_reattached       = 0;
-    std::uint64_t blocks_duplicate        = 0;
-    std::uint64_t taps_created            = 0;
-    std::uint64_t taps_skipped            = 0;
-    std::uint64_t endpoints_created       = 0;
-    std::uint64_t host_image_writes       = 0;
-    std::uint64_t host_block_writes       = 0;
-    std::uint64_t host_image_restores     = 0;
-    std::uint64_t host_block_restores     = 0;
-    std::uint64_t prefetched_blocks       = 0;
-    std::uint64_t host_write_bytes        = 0;
-    std::uint64_t host_restore_bytes      = 0;
-    std::uint64_t evicted_blocks          = 0;
-    std::uint64_t host_snapshot_evictions = 0;
-    std::uint64_t host_dead_reclaims      = 0;
-    std::uint64_t unbacked_node_losses    = 0;
-    std::uint32_t held_snapshots          = 0;
-    std::uint64_t held_device_evictions   = 0;
-    std::uint64_t held_snapshot_losses    = 0;
-    std::uint64_t held_host_refusals      = 0;
-    std::uint64_t host_move_refusals      = 0; // Host release moves cancelled: their copy could not be posted
-    std::uint64_t tool_call_holds         = 0;
-    runtime::prefix_cache::SsdTierStats ssd;
-};
+using HybridPrefixCacheStats = runtime::paged_prefix::CacheStats;
 
 class SequenceHandle {
 public:
@@ -380,6 +348,9 @@ struct ProgramOptions {
     // the head and the NVFP4 layers' routed experts (Forward's a8; the experts' ExpertActivation::A8, two-term 4-bit rows);
     // decode and verify calls keep 16-bit activations on the same weights.
     bool a8                     = false;
+    // screened-lm-head: decode and verification rounds draw over the target head's 2-bit screen (Forward::set_screened; the Model must hold one), a
+    // greedy row and one of at most 20 candidates, without penalties or a mask. Every other row, and prompts, take the whole head.
+    bool screened_lm_head       = false;
     // --fast-path prompt-pv16 and prompt-int8-scores (Forward::set_prompt_paths).
     bool prompt_pv16            = false;
     bool prompt_int8_scores     = false;
@@ -568,11 +539,6 @@ public:
     [[nodiscard]] std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept { return std::nullopt; }
     [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept;
-    // No prefetch or tool-call hold is built.
-    [[nodiscard]] std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan&, bool = false) {
-        return std::nullopt;
-    }
-    [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept { return 0; }
     // The Engine's reclaim for a shortage: the cache's unpinned Device blocks go (and those only in-flight Host writes
     // hold, once they land) until it is covered; whether any page was freed.
     [[nodiscard]] bool hybrid_reclaim(runtime::ContextResourceUsage shortage);
@@ -600,6 +566,16 @@ private:
 
 // The common EngineCore is instantiated once for this model.
 struct RuntimeTypes {
+    static constexpr runtime::ProgramFeatures kFeatures{
+        .round_groups         = runtime::absent("every lane runs the model's own passes"),
+        .held_finish          = runtime::absent("a context transaction ends at its first poll"),
+        .binding_cancellation = runtime::absent("not built: a cancelled request is released at the binding's poll"),
+        .ablation_rebind      = runtime::absent("a cut rewinds the prompt in place"),
+        .score_lookahead      = runtime::absent("not built"),
+        .tap_retries          = runtime::absent("not built: a tap refused for room is skipped"),
+        .device_snapshots     = runtime::absent("snapshots are taken straight to the Host"),
+        .queue_prefetch       = runtime::absent("not built: a binding restores what only the Host holds"),
+    };
     using Frontend           = inkling2::Frontend;
     using PreparedPrompt     = inkling2::PreparedPrompt;
     using NgramArchive       = inkling2::NgramArchive;

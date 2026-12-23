@@ -24,6 +24,7 @@
 #include "models/muse_glimmer/program/state.h"
 #include "models/muse_glimmer/program/prompt_group.h"
 #include "models/muse_glimmer/program/transactions.h"
+#include "runtime/contract/program_features.h"
 #include "runtime/expert_offload/prefix_pressure.h"
 #include "runtime/prefix_cache/paged_cache.h"
 #include "runtime/speculative/ngram_proposer.h"
@@ -50,6 +51,7 @@ struct ProgramSpec {
     std::uint32_t lanes = 1, context = 0, chunk = 0;
     std::uint32_t shared_chunk = 0; // a prompt call's columns while other lanes are active; 0: chunk
     std::uint32_t drafts = 0; // the most positions of the drafter's block a round verifies; 0: no drafter
+    bool snapshots       = false; // the prefix cache takes snapshots of the lanes
     bool adaptive        = false; // each round chooses what it verifies (draft_policy.h); false: always a chain of `drafts`
     std::uint32_t copies = 0;     // the most tokens copied from a lane's own history a round verifies; 0: none
     std::uint32_t copy_match = 12; // the fewest tokens a copy's source must share with the lane's end
@@ -79,6 +81,7 @@ struct ProgramLayout {
     LayoutRegion workspace, sample, sample_top, configs, taps;
     LayoutRegion winners; // ops::HeadWinner a column of a decode call
     LayoutRegion moves;   // kernels::RowMoves of a tree round
+    LayoutRegion capture_stage; // one lane's snapshot image, on its way to the Host
     TensorRegion call_words, prompt_words, sample_positions, sampled, nonfinite, count_ids;
     TensorRegion readout_ids, readout_counts, readout_work, readout_record; // ops::readout_logits of a column a lane
     TensorRegion constraint_words, constraint_record; // ops::constrain_logits of a lane's column: ConstraintWords, then its records
@@ -112,6 +115,7 @@ public:
 
     // The chat template's tokens around a user message: where the gate, and a score's hidden states, read.
     void set_turn_tokens(const ablate::TurnTokens& tokens) noexcept { turn_tokens_ = tokens; }
+    void set_diagnostics(DiagnosticObserver observer) { diagnostics_ = std::move(observer); }
     // --dynamic-ablation (docs/ablate.md): every request starts on the stock model and is cut once a user message's score
     // reaches the gate's threshold. Before the prefix cache and its file.
     void start_gate(ablate::Gate gate);
@@ -123,7 +127,7 @@ public:
     void start_pressure(std::uint64_t reserve, bool trim, DiagnosticObserver observer);
     runtime::prefix_cache::PersistResult attach_prefix_file(const std::filesystem::path& path, std::string fingerprint,
                                                             const StartupObserver& observer);
-    [[nodiscard]] const auto& prefix_shutdown_save() const noexcept { return saved_prefix_; }
+    [[nodiscard]] const auto& prefix_shutdown_save() const noexcept { return ledger_.shutdown_save(); }
 
     [[nodiscard]] RequestBasePlan plan_request(PreparedPrompt&&, const runtime::ResolvedExecutionOptions&);
     [[nodiscard]] BindingReservation start_binding(const RequestBasePlan&, runtime::LaneId, const SourceCandidate&,
@@ -176,6 +180,8 @@ public:
     [[nodiscard]] bool hybrid_reclaim(runtime::ContextResourceUsage);
     [[nodiscard]] bool hybrid_poll_storage();
     [[nodiscard]] bool hybrid_source_pending() const noexcept { return waiting_for_ssd_; }
+    // The longest wait for another lane's prompt to reach the point where a request parts from it (0: none).
+    void set_coalesce_wait(double seconds) noexcept { coalesce_wait_ = seconds; }
     [[nodiscard]] bool hybrid_storage_due() const noexcept { return prefix_ && prefix_->ssd_due(); }
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> hybrid_storage_retry_at() const {
         return prefix_ ? prefix_->ssd_retry_at() : std::nullopt;
@@ -183,8 +189,6 @@ public:
     [[nodiscard]] std::uint32_t hybrid_resume_grid() const noexcept { return 1; }
     [[nodiscard]] std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept { return {}; }
     [[nodiscard]] CacheStats hybrid_stats() const noexcept;
-    [[nodiscard]] std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan&, bool) const { return {}; }
-    [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept { return 0; }
     [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept { return prefix_ ? prefix_->index().hold_revision() : 0; }
     [[nodiscard]] bool hybrid_holds_stale() const noexcept { return false; }
     void hybrid_hold_queue(std::span<const RequestBasePlan* const>, std::span<const ResumeState* const>);
@@ -229,6 +233,8 @@ private:
     void sync();
     void clear_counts(std::uint32_t slot);
     void count(std::uint32_t slot, std::span<const TokenId> tokens);
+    // A resumed lane's counts, from its ledger.
+    void recount(std::uint32_t slot);
 
     // ---- calls ---------------------------------------------------------------------------------------
     // Maps every page a lane's rows [0, end) touch and uploads the new table entries.
@@ -265,6 +271,7 @@ private:
         return l.prefix.identity && !l.prefix.taps.empty() && l.prefix.taps.front().position <= l.processed + count;
     }
     // Adds up to `most` of the lane's tokens its copy index does not hold yet.
+    static constexpr std::size_t kIndexedPerCall = std::size_t{1} << 15; // a prompt call's share
     void index_tokens(Lane& l, std::uint32_t slot, std::size_t most);
     // Up to `most` tokens that followed the lane's last ones earlier in its own text or, where it matches more of them, in the
     // session's earlier requests.
@@ -353,14 +360,18 @@ private:
     [[nodiscard]] runtime::prefix_cache::MatchResult usable_prefixes(const RequestBasePlan&, const ResumeState*);
     void plan_prefix(Lane& next, std::uint32_t reused, std::uint32_t target);
     void restore_prefix(Lane& l, std::uint32_t slot, const SourceCandidate& source, bool resumed);
+    // The lane's execution table: a physical page a logical one.
+    [[nodiscard]] int* page_table(std::uint32_t slot);
     // The positions before a call's end a snapshot taken after it can still name.
     [[nodiscard]] std::uint32_t capture_reach() const noexcept;
     // The tokens the lane's next prompt call computes: a chunk, cut where a snapshot must be exact.
     [[nodiscard]] std::uint32_t next_chunk(const Lane& l) const noexcept;
     // After a prompt call: its full blocks enter the cache, and the snapshots it reached are taken.
     void publish_prefix(Lane& l, std::uint32_t slot);
-    void capture(Lane& l, std::uint32_t slot, std::uint32_t frontier, runtime::prefix_cache::SnapshotKind kind);
-    void release_prefix(Lane& l) noexcept;
+    // `paused`: the request pauses, and its record of what it published goes there.
+    void release_prefix(Lane& l, runtime::paged_prefix::CacheLedger::Paused* paused = nullptr) noexcept;
+    // Whether requests may use the cache now. One whose bookkeeping failed is rebuilt empty here once no lane maps its pages.
+    [[nodiscard]] bool cache_usable() noexcept;
     [[nodiscard]] bool make_room(std::uint32_t pages);
 
     const TextTrunk& trunk_;
@@ -378,12 +389,12 @@ private:
     std::unique_ptr<runtime::paged_prefix::HostPressure> pressure_; // resizes prefix_'s Host tier
     std::uint64_t next_capture_ = 0;
     bool waiting_for_ssd_       = false;
-    std::filesystem::path prefix_file_;
-    std::string fingerprint_;
-    std::uint64_t saved_writes_ = 0, saves_ = 0;
-    runtime::prefix_cache::Withdrawal withdrawal_; // entries of failed requests another lane still maps
+    runtime::paged_prefix::CacheLedger ledger_; // withdrawals and the cache file
+    double coalesce_wait_       = 0.0;
+    double snapshot_seconds_    = 0.0; // a snapshot's way to the Host and back
+    [[nodiscard]] bool await_sibling(const RequestBasePlan& base, std::uint32_t reuse);
     PrefixCacheSaveControl save_control_;
-    std::optional<runtime::prefix_cache::PersistResult> saved_prefix_;
+    DiagnosticObserver diagnostics_;
 
     std::vector<Lane> lanes_;
     // The last window a score computed: its keys and values stay in lane 0's pages and rings, for a window with the same beginning.
@@ -435,6 +446,16 @@ private:
 };
 
 struct RuntimeTypes {
+    static constexpr runtime::ProgramFeatures kFeatures{
+        .round_groups         = runtime::absent("every lane runs the model's own passes"),
+        .held_finish          = runtime::absent("a context transaction ends at its first poll"),
+        .binding_cancellation = runtime::absent("not built: a cancelled request is released at the binding's poll"),
+        .ablation_rebind      = runtime::kBuilt,
+        .score_lookahead      = runtime::absent("not built"),
+        .tap_retries          = runtime::absent("not built: a tap refused for room is skipped"),
+        .device_snapshots     = runtime::absent("snapshots are taken straight to the Host"),
+        .queue_prefetch       = runtime::absent("not built: a binding restores what only the Host holds"),
+    };
     using Frontend               = muse_glimmer::Frontend;
     using PreparedPrompt         = muse_glimmer::PreparedPrompt;
     using OutputSession          = muse_glimmer::OutputSession;

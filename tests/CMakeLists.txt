@@ -6,6 +6,7 @@ include(artifact/tests.cmake)
 include(cmake/RuntimeTests.cmake)
 include(cmake/ProductTests.cmake)
 include(cmake/BenchSupportTests.cmake)
+include(models/conformance/tests.cmake)
 include(models/inkling2/tests.cmake)
 include(models/mistral5/tests.cmake)
 include(models/muse_glimmer/tests.cmake)
@@ -15,6 +16,7 @@ include(ops/tests.cmake)
 infernix_finish_real_families()
 # Machine probes of the Qwen3.8-Flash-Next memory track, built beside the tests.
 include(${PROJECT_SOURCE_DIR}/tools/flash_next_probe/probes.cmake)
+include(${PROJECT_SOURCE_DIR}/tools/kernel_routes/kernel_routes.cmake)
 
 # Suite-wide scheduling rules, applied after every registration so new entries follow them:
 # - an entry that loads a real artifact (name contains "_real") holds most of the device and its

@@ -90,6 +90,23 @@ inline std::atomic<bool>& units_held() noexcept {
     return held;
 }
 inline void hold_units(bool held) noexcept { units_held().store(held); }
+// The output tokens Mistral 5's and Muse's Programs have added to a penalised lane's counts from the host (committed
+// drafts, resumes' rebuilds), for the test that forced control is never among them. Process-wide.
+inline std::atomic<std::uint64_t>& penalty_counted() noexcept {
+    static std::atomic<std::uint64_t> tokens{0};
+    return tokens;
+}
+// Pauses the next request whose prompt has run this many tokens and is not complete, once, as a prompt the ablation gate cuts
+// is paused: nothing is short, and it is restored at once. Pressure reaches that state only by timing. 0: off. Read after
+// each prompt call that leaves a prompt incomplete. Process-wide.
+inline std::atomic<std::uint32_t>& prompt_pause_tokens() noexcept {
+    static std::atomic<std::uint32_t> tokens{0};
+    return tokens;
+}
+[[nodiscard]] inline bool take_prompt_pause(std::uint64_t computed) noexcept {
+    std::uint32_t at = prompt_pause_tokens().load(std::memory_order_relaxed);
+    return at != 0 && computed >= at && prompt_pause_tokens().compare_exchange_strong(at, 0);
+}
 // A pressure turn's service in nanoseconds instead of Scheduler::service_quantum_ns (30 s), for engine-level tests
 // of the turn mechanics (rotation, recovery, the queue deadline under pressure) within a test's time; 0 keeps the
 // built-in turn. Read at every turn check. Process-wide.

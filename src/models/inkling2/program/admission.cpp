@@ -17,6 +17,9 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPrompt&& prompt, const runtime
         check_images(data->images, n);
         base->images = std::make_shared<const std::vector<PromptImage>>(std::move(data->images));
     }
+    if (!data->listings.empty()) {
+        base->listings = std::make_shared<const std::vector<std::vector<TokenId>>>(std::move(data->listings));
+    }
     base->tokens                          = std::move(data->token_ids);
     base->options                         = options;
     // A request that may not reuse history also publishes none. A background request (the Engine's idle next-turn
@@ -71,11 +74,11 @@ std::vector<SourceCandidate> ProgramImpl::sources(const RequestBasePlan& base, c
     SourceCandidate root;
     const BasePlanImpl& b = *base.impl_;
     prefix_ssd_wait_ = false;
-    if (!prefix_ || !b.reuse || prefix_failed_) {
+    if (!prefix_ || !b.reuse || !ledger_.usable()) {
         // A request that reuses nothing still retires the Host writes and captures that have landed, as every
         // admission does in the Qwen3.5 family: until then their blocks count as unevictable
         // (RuntimeStats::hybrid_evictable_blocks), however long only such requests come.
-        if (prefix_ && !prefix_failed_) { prefix_->poll(); }
+        if (prefix_ && ledger_.usable()) { prefix_->poll(); }
         return {root};
     }
     namespace pc = runtime::prefix_cache;
@@ -215,15 +218,22 @@ bool ProgramImpl::await_sibling(const BasePlanImpl& b, std::uint32_t reuse) {
 
 void ProgramImpl::index_copies(std::uint32_t index, std::size_t end) {
     if (proposers_.empty()) { return; }
-    Lane& lane                               = lanes_[index];
-    runtime::speculative::NgramProposer& proposer = *proposers_[index];
+    Lane& lane = lanes_[index];
     if (proposer_fresh_[index]) {
-        proposer.clear();
         proposer_fresh_[index] = false;
-        lane.ngram_indexed     = 0;
+        lane.ngram_indexed     = static_cast<decltype(lane.ngram_indexed)>(
+            runtime::speculative::begin_history(proposers_, index, lane.tokens, [&](std::size_t i) { return !lanes_[i].bound; }));
     }
+    runtime::speculative::NgramProposer& proposer = *proposers_[index];
     end = std::min(end, lane.tokens.size());
-    for (; lane.ngram_indexed < end; ++lane.ngram_indexed) { proposer.append(lane.tokens[lane.ngram_indexed]); }
+    if (lane.ngram_indexed >= end) { return; }
+    if (lane.listings && lane.ngram_indexed < lane.prompt_tokens && end >= lane.prompt_tokens) { // the prompt's end: its listings follow it
+        proposer.append(std::span<const TokenId>(lane.tokens).subspan(lane.ngram_indexed, lane.prompt_tokens - lane.ngram_indexed));
+        proposer.ingest_latest(*lane.listings, lane.tokens.size());
+        lane.ngram_indexed = lane.prompt_tokens;
+    }
+    proposer.append(std::span<const TokenId>(lane.tokens).subspan(lane.ngram_indexed, end - lane.ngram_indexed));
+    lane.ngram_indexed = static_cast<decltype(lane.ngram_indexed)>(end);
 }
 
 BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runtime::LaneId lane_id, const SourceCandidate& source, ResumeState* resume) {
@@ -233,12 +243,14 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         }
         ResumeStateImpl* r = ContractAccess::resume_impl(resume);
         if (resume != nullptr && r == nullptr) { throw std::logic_error("Inkling 2: a resume carries no state"); }
-        sweep_paused_captures();
+        if (prefix_) { ledger_.sweep(*prefix_); }
         namespace pc            = runtime::prefix_cache;
         const BasePlanImpl& b   = *base.impl_;
         const std::uint32_t idx = lane_id.value;
-        // A snapshot source still as quoted: its snapshot, path and image on the Host, nothing of it being filled.
+        // A snapshot source still as quoted. Its pins hold it through the room-making below: a binding never evicts what it
+        // maps.
         const QuoteImpl* quote = source.quote.get();
+        std::optional<runtime::paged_prefix::QuotePins> pins;
         if (quote != nullptr) {
             const auto bad = [&] {
                 BindingReservation out;
@@ -247,30 +259,11 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             };
             if (!prefix_ || !b.reuse) { return bad(); }
             prefix_->poll();
-            pc::PrefixCacheIndex& index = prefix_->index();
-            if (!index.valid(quote->snapshot)) { return bad(); }
-            const pc::SnapshotView view = index.snapshot(quote->snapshot);
-            const std::uint32_t k       = quote->frontier / pc::kBlockTokens;
-            if (view.frontier != quote->frontier || quote->path.size() != k || view.host != pc::CopyState::Resident ||
-                (k > 0 && view.anchor != quote->path.back()) || (k == 0 && view.anchor.valid())) {
-                return bad();
-            }
-            for (const pc::NodeRef node : quote->path) {
-                if (!index.valid(node)) { return bad(); }
-                const pc::NodeView n = index.node(node);
-                if (n.device == pc::CopyState::Filling || (n.device != pc::CopyState::Resident && n.host != pc::CopyState::Resident)) {
-                    return bad();
-                }
-            }
+            pins = runtime::paged_prefix::pin_quote(*prefix_, *quote, quote->frontier);
+            if (!pins) { return bad(); }
         }
-        const std::uint32_t k = quote != nullptr ? quote->frontier / runtime::prefix_cache::kBlockTokens : 0U;
-        // The path's pins hold its blocks through the room-making below (a binding never evicts what it maps).
-        pc::PathPin pins;
-        if (quote != nullptr && k > 0) { pins = pc::PathPin(prefix_->index(), quote->path); }
-        std::uint32_t host_only = 0;
-        for (std::uint32_t i = 0; i < k; ++i) {
-            host_only += prefix_->index().node(quote->path[i]).device != runtime::prefix_cache::CopyState::Resident ? 1U : 0U;
-        }
+        const std::uint32_t k         = quote != nullptr ? quote->frontier / pc::kBlockTokens : 0U;
+        const std::uint32_t host_only = pins ? k - pins->resident : 0U;
         // The lane's pages past the path's blocks (which it maps from the cache): through its first prompt chunk, or a
         // resume's through its paused frontier and one round, which its replay never outgrows (so a resumed request
         // reaches new progress before it can be short again). The path's Host-only blocks take pages of their own,
@@ -296,15 +289,10 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         reserve_pages(idx, own);
         Lane& lane = lanes_[lane_id.value];
         if (r != nullptr) {
-            // The request as its pause left it: its ledger, sampling, constraint, timings and speculative counters.
-            // Its capture ids are the lane's again (forgotten at its release), so the Program's record of them goes.
-            if (r->captures_owner) {
-                std::erase_if(paused_captures_, [&](const PausedCaptures& p) {
-                    return !p.owner.owner_before(r->captures_owner) && !r->captures_owner.owner_before(p.owner);
-                });
-                r->captures_owner.reset();
-            }
+            // The request as its pause left it: its ledger, sampling, constraint, timings and speculative counters, and
+            // what it had published.
             lane                = r->lane;
+            static_cast<runtime::paged_prefix::Publication&>(lane.prefix) = ledger_.resume(std::move(r->published));
             lane.prefix.path    = {};
             lane.prefix.taps    = {};
             lane.prefix.restore.reset();
@@ -314,6 +302,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             lane               = Lane{};
             lane.tokens        = base.impl_->tokens;
             lane.images        = base.impl_->images;
+            lane.listings      = base.impl_->listings;
             lane.prompt_tokens = base.impl_->summary.prompt_tokens;
             lane.options       = base.impl_->options;
             lane.constraint    = base.impl_->constraint;
@@ -323,7 +312,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             lane.counted       = frontier;
             lane.timed         = frontier;
             lane.prefix.reuse  = b.reuse;
-            lane.prefix.saves  = prefix_saves_;
+            lane.prefix.saves  = ledger_.saves();
             lane.prefix.hashes = b.block_hashes;
             lane.prefix.extras = b.block_extras;
             lane.gate_thinking     = b.gate_thinking;
@@ -346,7 +335,8 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         lane.processed = 0;
         lane.replay    = false;
         // The lane's proposer indexes this request's history from its start (a resumed one's too: its pause kept no
-        // proposer), emptied at its first indexing (index_copies), which a call's device time hides.
+        // proposer), or from where a free lane's last history stops being its beginning, at its first indexing (index_copies), which a
+        // call's device time hides.
         lane.ngram_indexed = 0;
         if (!proposers_.empty()) { proposer_fresh_[idx] = true; }
         set_gate_byte(idx, lane.gate == Lane::Gate::Cut); // a resumed Cut request is cut from its first call
@@ -360,7 +350,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             zero_lane_state(idx); // a fresh state
         } else {
             bind_snapshot(idx, *quote, k);
-            (void)pins.release(); // the lane's now (released with it)
+            pins->path.release(); // the lane's now (released with it)
         }
         lane.prefix.base = frontier;
         if (r != nullptr && r->generated) {

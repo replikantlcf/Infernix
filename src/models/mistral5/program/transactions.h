@@ -4,14 +4,17 @@
 #include "models/ablate/request_gate.h"
 #include "models/mistral5/frontend/frontend.h"
 #include "runtime/contract/execution.h"
+#include "runtime/contract/program_features.h"
 #include "runtime/contract/resources.h"
 #include "runtime/contract/timing.h"
+#include "runtime/prefix_cache/lane_cache.h"
 #include "runtime/prefix_cache/persist_result.h"
 #include "runtime/prefix_cache/prefix_index.h"
 #include "runtime/prefix_cache/tap_planner.h"
 #include "runtime/prefix_cache/ssd_stats.h"
 #include "runtime/speculative/copy_policy.h"
 #include "runtime/speculative/draft_depth.h"
+#include "runtime/speculative/batch_draft_gate.h"
 #include "runtime/speculative/ngram.h"
 
 #include <algorithm>
@@ -26,8 +29,10 @@ namespace infernix::models::mistral5 {
 class Program;
 constexpr int kMaxLanes = 8;
 constexpr int kMaxDrafts = 7;
+constexpr int kMaxCopies = 15; // a one-row copy's; its trees keep to kMaxDrafts
 constexpr int kMaxVerifyColumns = kMaxLanes * (kMaxDrafts + 1);
 constexpr int kMaxPaths = 3;
+static_assert(kMaxCopies + 1 <= kMaxPaths * (kMaxDrafts + 1)); // a long copy fits what trees verify
 // A sampled round of up to this many columns draws from its screened head's rows, at most this many a column.
 constexpr int kSupportColumns = 8;
 constexpr int kSupportRows = 256;
@@ -54,6 +59,19 @@ inline bool reached_unpackable(std::span<const int> failures, int row, int width
     return false;
 }
 
+// Whether a banned token leads a reached column of a screened round, whose kept rows then may not reach every token still
+// allowed. `leads`: a row's top token at each of its reached columns. `tokens`: its tokens there. The ban ends behind the
+// column that wrote the close token.
+inline bool banned_lead(const runtime::ReasoningBan& ban, std::span<const int> leads, std::span<const TokenId> tokens) noexcept {
+    if (!ban.active()) { return false; }
+    for (std::size_t j = 0; j < leads.size(); ++j) {
+        const int lead = leads[j];
+        if (lead >= 0 && (lead == ban.ends[0] || lead == ban.ends[1] || lead == ban.withheld)) { return true; }
+        if (tokens[j] == ban.close) { return false; }
+    }
+    return false;
+}
+
 struct SequenceHandle {
     const Program* owner = nullptr;
     std::uint32_t lane = 0;
@@ -69,36 +87,32 @@ struct RequestBasePlan {
     [[nodiscard]] const auto& summary() const noexcept { return limits; }
 };
 
-struct PrefixQuote {
-    runtime::prefix_cache::SnapshotRef snapshot;
-    std::vector<runtime::prefix_cache::NodeRef> path;
-};
+using PrefixQuote     = runtime::paged_prefix::PrefixQuote;
+using SourceCandidate = runtime::paged_prefix::SourceCandidate;
 
-struct LanePrefix {
+struct LanePrefix : runtime::paged_prefix::LaneUse {
     std::shared_ptr<const PreparedPromptData> identity;
     // A previously unknown gate can choose the cut after starting
     // stock. Preserve the original shared prompt for queued Replay.
     std::vector<std::uint64_t> cut_hashes, cut_extras;
-    std::vector<runtime::prefix_cache::NodeRef> path;
-    std::optional<runtime::prefix_cache::SnapshotRef> resume;
-    std::vector<runtime::prefix_cache::PlannedTap> taps;
-    std::uint32_t base = 0, captured = 0;
-    std::uint64_t latest = 0; // its last capture's id, for a tool-call hold
 };
 
 struct Lane {
     LanePrefix prefix;
     ablate::RequestGate gate;
     std::shared_ptr<const PreparedPromptData> media;
+    std::shared_ptr<const PreparedPromptData> source; // the request's prompt: its listings
     const PromptImage* projected = nullptr; // valid only in this lane's current binding
     DeviceKVPageReservation permit;
     std::vector<DeviceKVPageLease> pages;
     std::uint64_t epoch = 0;
     std::uint32_t prompt = 0, processed = 0, replay_end = 0;
-    // Prompt tokens the first binding reused and the request has cached,
-    // across its pauses.
-    std::uint32_t reused = 0, cached = 0;
+    // Prompt tokens the first binding reused, and those the request has cached across its pauses
+    // (empty: it does not use the cache).
+    std::uint32_t reused = 0;
+    std::optional<std::uint32_t> cached;
     std::vector<TokenId> tokens;
+    std::vector<std::uint32_t> forced; // the positions in `tokens` of forced control, which no penalty counts
     runtime::ResolvedExecutionOptions options;
     std::vector<ConstrainedDraw> draws;
     SpeculativeStats speculation;
@@ -106,6 +120,7 @@ struct Lane {
     std::size_t indexed = 0;
     runtime::speculative::CopyPolicy::Request copies;
     runtime::speculative::DraftDepthPolicy::Request depth;
+    runtime::speculative::BatchDraftGate::Request batch_draft;
     ExpertCacheStats cache_at_admission;
     GenerationTimings timings;
     bool active = false;
@@ -113,15 +128,9 @@ struct Lane {
 
 struct ResumeState {
     Lane saved;
+    runtime::paged_prefix::CacheLedger::Paused published; // what the request has put into the prefix cache
     // A pause inside a replay still owes the tokens up to its end.
     [[nodiscard]] std::uint32_t frontier() const noexcept { return std::max(saved.processed, saved.replay_end); }
-};
-
-struct SourceCandidate {
-    std::uint32_t reused_tokens = 0;
-    PrefixReusePath reuse_path = PrefixReusePath::Root;
-    std::uint32_t cached_block_tokens = 0;
-    std::shared_ptr<const PrefixQuote> quote;
 };
 
 struct BindingReservation {
@@ -249,20 +258,19 @@ struct PhysicalUsage {
     runtime::ContextResourceUsage occupied, capacity;
 };
 
-struct CacheStats {
-    std::uint64_t nodes = 0, snapshots = 0, device_resident_blocks = 0, device_evictable_blocks = 0;
-    std::uint64_t host_slabs = 0, host_free_slabs = 0, host_slab_bytes = 0, snapshot_hits = 0;
-    std::uint64_t reused_tokens = 0, blocks_inserted = 0, blocks_reattached = 0, blocks_duplicate = 0;
-    std::uint64_t taps_created = 0, taps_skipped = 0, endpoints_created = 0;
-    std::uint64_t host_image_writes = 0, host_block_writes = 0, host_image_restores = 0, host_block_restores = 0;
-    std::uint64_t prefetched_blocks = 0, host_write_bytes = 0, host_restore_bytes = 0, evicted_blocks = 0;
-    std::uint64_t host_snapshot_evictions = 0, host_dead_reclaims = 0, unbacked_node_losses = 0;
-    std::uint64_t held_snapshots = 0, held_device_evictions = 0, held_host_refusals = 0, host_move_refusals = 0;
-    std::uint64_t held_snapshot_losses = 0, tool_call_holds = 0;
-    runtime::prefix_cache::SsdTierStats ssd;
-};
+using CacheStats = runtime::paged_prefix::CacheStats;
 
 struct RuntimeTypes {
+    static constexpr runtime::ProgramFeatures kFeatures{
+        .round_groups         = runtime::absent("every lane runs the model's own passes"),
+        .held_finish          = runtime::absent("a context transaction ends at its first poll"),
+        .binding_cancellation = runtime::absent("not built: a cancelled request is released at the binding's poll"),
+        .ablation_rebind      = runtime::absent("a cut rewinds the prompt in place"),
+        .score_lookahead      = runtime::kBuilt,
+        .tap_retries          = runtime::absent("not built: a tap refused for room is skipped"),
+        .device_snapshots     = runtime::absent("snapshots are taken straight to the Host"),
+        .queue_prefetch       = runtime::kBuilt,
+    };
     using NgramArchive = runtime::speculative::NgramArchive;
     using HybridPrefixCacheStats = CacheStats;
     using Frontend = mistral5::Frontend;

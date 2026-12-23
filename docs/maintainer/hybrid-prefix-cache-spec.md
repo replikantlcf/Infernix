@@ -986,7 +986,8 @@ For a short turn the first prefill pass waits for those copies, and other lanes'
 behind it. A waiting request usually waited seconds to minutes for a lane or for pages before that,
 so its restore can happen during the wait instead.
 
-- While requests wait, the Engine asks the Program to prefetch for them
+- While requests wait, the Engine asks a Program that declares `queue_prefetch`
+  (`runtime/contract/program_features.h`: Qwen3.5, Qwen4 and Mistral 5 Nano) to prefetch for them
   (`HybridResourceManager::prefetch_waiting`), in the order they bind: the FIFO head, then the
   request behind it (hybrid mode does not backfill, §6.3). The Program matches as a quote would,
   takes the source admission would choose, and copies up to 256 of its Host-only path blocks into
@@ -1278,7 +1279,8 @@ alone. The state that produced it may be non-finite as well, and the request has
 blocks and taps as it went (§7.4, §7.6): a resend, or any request sharing the prefix, would resume
 from them and fail again, and `--prefix-cache-file` would carry them across restarts. So the commit
 that releases the row marks its lane, and the release withdraws what the request published past its
-resume point (both families; Qwen3.5 `hybrid_withdraw`, Qwen4 `prefix_withdraw`):
+resume point (every family; Qwen3.5 `hybrid_withdraw`, Qwen4 `prefix_withdraw`, and Inkling 2, Mistral 5
+Nano and Muse Glimmer through `CacheLedger::settle`, `runtime/prefix_cache/cache_ledger.h`):
 
 1. The lane keeps, while it runs, the nodes whose Device copy is its page (`InsertResult::
    device_attached`: inserted, or an existing node that adopted its page) and the snapshots it
@@ -1293,15 +1295,27 @@ resume point (both families; Qwen3.5 `hybrid_withdraw`, Qwen4 `prefix_withdraw`)
    evicted first and give up their Device slots first.
 3. An entry another sequence or a transfer still pins stays in the Program's pending withdrawal; the
    unpinned snapshots below a pinned node go at once, so no admission resumes from them. Every later
-   lane release, and every save of the cache file, retries the rest (stale references are dropped). A
+   lane release, and every save of the cache file, retries the rest (stale references are dropped). The
+   release lands the transfers in flight before it retries: its own lane's last copies run over the blocks
+   it shares with the pending entries, and until 2026-12-22 they kept them pending, so each request over
+   that prefix lost its snapshots at its own release. A
    save first lands every SSD transfer (a write-back pins its entries until then) and only then retries,
    so a transfer's pin never carries a failed entry into the file; an entry a live lane still pins defers
    a periodic save (the cache stays dirty) until the release removes it (`settle_for_save`).
-   The pending list is discarded whenever the cache is emptied, since a rebuilt index reuses its
-   references.
+   The pending list is discarded whenever the cache is emptied: none of its references names an entry
+   of the rebuilt index, whose generations start past the old one's (`first_generation`).
 4. With a cache file attached, the next save (periodic or at shutdown) rewrites it, and a file saved
    since the request's admission, which may hold its entries, is deleted at once: a restart before
    the next save starts cold rather than from them.
+5. A pause hands the record of step 1 to the request's resume state, and the resume's binding puts it
+   on the new lane, so a failure after a resume withdraws what was published before the pause as well
+   (until 2026-12-22 only Inkling 2 did). Where the record names captures by id, their results stay
+   known while the resume state lives (`runtime/prefix_cache/paused_captures.h`); the Engine drops the
+   state of a request cancelled while paused, and the next lane release forgets its ids. What such a
+   request published stays.
+
+The Engine conformance suite's `withdrawal`, `paused` and `paused_prompt` scenarios
+(`tests/models/conformance`) hold every family to this section.
 
 Qwen4's release swallows exceptions; if a withdrawal throws, the whole cache is emptied once no
 lane maps it (the step a recoverable failure already uses). Qwen3.5's release terminates on an
@@ -1906,6 +1920,12 @@ Uncalibrated terms keep the index's generic defaults. No separate calibration ru
      the head stops waiting once the sibling passes the target, finishes or is cancelled. So a missing
      snapshot never blocks it for long. (Until 2026-11-15 only the sibling's completion re-armed it: a
      follower waited out the leader's whole prompt.)
+   - Muse Glimmer and Mistral 5 Nano decide by one host-tested rule (`runtime/prefix_cache/sibling_wait.h`,
+     2026-12-22). The two prompts share at least 256 tokens more than the cache serves now. The lane's
+     deepest planned tap in the shared part serves, unless the tokens behind it cost the request more
+     than another cut costs the lane. The request waits only when the prompt time it saves exceeds that
+     cut and a snapshot's way to the Host and back, and when twice the lane's prompt time up to the
+     target is within the wait limit.
    - Gate: total prefill tokens reduced on the concurrent-shared-prefix trace, with no TTFT
      regression for other requests.
 3. **Output-boundary snapshots** (not implemented). The Frontend's output parser signals structural boundaries

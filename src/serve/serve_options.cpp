@@ -795,7 +795,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             alternative drafts each round instead of a single\n"
            "                             draft, so more drafted tokens are accepted (same\n"
            "                             output distribution).\n"
-           "                             auto (recommended): measures speed while serving and\n"
+           "                             Qwen3.8-27B NVFP4 does so by itself with --draft-tokens\n"
+           "                             auto, for one or two requests (0 turns it off).\n"
+           "                             auto: measures speed while serving and\n"
            "                             uses a tree only where it is faster, typically with\n"
            "                             one to three active requests below ~64K context; its\n"
            "                             choices follow timing, so seeded output can vary\n"
@@ -966,36 +968,14 @@ void resolve_model_defaults(ServeOptions& options, std::string_view architecture
 }
 
 void refuse_unsupported_options(const ServeOptions& options, std::string_view architecture) {
-    if (product::launch_model_limits(architecture).native_muse_text) {
-        if (options.cpu_rates_explicit) { throw std::invalid_argument("Muse Glimmer does not use --cpu-rates"); }
-        if (options.expert_state && !options.expert_state->empty()) {
-            throw std::invalid_argument("Muse Glimmer does not load --expert-state FILE");
-        }
-        if (options.preserve_thinking.has_value() || options.tolerant_tool_calls == true ||
-            options.tool_parameter_names == ToolParameterNames::Declared) {
-            throw std::invalid_argument("Muse Glimmer takes no --preserve-thinking, --tolerant-tool-calls on or "
-                                        "--tool-parameter-names declared: they are Qwen template and parser options");
-        }
-        return;
-    }
     // The option table's refusals of the server's own options, and of --expert-state FILE and --cpu-rates, which the
     // Engine's options cannot tell from their defaults (infernix/option_table.h); the Engine refuses the rest.
-    using infernix::OptionModel;
-    const infernix::OptionModels possible =
-        architecture == "Qwen3_5ForCausalLM"      ? infernix::option_models(OptionModel::Qwen35Dense)
-        : architecture == "Qwen3_5MoeForCausalLM" ? infernix::option_models(OptionModel::Qwen35Moe) |
-                                                        infernix::option_models(OptionModel::Qwen35MoeOffloaded)
-        : architecture == "Qwen4ExpForCausalLM"   ? infernix::option_models(OptionModel::FlashNext)
-        : architecture == "Qwen4MoeForCausalLM"   ? infernix::option_models(OptionModel::Qwen4Moe)
-        : architecture == "Inkling2LoopForCausalLM" ? infernix::option_models(OptionModel::Inkling2)
-        : architecture == "MistralLarge5ForCausalLM" ? infernix::option_models(OptionModel::Mistral5)
-                                                    : infernix::OptionModels{0};
-    if (possible == 0) { return; }
-    if (possible == infernix::option_models(OptionModel::Mistral5) && options.enable_thinking == false) {
+    const infernix::ModelKind* const kind = infernix::model_kind_of_architecture(architecture);
+    if (kind == nullptr) { return; } // the load refuses an unknown architecture
+    if (kind->model == infernix::OptionModel::Mistral5 && options.enable_thinking == false) {
         throw std::invalid_argument("Mistral 5 has no reasoning-off mode, so --no-thinking would refuse every request; use "
                                     "--reasoning-effort low, its fastest effort");
     }
-    const std::string_view prefix = possible == infernix::option_models(OptionModel::Inkling2) ? "Inkling 2: " : "";
     const infernix::GivenOption given[] = {
         {"--cpu-rates", options.cpu_rates_explicit},
         {"--expert-state", options.expert_state.has_value()},
@@ -1003,8 +983,9 @@ void refuse_unsupported_options(const ServeOptions& options, std::string_view ar
         {"--preserve-thinking", options.preserve_thinking.has_value()},
         {"--tolerant-tool-calls", options.tolerant_tool_calls == true},
         {"--tool-parameter-names", options.tool_parameter_names == ToolParameterNames::Declared},
+        {"--ngram-native-sessions", options.ngram_native_sessions},
     };
-    infernix::refuse_given_options(given, possible, prefix);
+    infernix::refuse_given_options(given, infernix::option_models_of_architecture(architecture), kind->refusal_prefix);
 }
 
 const char* reasoning_loop_name(infernix::ReasoningLoopAction action) noexcept {

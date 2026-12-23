@@ -27,6 +27,7 @@
 #include "models/inkling2/execution/forward.h"
 #include "models/inkling2/execution/lossless.h"
 #include "models/inkling2/execution/vision.h"
+#include "runtime/prefix_cache/lane_cache.h"
 #include "runtime/prefix_cache/paged_cache.h"
 #include "models/inkling2/program/test_taps.h"
 #include "runtime/speculative/ngram_proposer.h"
@@ -89,6 +90,7 @@ struct BasePlanImpl {
     std::shared_ptr<const ConstraintPlan> constraint; // null: unconstrained
     std::vector<TokenId> tokens;
     std::shared_ptr<const std::vector<PromptImage>> images; // null: a text prompt
+    std::shared_ptr<const std::vector<std::vector<TokenId>>> listings; // PreparedPromptData::listings; null: none
     runtime::RequestPlanSummary summary;
     runtime::ResolvedExecutionOptions options;
     // The prefix cache's keys (frontend PreparedPromptData) and whether the request reuses and publishes.
@@ -112,10 +114,8 @@ struct BasePlanImpl {
 };
 
 // A snapshot source quoted for an admission (Program::hybrid_sources): its snapshot, frontier and anchor path.
-struct QuoteImpl {
-    runtime::prefix_cache::SnapshotRef snapshot;
+struct QuoteImpl : runtime::paged_prefix::PrefixQuote {
     std::uint32_t frontier = 0;
-    std::vector<runtime::prefix_cache::NodeRef> path; // the full blocks below the frontier, root first
 };
 
 struct ContractAccess {
@@ -439,6 +439,7 @@ struct Lane {
     std::vector<TokenId> tokens;       // the prompt, then the committed output and forced tokens
     std::vector<std::uint32_t> forced; // the positions in `tokens` of forced tokens (the penalties count sampled ones)
     std::shared_ptr<const std::vector<PromptImage>> images; // the prompt's images (null: none)
+    std::shared_ptr<const std::vector<std::vector<TokenId>>> listings; // the prompt's numbered tool listings (null: none)
     std::uint32_t prompt_tokens = 0;
     std::uint32_t processed     = 0; // positions whose state the lane holds
     // A resumed request rebuilding its state toward `replay_target`, its paused frontier (advance_replay).
@@ -492,7 +493,7 @@ struct Lane {
     // first: pinned for the lane), the taps still to take, the snapshot frontiers on its path, what it published
     // (withdrawn when its logits go non-finite), the restore its first call waits for and the capture its next call's
     // image writes wait for.
-    struct Prefix {
+    struct Prefix : runtime::paged_prefix::Publication {
         bool reuse = false;
         std::vector<std::uint64_t> hashes, extras;
         std::uint64_t salt = 0; // 0: no decode-route key yet (pause_keys)
@@ -504,12 +505,8 @@ struct Lane {
         // it then serves only requests diverging before that capture, so a full Host tier gives it up before the
         // lineage's newer state (hybrid-prefix-cache-spec §9.3). Empty for a root start or once superseded.
         std::optional<runtime::prefix_cache::SnapshotRef> resume;
-        std::vector<runtime::prefix_cache::NodeRef> published;
-        std::vector<std::uint64_t> captures;
         std::optional<runtime::paged_prefix::RestoreTicket> restore;
         std::uint64_t capture = 0;
-        bool withdraw = false;
-        std::uint64_t saves = 0; // the cache file's saves at the binding (prefix_saves_)
         std::uint32_t deepest_capture = 0; // the deepest frontier the lane's own accepted captures took
     } prefix;
     // --dynamic-ablation (docs/ablate.md): Undecided while a user turn of the prompt is still to be probed, then Stock or
@@ -545,9 +542,7 @@ struct ResumeStateImpl {
     std::uint32_t target  = 0;
     bool generated        = false;
     std::uint64_t capture = 0;
-    // Keeps the Program's record of the lane's capture ids (ProgramImpl::paused_captures_) for as long as this state
-    // lives; null when the lane captured nothing.
-    std::shared_ptr<const void> captures_owner;
+    runtime::paged_prefix::CacheLedger::Paused published; // what the request has put into the prefix cache
 };
 
 class ProgramImpl {
@@ -927,20 +922,8 @@ private:
             drop_prefill_events(lanes_[index]);
             lanes_[index] = Lane{};
             clear_failed_prefix();
-            sweep_paused_captures();
             inkling2::testing::record_known_captures(prefix_ ? prefix_->known_captures() : 0U);
         }
-    }
-    // The capture ids of paused requests whose ResumeState is gone (the Engine dropped a request cancelled while
-    // paused): forgotten (paused_captures_).
-    void sweep_paused_captures() noexcept {
-        std::erase_if(paused_captures_, [&](const PausedCaptures& p) {
-            if (!p.owner.expired()) { return false; }
-            if (prefix_) {
-                for (const std::uint64_t id : p.ids) { prefix_->forget_capture(id); }
-            }
-            return true;
-        });
     }
     // bf16p: forgets a lane's rows with no packed form (a new request, or rejected draft rows the next calls overwrite).
     // A fresh lane's quantized windows (BF16 windows are zeroed with its image).
@@ -1157,7 +1140,7 @@ public:
     void save_prefix_cache_for_shutdown() noexcept;
 
     [[nodiscard]] std::optional<runtime::prefix_cache::PersistResult> prefix_shutdown_save() const {
-        return prefix_shutdown_save_;
+        return ledger_.shutdown_save();
     }
 
     [[nodiscard]] std::uint64_t prefix_epoch() const noexcept { return prefix_ ? prefix_->index().hold_revision() : 0U; }
@@ -1231,14 +1214,11 @@ private:
 
     // A cache whose bookkeeping failed is rebuilt empty once the last lane that maps it is released.
     void clear_failed_prefix() noexcept {
-        if (!prefix_ || !prefix_failed_ ||
+        if (!prefix_ || ledger_.usable() ||
             std::any_of(lanes_.begin(), lanes_.end(), [](const Lane& l) { return l.bound; })) {
             return;
         }
-        prefix_->clear();
-        prefix_withdrawal_ = {}; // its references would name the rebuilt index's entries
-        paused_captures_.clear(); // and so would the capture ids (the cleared cache knows none)
-        prefix_failed_     = false;
+        ledger_.rebuild(*prefix_);
     }
 
     // The Forward over the uploaded call, its head over columns [head_first, head_first + head_columns); `after_embed`
@@ -1271,10 +1251,17 @@ private:
     // caller's (a plain round's lanes of several columns), or the round's commit (a verify call: committed columns only).
     enum class DraftContext : std::uint8_t { Columns, Caller, Commit };
 
-    // A decode or verify call: the Forward with the head over every column, then its columns' context rows: DSpark's
-    // every column (a rejected verify column's rows are overwritten before anything reads them), DFlash2's as `context`.
-    void run_decode_call(std::int32_t columns, DraftContext context) {
-        run_forward(0, columns);
+    // A decode or verify call: the Forward with the head over every column (`screened`: through its screen), then its columns' context
+    // rows: DSpark's every column (a rejected verify column's rows are overwritten before anything reads them), DFlash2's as `context`.
+    void run_decode_call(std::int32_t columns, DraftContext context, bool screened = false) {
+        forward_.set_screened(screened);
+        try {
+            run_forward(0, columns);
+        } catch (...) {
+            forward_.set_screened(false);
+            throw;
+        }
+        forward_.set_screened(false);
         if (drafter_) { drafter_->append(0, columns, device_.stream); }
         if (dflash2_ && context == DraftContext::Columns) { dflash2_->context_columns(columns, device_.stream); }
     }
@@ -1307,20 +1294,30 @@ private:
         return s.top_k == 0 && s.top_p >= 1.0F && s.min_p <= 0.0F && !o_.lossless;
     }
 
-    // The selector draw of a DFlash2 round's row (DFlash2Drafter::stage): a row sampling the whole vocabulary at a
-    // positive temperature passes its temperature and seed, its drafts coupled with its verify columns' draws by their
-    // Gumbel noise (2026-11-26: 3.14 -> 3.48 tokens a round at 7 drafts on the real test's prompts; served, one request,
-    // 323.8 -> 341.3 tok/s); every other row drafts the greedy path. (A top-20 row's drafts coupled by sample()'s
-    // inverse-CDF uniform accepted less than its greedy drafts, 3.33 against 3.49 tokens a round, likely because a rank
-    // is shared only up to the smaller of the two laws' probabilities.)
+    // Every sampled row draws by Gumbel noise, which its drafts share.
+    [[nodiscard]] bool draws_by_noise(const ResolvedSamplingParameters& s) const noexcept {
+        return o_.lossless || s.temperature > 0.0F;
+    }
+
+    // The selector draw of a DFlash2 round's row (DFlash2Drafter::stage): a sampled row's temperature, seed and cuts, its
+    // drafts coupled with its verify columns' draws by their Gumbel noise. For a row that samples the whole vocabulary
+    // 2026-11-26: 3.14 -> 3.48 tokens a round at 7 drafts on the real test's prompts; served, one request, 323.8 -> 341.3
+    // tok/s. A row with top-k, top-p or min-p draws its token as the Gumbel-max of its support, whose noise its drafts
+    // share the same way. (Such a row's drafts coupled by the inverse CDF's uniform accepted less than greedy ones, 3.33
+    // against 3.49 tokens a round: a rank is shared only up to the smaller of the two laws' probabilities.)
     [[nodiscard]] ops::SamplingConfig dflash2_draw(const Lane& lane) const noexcept {
         ops::SamplingConfig draw;
         draw.temperature                    = 0.0F;
         const ResolvedSamplingParameters& s = lane.options.sampling;
-        if (s.temperature > 0.0F && samples_full_vocabulary(s)) {
+        const bool whole                    = samples_full_vocabulary(s);
+        if (s.temperature > 0.0F && (whole || draws_by_noise(s))) {
             draw.temperature     = s.temperature;
             draw.seed            = s.seed;
-            draw.full_vocabulary = true;
+            draw.full_vocabulary = whole;
+            draw.gumbel_max      = !whole;
+            draw.top_k           = s.top_k;
+            draw.top_p           = s.top_p;
+            draw.min_p           = s.min_p;
         }
         return draw;
     }
@@ -1658,10 +1655,11 @@ private:
     // launch; the sample follows it, eagerly, so a constrained row's masks can be filled meanwhile). Its topology
     // depends on those counts only: which lanes the rows are, their tokens and positions are device data (each lane's
     // columns stay one attention group, below the conv ring's and window's wide paths, so no launch names a lane).
-    DecodeGraphExecutable& rows_verify_graph(std::int32_t rows, std::int32_t width) {
-        const std::uint64_t key = (1ULL << 63) | (1ULL << 61) | kForwardOnlyGraph | static_cast<std::uint64_t>(rows) << 8 |
-                                  static_cast<std::uint32_t>(width);
-        return rows_graph(key, [&] { run_decode_call(rows * width, DraftContext::Commit); });
+    // `screened`: its head through the screen, for a call whose every row draws over it.
+    DecodeGraphExecutable& rows_verify_graph(std::int32_t rows, std::int32_t width, bool screened) {
+        const std::uint64_t key = (1ULL << 63) | (1ULL << 61) | kForwardOnlyGraph | (screened ? 1ULL << 60 : 0ULL) |
+                                  static_cast<std::uint64_t>(rows) << 8 | static_cast<std::uint32_t>(width);
+        return rows_graph(key, [&] { run_decode_call(rows * width, DraftContext::Commit, screened); });
     }
 
     // A graph of rounds of several rows by key, captured on first use; the least recently used is destroyed once
@@ -1732,6 +1730,9 @@ private:
     void sample(std::span<const SequenceHandle> rows, std::span<const std::uint32_t> lanes, std::span<const std::int32_t> logit_rows,
                 std::int32_t purpose, runtime::TokenMaskProvider* masks) {
         enqueue_sample(lanes, logit_rows, purpose, masks);
+        if (purpose == ops::kSamplePurposePrefill) { // while the device computes the prompts' last call and draws
+            for (const std::uint32_t lane : lanes) { index_copies(lane, lanes_[lane].processed); }
+        }
         finish_sample(rows.size());
     }
     void sample(std::span<const SequenceHandle> rows, std::span<const std::uint32_t> lanes, std::int32_t logit_row,
@@ -1797,6 +1798,7 @@ private:
         if (lanes.size() > static_cast<std::size_t>(kMaxSampleRows)) { throw std::logic_error("Inkling 2: too many sample rows"); }
         const bool verify = mask_row_zero || !providers.empty();
         staged_masks_     = 0;
+        staged_screened_  = o_.screened_lm_head;
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             if (!verify) { mask_dead_[row] = 0; }
             const Lane& lane                       = lanes_[lanes[row]];
@@ -1809,8 +1811,9 @@ private:
             config.presence_penalty  = s.presence_penalty;
             config.frequency_penalty = s.frequency_penalty;
             config.seed              = s.seed;
-            // The lossless route draws by Gumbel-max (lossless-route.md §3a).
-            config.gumbel_max        = o_.lossless;
+            // Gumbel-max draws, whose noise a drafter's drafts share (dflash2_draw; the lossless route: lossless-route.md
+            // §3a).
+            config.gumbel_max        = draws_by_noise(s);
             config.full_vocabulary   = samples_full_vocabulary(s);
             config.token_counts      = lane.penalties ? lane_counts(lanes[row]) : nullptr;
             nonfinite_[row]          = 0;
@@ -1830,6 +1833,11 @@ private:
                 }
             }
             host_configs_[row] = config;
+            // The sampler keeps at most 20 candidates, and a reasoning ban leaves out four tokens at most: all among the screen's rows. A token
+            // constraint reads its row's whole head.
+            row_screened_[row] = o_.screened_lm_head && config.token_counts == nullptr && config.mask.words == nullptr && !lane.constraint &&
+                                 (s.temperature <= 0.0F || !config.full_vocabulary);
+            staged_screened_   = staged_screened_ && row_screened_[row];
             // Prefill keys the draw by the prompt's next position (the lane has processed the prompt), decode by its
             // last input token's (the lane's last token, processed by this call).
             host_positions_[row] = !positions.empty() ? positions[row]
@@ -1849,6 +1857,21 @@ private:
             stage_constraints(lanes);
         }
         (void)logit_rows;
+    }
+
+    // Whether the staged rows' draw is in the round's own graph: with screened-lm-head those graphs hold the screened head.
+    [[nodiscard]] bool draws_in_graph() const noexcept { return staged_masks_ == 0 && !staged_constraint_ && (!o_.screened_lm_head || staged_screened_); }
+
+    // The sample behind a decode or verify call whose head ran whole (`screened`: through the screen for every row): a row that draws over the
+    // screen beside rows of its own kind does so here too, so what the other rows ask for changes none of its tokens.
+    void sample_behind(bool screened, std::size_t rows, std::span<const std::int32_t> logit_rows) {
+        for (std::size_t row = 0; row < rows && o_.screened_lm_head && !screened;) {
+            std::size_t end = row;
+            while (end < rows && row_screened_[end] && logit_rows[end] == logit_rows[row] + static_cast<std::int32_t>(end - row)) { ++end; }
+            if (end > row) { forward_.screened_columns(logit_rows[row], static_cast<std::int32_t>(end - row), device_.stream); }
+            row = std::max(end, row + 1);
+        }
+        launch_sample(rows, logit_rows, ops::kSamplePurposeDecode);
     }
 
     // The last call's logits rows: the Forward's, or LosslessForward's on the lossless route.
@@ -2033,26 +2056,9 @@ private:
     // The prefix cache (ProgramOptions::prefix_cache): destroyed before the pool its blocks' leases return to.
     std::unique_ptr<runtime::paged_prefix::PrefixCache> prefix_;
     std::uint64_t capture_ids_ = 0;
-    bool prefix_failed_        = false; // clear_failed_prefix
     bool prefix_ssd_wait_      = false; // a quote is reading its source from the SSD tier (hybrid_source_pending)
-    // --prefix-cache-file (attach_prefix_cache_file): the file, its fingerprint, the Host bytes written at the last
-    // save, and the shutdown save's result.
-    std::filesystem::path prefix_file_;
-    std::string prefix_fingerprint_;
-    std::uint64_t prefix_saved_writes_ = 0;
-    std::uint64_t prefix_saves_        = 0; // saves of the cache file that succeeded
-    // Entries a withdrawal found pinned by another lane: withdrawn at a later release or before a save.
-    runtime::prefix_cache::Withdrawal prefix_withdrawal_;
-    // The capture ids a paused request's ResumeState keeps (for a withdrawal after its resume), each with a token the
-    // ResumeState holds: the Engine drops a cancelled paused request's state without telling the Program, so an
-    // expired token's ids are forgotten at the next pause, binding or release (sweep_paused_captures). A resume's
-    // binding takes its ids back (its lane forgets them at its release).
-    struct PausedCaptures {
-        std::weak_ptr<const void> owner;
-        std::vector<std::uint64_t> ids;
-    };
-    std::vector<PausedCaptures> paused_captures_;
-    std::optional<runtime::prefix_cache::PersistResult> prefix_shutdown_save_;
+    // Withdrawals, a failed cache's rebuild (clear_failed_prefix) and --prefix-cache-file (attach_prefix_cache_file).
+    runtime::paged_prefix::CacheLedger ledger_;
     // bf16p: device [kMaximumConcurrency], each lane's lowest appended position with no packed form, and its last
     // reading.
     static constexpr std::uint32_t kNoPosition = 0xFFFFFFFFU;
@@ -2073,6 +2079,8 @@ private:
     // The rows stage_sample left for fill_staged_masks.
     std::array<std::size_t, kMaxSampleRows> staged_rows_{};
     std::size_t staged_masks_ = 0;
+    std::array<bool, static_cast<std::size_t>(kMaxSampleRows)> row_screened_{}; // the staged rows that draw over the screen
+    bool staged_screened_ = false;                                              // all of them
     // Token constraints (constraint_words): device and pinned operands, the plan whose sets each lane's columns hold,
     // and the staged call's rows: each one's descriptor (-1 unconstrained) and step.
     DeviceBuffer constraint_;

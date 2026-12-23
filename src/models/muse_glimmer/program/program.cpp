@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/program/program.h"
+#include "runtime/contract/output_ledger.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 
 #include "infernix/ops/sampling.h"
@@ -82,6 +83,10 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
         plan.taps = layout.add(DFlash2Drafter::kFeatureRowBytes * std::max(spec.chunk, columns), 256, "Muse drafter features");
     }
     plan.winners = layout.add(sizeof(ops::HeadWinner) * columns, 256, "Muse head winners");
+    if (spec.snapshots) {
+        plan.capture_stage = layout.add(kRingLaneBytes + (spec.drafts != 0 ? DFlash2Drafter::kLaneRingBytes : 0), 256,
+                                        "Muse snapshot on its way to the Host");
+    }
     if (!rows.empty()) { plan.moves = layout.add(sizeof(kernels::RowMoves) * kMaxLanes * (kMaxLaneColumns / kernels::kMoveRows), 256, "Muse row moves"); }
     plan.call_words       = layout.add_tensor(DType::I32, {static_cast<int>(CallWords::node_words(columns))}, 256, "Muse decode call words");
     plan.prompt_words     = layout.add_tensor(DType::I32, {static_cast<int>(CallWords::words(spec.chunk))}, 256, "Muse prompt call words");
@@ -310,6 +315,12 @@ void Program::count(std::uint32_t slot, std::span<const TokenId> tokens) {
         upload_pinned(ids.data, unit.data(), unit.size_bytes(), device_.stream);
         ops::increment_token_counts(ids, counts, device_.stream);
     }
+    runtime::testing::penalty_counted().fetch_add(tokens.size(), std::memory_order_relaxed);
+}
+
+void Program::recount(std::uint32_t slot) {
+    const Lane& l = lanes_[slot];
+    if (penalized(l.options.sampling)) { count(slot, runtime::sampled_outputs(l.tokens, l.prompt, l.forced)); }
 }
 
 // ---- --dynamic-ablation ------------------------------------------------------------------------------
@@ -433,36 +444,15 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         if (target >= prompt) { end = std::min(extent, target + plan_.width()); }
     }
     const std::uint32_t pages = pages_through(end);
-    pc::PathPin pins;
-    pc::SnapshotPin image;
-    std::uint32_t borrowed = 0;
+    std::optional<runtime::paged_prefix::QuotePins> pins;
     if (source.quote) {
-        const PrefixQuote& q = *source.quote;
-        if (!prefix_ || source.reused_tokens == 0 || source.reused_tokens >= prompt ||
-            (resume != nullptr && source.reused_tokens >= target) ||
-            q.path.size() != source.reused_tokens / pc::kBlockTokens) {
+        if (!prefix_ || source.reused_tokens == 0 || source.reused_tokens >= prompt || (resume != nullptr && source.reused_tokens >= target)) {
             return {.source_valid = false};
         }
-        auto& index = prefix_->index();
-        if (!index.valid(q.snapshot)) { return {.source_valid = false}; }
-        const auto view = index.snapshot(q.snapshot);
-        if (view.host != pc::CopyState::Resident || view.frontier != source.reused_tokens ||
-            (q.path.empty() ? view.anchor.valid() : view.anchor != q.path.back())) {
-            return {.source_valid = false};
-        }
-        for (const auto node : q.path) {
-            if (!index.valid(node)) { return {.source_valid = false}; }
-            const auto block = index.node(node);
-            if (block.device == pc::CopyState::Resident) {
-                ++borrowed;
-            } else if (block.device == pc::CopyState::Filling || block.host != pc::CopyState::Resident) {
-                return {.source_valid = false};
-            }
-        }
-        pins  = pc::PathPin(index, q.path);
-        image = pc::SnapshotPin(index, q.snapshot);
+        pins = runtime::paged_prefix::pin_quote(*prefix_, *source.quote, source.reused_tokens);
+        if (!pins) { return {.source_valid = false}; }
     }
-    const std::uint32_t needed = pages - borrowed;
+    const std::uint32_t needed = pages - (pins ? pins->resident : 0);
     if (!make_room(needed)) {
         return {.capacity_possible = pages_through(extent) <= plan_.spec.pages,
                 .shortage          = {.main_kv_pages = needed - pool_->available_pages()}};
@@ -481,7 +471,8 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         next.prompt  = prompt;
         next.reused  = source.reused_tokens;
         next.options = base.options;
-        next.media   = base.prompt->media;
+        if (prefix_ && base.prompt->reusable && base.options.allow_prefix_reuse) { next.cached = 0; }
+        next.media = base.prompt->media;
         next.tokens.reserve(static_cast<std::size_t>(prompt) + base.limits.effective_output_tokens);
         next.tokens.assign(base.prompt->token_ids.begin(), base.prompt->token_ids.end());
         next.draws.reserve(next.options.constraint.steps.size());
@@ -505,12 +496,15 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     plan_prefix(next, source.reused_tokens, target);
     if (source.quote) {
         restore_prefix(next, id.value, source, resume != nullptr);
-        pins.release(); // the lane's path holds them now
+        pins->path.release(); // the lane's path holds them now
     }
     if (!indexes_.empty()) {
-        indexes_[id.value]->clear();
-        next.indexed = 0;
+        next.indexed     = 0;
+        next.fresh_index = true;
     }
+    // From the first binding on: a resume goes on with its request's record. Last, since the restore can throw.
+    static_cast<runtime::paged_prefix::Publication&>(next.prefix) =
+        resume != nullptr ? ledger_.resume(std::move(resume->published)) : runtime::paged_prefix::Publication{.saves = ledger_.saves()};
     next.epoch       = ++epoch_;
     next.active      = true;
     lanes_[id.value] = std::move(next);
@@ -548,12 +542,13 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
     } else if (pause_) {
         result.kind = ContextProgress::Kind::Pause;
         Lane& l     = lane(*std::exchange(pause_, std::nullopt));
-        release_prefix(l);
+        runtime::paged_prefix::CacheLedger::Paused published;
+        release_prefix(l, result.published ? &published : nullptr);
         if (result.published) {
             l.pages.clear();
             l.mapped.clear(); // the resumed lane maps its own
             l.permit.release();
-            result.paused.emplace(ResumeState{std::move(l)});
+            result.paused.emplace(ResumeState{std::move(l), std::move(published)});
         }
         l = {};
     } else {
@@ -567,7 +562,7 @@ std::uint32_t Program::pause_replay_tokens(SequenceHandle s) const noexcept {
     // What the resume is expected to restore: the deepest snapshot below the frontier that this binding used or captured.
     const Lane& l   = lanes_[s.lane];
     const auto end  = std::max(l.processed, l.replay_end);
-    const auto kept = std::max(l.prefix.base, l.prefix.captured);
+    const auto kept = l.prefix.deepest();
     return end - (kept < end ? kept : 0);
 }
 
@@ -620,8 +615,8 @@ runtime::ExecutionTiming Program::append_forced_tokens(std::span<const SequenceH
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const auto span = tokens.subspan(i * stride, stride);
         Lane& l         = lane(rows[i]);
+        for (std::uint32_t j = 0; j < stride; ++j) { l.forced.push_back(static_cast<std::uint32_t>(l.tokens.size()) + j); }
         l.tokens.insert(l.tokens.end(), span.begin(), span.end());
-        count(rows[i].lane, span);
     }
     return time.finish();
 }
@@ -757,7 +752,7 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
     result.constrained_draws = std::move(l.draws);
     if (gate_) { result.ablation_gate = ablate::gate_decision(l.gate, *gate_); }
     release_prefix(l);
-    if (l.cached != 0) { result.cache_created_prompt_tokens = l.cached; }
+    result.cache_created_prompt_tokens = l.cached;
     l = {};
     return result;
 }

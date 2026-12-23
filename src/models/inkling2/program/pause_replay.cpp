@@ -4,7 +4,6 @@ namespace infernix::models::inkling2::detail {
 
 bool ProgramImpl::start_pause(SequenceHandle sequence) {
     if (binding_ || pause_ || pending_) { return false; }
-    sweep_paused_captures();
     const std::uint32_t index = lane_of(sequence);
     Lane& lane                = lanes_[index];
     {
@@ -28,10 +27,8 @@ bool ProgramImpl::start_pause(SequenceHandle sequence) {
     saved->lane.prefix.restore.reset();
     saved->lane.prefix.capture = 0;
     saved->lane.constraint_round.clear();
-    if (prefix_ && !saved->lane.prefix.captures.empty()) {
-        saved->captures_owner = std::make_shared<const int>(0);
-        paused_captures_.push_back({saved->captures_owner, saved->lane.prefix.captures});
-    }
+    if (prefix_) { saved->published = ledger_.pause(lane.prefix); }
+    static_cast<runtime::paged_prefix::Publication&>(saved->lane.prefix) = {};
     release(index, true);
     const std::uint32_t frontier = saved->target;
     pause_.emplace(ContractAccess::resume(std::move(saved), frontier));
@@ -61,7 +58,7 @@ std::uint64_t ProgramImpl::pause_publish(std::uint32_t idx) {
     namespace pc     = runtime::prefix_cache;
     Lane::Prefix& p  = lane.prefix;
     const std::uint32_t F = lane.processed;
-    if (!prefix_ || !p.reuse || prefix_failed_ || F == 0) { return 0; }
+    if (!prefix_ || !p.reuse || !ledger_.usable() || F == 0) { return 0; }
     pause_keys(lane);
     publish_blocks(idx, F);
     if (!p.reuse) { return 0; } // bf16p: a row with no packed form
@@ -80,7 +77,7 @@ std::uint32_t ProgramImpl::pause_replay_tokens(SequenceHandle sequence) const no
     if (!valid(sequence)) { return 0; }
     const Lane& lane           = lanes_[ContractAccess::lane(sequence)];
     const std::uint32_t target = lane.replay ? lane.replay_target : lane.processed;
-    if (!prefix_ || !lane.prefix.reuse || prefix_failed_) { return target; }
+    if (!prefix_ || !lane.prefix.reuse || !ledger_.usable()) { return target; }
     namespace pc          = runtime::prefix_cache;
     const std::uint32_t F = lane.processed;
     const bool keyed = F <= lane.prompt_tokens || F / pc::kBlockTokens > lane.prompt_tokens / pc::kBlockTokens;

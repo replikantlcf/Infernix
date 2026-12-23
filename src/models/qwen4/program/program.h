@@ -20,6 +20,7 @@
 #include "models/qwen4/execution/fast_path_flags.h"
 #include "infernix/types.h"
 #include "runtime/contract/execution.h"
+#include "runtime/contract/program_features.h"
 #include "runtime/contract/request.h"
 #include "runtime/contract/resources.h"
 #include "runtime/contract/timing.h"
@@ -395,6 +396,9 @@ inline constexpr std::uint32_t kNgramTreeMaximumPaths = 3;
 // stayed within 3.2 on that prompt (2026-12-08); past 8 columns the dense routes leave their column-invariant SIMT
 // instances (design 11.3). A second path fits only beside a chain of at most kOffloadedTreeColumns / 2 - 1 drafts.
 inline constexpr std::int32_t kOffloadedTreeColumns = 8;
+// --ngram-draft-tokens auto: the longest copies there are (ProgramOptions::ngram_draft_tokens). A round takes the part of a copy
+// that pays (ProgramImpl::copy_choice).
+inline constexpr std::uint32_t kAutoCopies = 15;
 
 struct ProgramOptions {
     std::uint32_t max_context     = 0;
@@ -885,6 +889,16 @@ private:
 
 // The common EngineCore is instantiated once for this model.
 struct RuntimeTypes {
+    static constexpr runtime::ProgramFeatures kFeatures{
+        .round_groups         = runtime::absent("a loop adapter runs at one fixed depth"),
+        .held_finish          = runtime::kBuilt,
+        .binding_cancellation = runtime::absent("a media binding encodes over several polls, which see the cancellation"),
+        .ablation_rebind      = runtime::absent("a cut rewinds the prompt in place"),
+        .score_lookahead      = runtime::absent("not built"),
+        .tap_retries          = runtime::kBuilt,
+        .device_snapshots     = runtime::absent("its prefix cache has no Device snapshot slots"),
+        .queue_prefetch       = runtime::kBuilt,
+    };
     using Frontend          = qwen4::Frontend;
     using PreparedPrompt    = qwen4::PreparedPrompt;
     using NgramArchive      = qwen4::NgramArchive;
