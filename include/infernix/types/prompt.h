@@ -63,6 +63,9 @@ enum class ToolCallParseFallbackReason : std::uint8_t {
     // call whose closing tags were cut off at the region end. A structured response was still
     // produced, so this is surfaced for transparency, not as a fallback-to-text failure.
     TruncatedTail,
+    // A complete call inside a code span the model never closed, where the tool constraint did not hold, to a strict
+    // tool or beyond the one call the request allows: text, as nothing checked it.
+    UnconstrainedCall,
 };
 
 [[nodiscard]] inline constexpr const char*
@@ -82,6 +85,8 @@ tool_call_parse_fallback_reason_name(ToolCallParseFallbackReason reason) noexcep
         return "trailing_content";
     case ToolCallParseFallbackReason::TruncatedTail:
         return "truncated_tail";
+    case ToolCallParseFallbackReason::UnconstrainedCall:
+        return "unconstrained_call";
     }
     return "malformed_structure";
 }
@@ -435,6 +440,13 @@ struct VisionImageBudget {
     std::uint32_t token_edge    = 0;
     std::uint64_t min_pixels    = 0;
     std::uint64_t max_pixels    = 0;
+    // The most vision tokens one image or video may take; 0 where the model states none here.
+    std::uint64_t item_tokens = 0;
+    // The model's own sizing rule: the vision tokens an image of width x height takes under this budget
+    // (`max_long_side`: OwnedMedia::image_max_long_side), 0 for one it refuses. Null where prompt_tokens is the whole
+    // context, so that images and videos have no limit of their own.
+    std::uint64_t (*image_tokens)(const VisionImageBudget& budget, int width, int height,
+                                  std::uint32_t max_long_side) = nullptr;
 };
 
 struct PromptSummary {

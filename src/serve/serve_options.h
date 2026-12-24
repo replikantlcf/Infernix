@@ -60,6 +60,8 @@ struct ServeOptions {
     // the plan to FILE as JSON (serve/plan_report.h) and exit.
     std::filesystem::path plan_path;
     std::string artifact_path;
+    // This executable (build id, size, modification time), set by main; empty: not known.
+    std::string build_identity;
     // --lora PATH: a LoRA adapter applied at runtime (EngineOptions::lora_path).
     std::filesystem::path lora_path;
     // --loop-adapter PATH, --loop-passes N (EngineOptions::loop_adapter_path, loop_passes).
@@ -183,9 +185,11 @@ struct ServeOptions {
     bool use_cuda_graph                    = true;
     bool allow_prefix_reuse                = true;
     std::optional<bool> enable_thinking;
+    // --reasoning-effort: the effort of a request that names none and thinks. `none` is --no-thinking and leaves this unset.
+    std::optional<infernix::ReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
-    // --tolerant-tool-calls on|off: recover complete Qwen calls with malformed wrapper/suffix output and normalize their
-    // values. Unset: the model's default (resolve_model_defaults): on for Qwen4-35B-A3B for now, off (strict) otherwise.
+    // --tolerant-tool-calls on|off: recover complete calls with malformed wrapper/suffix output (Qwen's with normalized
+    // values). Unset: the model's default (resolve_model_defaults): on for Qwen4-35B-A3B for now, off (strict) otherwise.
     std::optional<bool> tolerant_tool_calls;
     // --tool-parameter-names: Open (default) lets a constrained non-strict call name any parameter;
     // Declared limits a tool that declares parameters to those, and a value then keeps a quoted

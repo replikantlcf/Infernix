@@ -324,6 +324,26 @@ void quoted_calls(infernix::text::GrammarCompiler& compiled) {
     }
 }
 
+// A call after a stray backtick on its line (GitHub #123) is free text to the grammar, which reads its token as quoted,
+// and the grammar's call where one follows on the next line. The decoder makes both calls of the turn from every output
+// the grammar admits, and never finds the two in disagreement.
+void calls_in_open_spans(infernix::text::GrammarCompiler& compiled) {
+    const auto bound        = contract(schema({{"type", "string"}}), false);
+    const std::string stray = "Check line 435 (`\\`b_int`) first:";
+    for (const auto& [text, calls] : std::vector<std::pair<std::string, std::size_t>>{
+             {stray + call("a"), 1}, {stray + call("a") + "\n" + call("b"), 2}, {stray + call("a") + call("b"), 2},
+             {stray + call("a") + "` is the format.\n" + call("b"), 1}}) {
+        require(accepts(compiled, *bound, text), "the grammar refused an answer with a call in an open code span");
+        for (const std::size_t width : {std::size_t{1}, std::size_t{3}, std::size_t{7}, text.size()}) {
+            frontend::ToolCallOutputDecoder decoder(bound, 64);
+            for (std::size_t at = 0; at < text.size(); at += width) { (void)feed(decoder, text, at, width); }
+            require(decoder.finish().tool_calls.size() == calls, "a call in an open code span was not read as the turn's");
+        }
+    }
+    // The grammar goes on holding the call it opened after the one in the span.
+    require(!accepts(compiled, *bound, stray + call("a") + "\n" + call("b") + " Done."), "prose after the grammar's call was admitted");
+}
+
 // A raw value holds the whole call's closing lines when more value text follows (a file that documents
 // the call format, Strata #4701, where the value was cut there): the grammar keeps the value open
 // after them, the call still ends at its own closers before the end or the next call's token, and the
@@ -709,6 +729,24 @@ void values_grammar() {
     require(!accepts(compiled, *strict, parameters({{"c", "\"1\""}})), "a string was taken for an integer");
     require(!accepts(compiled, *strict, parameters({{"b", "7"}})), "a strict call closed without a required parameter");
 
+    // IC-D15: optional parameters that admit no value are never named (after their name no token was legal and the
+    // request failed), and the calls without them stay whole. Each reachable state of the walk has a legal token.
+    const Json dead{{"type", "object"},
+                    {"properties",
+                     {{"a", {{"type", "integer"}}},
+                      {"never", false},
+                      {"empty", {{"type", "string"}, {"minLength", 2}, {"maxLength", 1}}},
+                      {"c", {{"type", "integer"}}}}},
+                    {"required", {"c"}},
+                    {"additionalProperties", false}};
+    const auto without = contract(dead, true);
+    require(accepts(compiled, *without, parameters({{"a", "1"}, {"c", "2"}})) && accepts(compiled, *without, parameters({{"c", "2"}})),
+            "a strict call beside parameters without a value was refused");
+    const std::string named = "<tool_call>\n<function=call>\n<parameter=";
+    const auto names        = mask(*without, named);
+    require(allowed(names, 'a') && allowed(names, 'c') && !allowed(names, 'n') && !allowed(names, 'e'),
+            "a strict call could name a parameter that admits no value");
+
     // The observation's cache access covers the values grammar: a request whose session grammar another request
     // compiles (or compiled) but whose values grammar is new built a grammar.
     auto fresh          = compiler();
@@ -1059,6 +1097,7 @@ void run() {
     basic_contracts(compiled);
     selected_contracts(compiled);
     quoted_calls(compiled);
+    calls_in_open_spans(compiled);
     quoted_closers(compiled);
     calls_in_thinking(compiled);
     calls_after_closers(compiled);

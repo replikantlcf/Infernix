@@ -1068,7 +1068,7 @@ void test_unbacked_slot_values() {
     // Another short request's endpoint may take the short endpoint's slot, never the long one's.
     const auto other      = make_tokens(64 * 2, 52);
     const auto other_path = insert_sequence(index, backend, other);
-    const auto slot       = index.acquire_device_slot(index.estimate_priority(0, 128, false));
+    const auto slot       = index.acquire_device_slot(index.estimate_priority(0, 128, false, other_path));
     require(slot.has_value() && index.valid(long_end) && !index.valid(short_end),
             "the least valuable unbacked snapshot must lose its slot first");
     const SnapshotRef other_end =
@@ -1141,6 +1141,37 @@ void test_unsupersede_restores_retention() {
 // A snapshot's Host write only displaces snapshots worth no more than itself (§9.3): a tap just
 // past a conversation's boundary must not push another conversation's boundary out of the Host
 // tier. Rejected, it stays Device-only.
+// IC-D60: a Host tier full of conversations that were each resumed from takes new ones in the end: a conversation resumed from
+// h times outlasts h new ones of its size. A claim offered again counts once.
+void test_refusals_age_the_host_tier() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(8, 0), backend); // room for two images
+    std::uint32_t seed = 860;
+    const auto offer   = [&](unsigned times) {
+        const auto path = insert_sequence(index, backend, make_tokens(256, seed++));
+        std::optional<SnapshotRef> kept;
+        const double claim = index.estimate_priority(0, 256, false, path);
+        for (unsigned i = 0; i < times && !kept; ++i) {
+            if (auto image = index.reserve_host_image(false, claim)) {
+                kept = index.publish_host_snapshot(path[3], 256, {}, std::nullopt, std::move(*image), SnapshotKind::Endpoint).snapshot;
+            }
+        }
+        index.release_path(path);
+        return kept;
+    };
+    const auto once = offer(1), often = offer(1);
+    require(once && often, "the tier has room for the first two");
+    index.note_hit(*once);
+    for (int i = 0; i < 3; ++i) { index.note_hit(*often); }
+
+    require(!offer(5) && index.valid(*once) && index.valid(*often), "a new conversation is worth less than one resumed from");
+    const auto second = offer(1);
+    require(second && !index.valid(*once) && index.valid(*often), "the second new conversation takes the room of the one resumed from once");
+    unsigned kept = 0;
+    for (int i = 0; i < 8; ++i) { kept += offer(1) ? 1U : 0U; }
+    require(kept >= 7 && !index.valid(*often), "the tier kept " + std::to_string(kept) + " of the next 8 conversations");
+    index.check_invariants();
+}
 void test_host_write_admission() {
     RecordingBackend backend;
     // 4 slabs: one tail-less image.
@@ -1880,11 +1911,11 @@ void test_host_image_claims() {
     require(held.has_value() && second.has_value() && index.stats().host_free_slabs == 0,
             "free slabs need no eviction");
     index.check_invariants();
-    require(!index.has_host_image_room(false, index.estimate_priority(0, 64, false) * 0.5) &&
+    require(!index.has_host_image_room(false, index.estimate_priority(0, 64, false, {}) * 0.5) &&
                 index.has_host_image_room(false, std::numeric_limits<double>::infinity()) && index.valid(snap_a.snapshot),
             "asking for room answers as a reservation would, and evicts nothing");
     // Every slab is now owned or reserved: a claim below a's value evicts nothing.
-    const double value_a = index.estimate_priority(0, 64, false);
+    const double value_a = index.estimate_priority(0, 64, false, {});
     require(!index.reserve_host_image(false, value_a * 0.5).has_value() && index.valid(snap_a.snapshot),
             "a reservation must not evict a snapshot worth more than its claim");
     index.check_invariants();
@@ -1906,6 +1937,36 @@ void test_host_image_claims() {
     index.release_host_image(std::move(*second));
     index.release_host_image(std::move(*third));
     require(index.stats().host_free_slabs == 12, "all slabs return");
+    index.check_invariants();
+}
+
+// Conversations that open with the same two blocks and go on with two of their own are worth the same, so a full Host tier
+// takes the newest and gives up the oldest.
+void test_claim_shares_blocks() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(8, 0), backend); // room for two images
+    const auto conversation = [&](std::uint32_t seed) {
+        auto tokens    = make_tokens(128, 80);
+        const auto own = make_tokens(128, seed);
+        tokens.insert(tokens.end(), own.begin(), own.end());
+        return insert_sequence(index, backend, tokens);
+    };
+    std::vector<SnapshotRef> kept;
+    for (const std::uint32_t seed : {81U, 82U}) {
+        const auto path = conversation(seed);
+        auto image      = index.reserve_host_image(false, index.estimate_priority(0, 256, false, path));
+        require(image.has_value(), "the tier has room for the first two");
+        kept.push_back(index.publish_host_snapshot(path[3], 256, {}, std::nullopt, std::move(*image), SnapshotKind::Endpoint).snapshot);
+        index.release_path(path);
+    }
+    require(index.stats().host_free_slabs == 0 && index.valid(kept[0]) && index.valid(kept[1]), "both fill it");
+    const auto path = conversation(83);
+    require(!index.has_host_image_room(false, index.estimate_priority(0, 256, false, {})),
+            "charged for the blocks they share, the third would be worth less than either");
+    auto image = index.reserve_host_image(false, index.estimate_priority(0, 256, false, path));
+    require(image.has_value() && !index.valid(kept[0]) && index.valid(kept[1]), "the third takes the oldest one's room");
+    index.release_host_image(std::move(*image));
+    index.release_path(path);
     index.check_invariants();
 }
 
@@ -2306,6 +2367,112 @@ MatchCandidate match_one(PrefixCacheIndex& index, std::vector<TokenId> prompt) {
     return match.candidates.front();
 }
 
+// IC-D63: the snapshot a turn began from stays as good as any other until the next turn resumes at that turn's endpoint; then
+// it is superseded, with an endpoint the lineage went past. A paused request's resume shows nothing.
+void test_endpoint_keeps_its_source() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(ssd_config(64, 0), backend);
+    const auto longest = make_tokens(256, 310);
+    const std::vector<TokenId> first(longest.begin(), longest.begin() + 64), second(longest.begin(), longest.begin() + 192);
+    std::vector<TokenId> dropped = first; // the second turn's first form, whose reply the client did not keep
+    const auto other = make_tokens(64, 311);
+    dropped.insert(dropped.end(), other.begin(), other.end());
+    const SnapshotRef source = host_endpoint(index, backend, first);
+    const SnapshotRef gone   = host_endpoint(index, backend, dropped);
+    const SnapshotRef end    = host_endpoint(index, backend, second);
+    index.keep_behind(end, source);
+    index.keep_behind(end, end); // itself: nothing
+    require(!index.snapshot(source).superseded && !index.snapshot(gone).superseded, "a turn's source is kept beside its endpoint");
+    index.note_hit(end, false);
+    index.note_hit(end, true, false);
+    require(!index.snapshot(source).superseded, "a paused request's resume, or a decision, does not move the conversation on");
+    index.note_hit(end);
+    index.check_invariants();
+    require(index.snapshot(source).superseded && index.snapshot(gone).superseded && !index.snapshot(end).superseded,
+            "the next turn supersedes the source and the endpoint the lineage went past");
+    index.note_hit(source); // asked for again after all
+    index.note_hit(end);
+    require(!index.snapshot(source).superseded, "one hit supersedes the source once");
+    // A turn paused while it writes: its start is kept behind the pause's snapshot, whose resume does not release it, and passes on
+    // to the turn's endpoint.
+    {
+        const auto whole = make_tokens(256, 312);
+        const SnapshotRef start = host_endpoint(index, backend, {whole.begin(), whole.begin() + 64});
+        const SnapshotRef pause = host_endpoint(index, backend, {whole.begin(), whole.begin() + 128});
+        index.keep_behind(pause, start);
+        index.note_hit(pause, false);
+        require(index.kept_source(pause) == start && !index.kept_source(start).valid(), "the pause's snapshot keeps the turn's start");
+        const SnapshotRef done = host_endpoint(index, backend, {whole.begin(), whole.begin() + 192});
+        (void)index.supersede(pause);
+        index.keep_behind(done, index.kept_source(pause));
+        require(!index.snapshot(start).superseded && index.kept_source(done) == start, "the endpoint takes the start over");
+        index.note_hit(done);
+        require(index.snapshot(start).superseded && !index.kept_source(done).valid(), "the next turn releases it");
+        index.check_invariants();
+    }
+    // The lineage's next turn on: its source is the endpoint before.
+    const SnapshotRef last = host_endpoint(index, backend, longest);
+    index.keep_behind(last, end);
+    index.note_hit(last);
+    require(index.snapshot(end).superseded && !index.snapshot(last).superseded, "each turn on supersedes the one before");
+    index.check_invariants();
+}
+
+// What a full Host tier gives up of such a pair: the endpoint is worth what it was with its source superseded, the kept source a
+// quarter of what it saves, so it goes before the endpoint, but not before a snapshot worth less. Alone again, it is an ordinary one.
+void test_kept_source_value() {
+    const auto longest = make_tokens(1088, 320);
+    const std::vector<TokenId> first(longest.begin(), longest.begin() + 1024);
+    const auto small = make_tokens(128, 321);
+    const auto publish = [&](PrefixCacheIndex& index, RecordingBackend& backend) {
+        CacheCostModel cost;
+        cost.token_seconds = 1.0e-3;
+        index.set_cost(cost);
+        const SnapshotRef source = host_endpoint(index, backend, first);
+        index.note_hit(source);
+        return std::array{source, host_endpoint(index, backend, longest), host_endpoint(index, backend, small)};
+    };
+    RecordingBackend before_backend, backend;
+    PrefixCacheIndex before(ssd_config(64, 0), before_backend), index(ssd_config(64, 0), backend);
+    const auto old = publish(before, before_backend);
+    (void)before.supersede(old[0]);
+    const auto [source, end, other] = publish(index, backend);
+    const double alone = index.snapshot(source).priority;
+    index.keep_behind(end, source);
+    index.check_invariants();
+    require(index.snapshot(end).priority == before.snapshot(old[1]).priority, "the endpoint's value does not see the kept source");
+    require(index.snapshot(source).priority < 0.5 * alone && index.snapshot(source).priority < index.snapshot(end).priority,
+            "the kept source is worth less than the endpoint");
+    require(index.snapshot(source).priority > index.snapshot(other).priority, "a short prompt's snapshot is worth less still");
+    // Images of any claim until one of the pair goes: the other prompt's first, then the source.
+    std::vector<HostImageReservation> images;
+    while (index.valid(source)) {
+        auto image = index.reserve_host_image(false, std::numeric_limits<double>::infinity());
+        require(image.has_value(), "an image of any claim finds room");
+        images.push_back(std::move(*image));
+    }
+    require(!index.valid(other) && index.valid(end), "the short prompt's snapshot goes first, then the source, the endpoint stays");
+    for (HostImageReservation& image : images) { index.release_host_image(std::move(image)); }
+    index.check_invariants();
+    // The endpoint gone, the source is an ordinary snapshot again.
+    RecordingBackend last_backend;
+    PrefixCacheIndex last(ssd_config(64, 0), last_backend);
+    const auto pair = publish(last, last_backend);
+    last.keep_behind(pair[1], pair[0]);
+    Withdrawal owned{.nodes = {}, .snapshots = {pair[1]}};
+    (void)last.withdraw(owned);
+    RecordingBackend single_backend; // the same without the endpoint
+    PrefixCacheIndex single(ssd_config(64, 0), single_backend);
+    CacheCostModel cost;
+    cost.token_seconds = 1.0e-3;
+    single.set_cost(cost);
+    const SnapshotRef ordinary = host_endpoint(single, single_backend, first);
+    single.note_hit(ordinary);
+    require(!last.valid(pair[1]) && last.snapshot(pair[0]).priority == single.snapshot(ordinary).priority,
+            "a source left alone has its full value back");
+    last.check_invariants();
+}
+
 void test_ssd_write_back_and_demotion() {
     RecordingBackend backend;
     PrefixCacheIndex index(ssd_config(16, 64), backend);
@@ -2364,6 +2531,14 @@ void test_ssd_write_back_and_demotion() {
                 candidate.ssd_bytes == (1U << 20U) + (4U << 20U),
             "the candidate reads one block and the image from the SSD");
     require(candidate.ssd_unread_bytes == candidate.ssd_bytes, "nothing of it is being read yet");
+    // The rate a read has measured outlives a new cost model (a restore that times the link brings one), IC-D64.
+    {
+        const CacheCostModel before = index.config().cost;
+        index.set_ssd_rate(7.0e9);
+        index.set_cost(before);
+        require(index.config().cost.ssd_bytes_per_second == 7.0e9, "a new cost model keeps the measured SSD rate");
+        index.set_ssd_rate(before.ssd_bytes_per_second);
+    }
     index.release_host_image(std::move(*image));
     index.release_host_image(std::move(*more));
     index.check_invariants();
@@ -2614,6 +2789,41 @@ void test_ssd_device_slots() {
     index.release_device_slot(*slot);
     for (HostImageReservation& reservation : reservations) { index.release_host_image(std::move(reservation)); }
     index.check_invariants();
+}
+
+// IC-D31: a snapshot in a Device slot whose KV tail only the SSD still holds is no backup there. Taken for one (the most
+// valuable goes first), its SSD copy went and the snapshot stayed in its slot, with an image and no tail anywhere: nothing
+// matched it again, and it kept the slot from new snapshots.
+void test_ssd_keeps_a_slots_last_tail() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(ssd_config(14, 8, 1), backend);
+    auto tokens = make_tokens(158, 340); // two blocks and a tail of 30
+    const auto path = insert_sequence(index, backend, tokens);
+    for (const NodeRef node : path) { backup_node(index, node); }
+    const SnapshotRef tap = publish_at(index, backend, path, tokens, 158, SnapshotKind::Tap);
+    backup_snapshot(index, tap);
+    index.release_path(path);
+    write_back(index); // 2 blocks, the image's 4 slabs and the tail's
+    for (int hit = 0; hit < 4; ++hit) { index.note_hit(tap); } // worth more than what follows
+    {
+        std::vector<HostImageReservation> reservations;
+        while (auto image = index.reserve_host_image(false, std::numeric_limits<double>::infinity())) {
+            reservations.push_back(std::move(*image));
+        }
+        for (HostImageReservation& reservation : reservations) { index.release_host_image(std::move(reservation)); }
+    }
+    (void)index.evict_backed_device_blocks(1000);
+    index.check_invariants();
+    const SnapshotView before = index.snapshot(tap);
+    require(index.valid(tap) && before.device_slot != kNoId && before.host == CopyState::Absent &&
+                before.tail_device_copy == CopyState::Absent && before.ssd == CopyState::Resident,
+            "the fixture's snapshot keeps its slot, and its tail is on the SSD only");
+    (void)host_endpoint(index, backend, make_tokens(128, 341)); // 6 slabs, one is free
+    std::optional<SsdJob> job = index.begin_ssd_write();
+    index.check_invariants();
+    require(!job.has_value(), "a cheaper snapshot's write-back displaced a more valuable one's last tail");
+    require(index.valid(tap) && index.snapshot(tap).ssd == CopyState::Resident, "the snapshot lost its last tail");
+    require(match_one(index, tokens).snapshot == tap, "the snapshot no longer matches its prompt");
 }
 
 void test_ssd_random_stress() {
@@ -2943,6 +3153,48 @@ void test_tap_planner() {
     const auto both = plan_taps(2124, 0, marked, {}, {}, config);
     require(both.size() == 2 && both[0].position == 2109 && both[1].position == 2115,
             "an explicit breakpoint must not displace an earlier semantic boundary");
+
+    // A conversation whose next turn resumes at this turn's endpoint keeps neither mark of its latest turn; a breakpoint
+    // the client names, the structural boundaries and the message boundaries stay.
+    const std::vector<TapHint> latest_turn{{100, TapHintKind::Structural},
+                                           {2990, TapHintKind::MessageBoundary},
+                                           {2993, TapHintKind::Automatic},
+                                           {2993, TapHintKind::Explicit},
+                                           {2996, TapHintKind::GenerationOpener}};
+    const std::vector<TapHint> kept = without_latest_turn(latest_turn);
+    require(kept.size() == 3 && kept[0].kind == TapHintKind::Structural && kept[0].position == 100 &&
+                kept[1].kind == TapHintKind::MessageBoundary && kept[1].position == 2990 &&
+                kept[2].kind == TapHintKind::Explicit && kept[2].position == 2993,
+            "only the generation opener and the automatic marker mark the latest turn");
+    // The tap that stands for the opener is the opener's own, or the automatic marker's of the same turn; not the
+    // system block's end, which other conversations share, nor a marker without an opener behind it.
+    const auto stands = [&](const std::vector<TapHint>& hints, std::uint32_t prompt) {
+        std::vector<std::uint32_t> out;
+        for (const PlannedTap& tap : plan_taps(prompt, 0, hints, {}, {}, config)) {
+            if (tap.opener) { out.push_back(tap.position); }
+        }
+        return out;
+    };
+    const std::vector<TapHint> own{{100, TapHintKind::Structural}, {2996, TapHintKind::GenerationOpener}};
+    const std::vector<TapHint> by_marker{{100, TapHintKind::Structural},
+                                         {2993, TapHintKind::Automatic},
+                                         {2996, TapHintKind::GenerationOpener}};
+    const std::vector<TapHint> first_turn{{2960, TapHintKind::Structural},
+                                          {2993, TapHintKind::Automatic},
+                                          {2996, TapHintKind::GenerationOpener}};
+    const std::vector<TapHint> marker_alone{{100, TapHintKind::Structural}, {2993, TapHintKind::Automatic}};
+    require(stands(own, 3000) == std::vector<std::uint32_t>{2996}, "the opener's tap stands for it");
+    require(stands(by_marker, 3000) == std::vector<std::uint32_t>{2993},
+            "the automatic marker's tap stands for the opener of its cluster");
+    require(stands(first_turn, 3000).empty(), "the end of a shared system block does not stand for the opener");
+    require(stands(marker_alone, 3000).empty(), "a marker without an opener stands for none");
+    // Only an endpoint at or past where the latest reply's ids begin shows that the reply came back.
+    const std::vector<std::uint32_t> replies{1200, 5200};
+    require(resumed_past_latest_reply(5200, replies) && resumed_past_latest_reply(5431, replies),
+            "the latest reply's endpoint shows that the client sent the reply back");
+    require(!resumed_past_latest_reply(5199, replies) && !resumed_past_latest_reply(1300, replies),
+            "an endpoint older than the latest reply shows nothing");
+    require(!resumed_past_latest_reply(5431, {}), "a prompt without reply frontiers shows nothing");
 
     // Without an opener near the end the prompt tail is a flexible tap.
     const std::vector<TapHint> plain{{100, TapHintKind::Structural}};
@@ -3607,7 +3859,8 @@ int main() {
         test_unbacked_slot_values();
         test_unbacked_slot_kept_beside_backed_owner();
         test_unsupersede_restores_retention();
-        test_host_write_admission();
+        test_refusals_age_the_host_tier();
+    test_host_write_admission();
         test_transfer_pins_hold_only_their_block();
         test_infeasible_allocation_evicts_nothing();
         test_host_eviction_operation_counts();
@@ -3630,10 +3883,13 @@ int main() {
         test_host_tier_resize();
         test_host_born_snapshots();
         test_host_image_claims();
+        test_claim_shares_blocks();
         test_queue_holds();
         test_insert_without_attach();
         test_cost_model();
         test_random_stress();
+        test_endpoint_keeps_its_source();
+        test_kept_source_value();
         test_ssd_write_back_and_demotion();
         test_ssd_partial_image();
         test_ssd_eviction_order();
@@ -3641,6 +3897,7 @@ int main() {
         test_ssd_dead_clean_block_counted_once();
         test_ssd_promotion_abort();
         test_ssd_device_slots();
+        test_ssd_keeps_a_slots_last_tail();
         test_ssd_random_stress();
         test_allocation_during_host_shrink();
         test_shrink_counts_held_paths();

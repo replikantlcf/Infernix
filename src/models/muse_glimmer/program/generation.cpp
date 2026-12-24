@@ -1,6 +1,7 @@
 // Muse Glimmer 1.5's calls and rounds (program.h): the words of a call, prompt chunks, draft-and-verify rounds, and the
 // one draw every sampled column takes.
 
+#include "core/pinned_upload.h"
 #include "infernix/ops/sample_top_k.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/sampling_support.h"
@@ -242,6 +243,7 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
     call.head_terms   = plan_.spec.head_terms;
     call.int8_scores  = plan_.spec.int8_scores && prompt;
     call.pv8          = plan_.spec.pv8 && prompt;
+    call.a8           = plan_.spec.a8 && prompt;
     if (logit_rows != 0) { call.logits = logits(logit_rows); }
     call.hidden    = hidden;
     call.columns   = columns;
@@ -326,7 +328,7 @@ Program::Drawn Program::chain_call(std::span<const SequenceHandle> rows, std::sp
         const auto ban    = masks != nullptr ? masks->reasoning_ban(r) : runtime::ReasoningBan{};
         // Past the first column only the drafts, still on the device, tell whether the reasoning is closed.
         drawn.kinds[r] = draw_kind(l, masks != nullptr && masks->constrained(r));
-        const bool head = !plan_.spec.lossless && writes_winners(drawn.columns, plan_.spec.head_terms) && (width == 1 || !ban.active());
+        const bool head = !plan_.spec.lossless && trunk_.writes_winners(drawn.columns, plan_.spec.head_terms) && (width == 1 || !ban.active());
         if (drawn.kinds[r] == DrawKind::Winner && !head) { drawn.kinds[r] = DrawKind::Greedy; }
         for (std::uint32_t c = 0; c < width; ++c) { stage_head(host, drawn.first[r] + c, drawn.kinds[r] == DrawKind::Winner, ban, false); }
     }
@@ -491,6 +493,7 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     call.head_terms  = plan_.spec.head_terms;
     call.int8_scores = plan_.spec.int8_scores;
     call.pv8         = plan_.spec.pv8;
+    call.a8          = plan_.spec.a8;
     call.words       = {static_cast<int*>(plan_.prompt_words.bind(backing_).data), columns};
     upload_pinned(call.words.base, words_.data(), CallWords::words(columns) * sizeof(int), device_.stream);
     call.tables     = static_cast<const int*>(plan_.state.tables.bind(backing_).data);
@@ -846,6 +849,8 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, const Drawn& dr
         }
     }
     Readback& back = readback();
+    // What the host reads of the round. The SMs write it: a snapshot on its way to the Host may hold the copy engine for milliseconds.
+    std::array<PinnedResult, 5> results{};
     if (sampled) {
         upload_pinned(configs, host.data(), total * sizeof(host[0]), stream);
         upload_pinned(positions.data, at.data(), total * sizeof(at[0]), stream);
@@ -857,14 +862,15 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, const Drawn& dr
             ops::apply_token_penalties(adjusted, kVocab, own, prefill ? nullptr : words.ids(), stream);
         }
         draw_columns(drawn, rows, prefill ? ops::kSamplePurposePrefill : ops::kSamplePurposeDecode);
-        CUDA_CHECK(cudaMemcpyAsync(back.tokens.data(), output.data, output.bytes(), cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(back.errors.data(), status.data, status.bytes(), cudaMemcpyDeviceToHost, stream));
+        results[0] = {back.tokens.data(), output.data, output.bytes()};
+        results[1] = {back.errors.data(), status.data, status.bytes()};
     }
-    if (winners) { CUDA_CHECK(cudaMemcpyAsync(back.winners.data(), plan_.winners.bind(backing_).data, total * sizeof(ops::HeadWinner), cudaMemcpyDeviceToHost, stream)); }
+    if (winners) { results[2] = {back.winners.data(), plan_.winners.bind(backing_).data, total * sizeof(ops::HeadWinner)}; }
     if (const std::uint32_t* const flags = plan_.state.unpackable_flags(backing_)) {
-        CUDA_CHECK(cudaMemcpyAsync(back.unpackable.data(), flags, lanes_.size() * sizeof(*flags), cudaMemcpyDeviceToHost, stream));
-        if (drawn.trees) { CUDA_CHECK(cudaMemcpyAsync(back.unpackable_columns.data(), flags + lanes_.size(), total * sizeof(*flags), cudaMemcpyDeviceToHost, stream)); }
+        results[3] = {back.unpackable.data(), flags, lanes_.size() * sizeof(*flags)};
+        if (drawn.trees) { results[4] = {back.unpackable_columns.data(), flags + lanes_.size(), total * sizeof(*flags)}; }
     }
+    store_pinned_group(results, stream);
     const auto index_prompts = [&] { // while the GPU computes the prompts' last call and draws
         for (std::size_t r = 0; prefill && r < rows.size(); ++r) { index_tokens(lane(rows[r]), rows[r].lane, kIndexedPerCall); }
     };

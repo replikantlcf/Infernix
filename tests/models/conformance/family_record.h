@@ -46,6 +46,9 @@ struct FamilyRecord {
     // request and its withdrawal leaves it. Elsewhere it may go with the failed request's (hybrid-prefix-cache-spec §7.8).
     bool neighbour_kept = false;
     bool pause_is_fast_path = false; // the reproducible route holds a request's whole extent unless FastPath::Preemption runs
+    bool always_reasons = false; // the model has no turn without reasoning: a test asks for its least
+    // A token has the same bits in a prompt and in a reply, so the cache keeps replies on the reproducible route too.
+    bool replies_exact = false;
     HostCounts host_counts = HostCounts::Unreported;
     bool cancel_aborts     = false; // Program::abort issues device work when a decoding request is cancelled: a fault there must fire
     memory_exhausted::Coverage memory_coverage = {}; // what the memory scenario's sweep must reach
@@ -54,6 +57,8 @@ struct FamilyRecord {
 
 inline constexpr Absence kQwen35Absent[] = {{"memory", "infernix_qwen3_5_memory_exhausted_real_test runs its steps"}};
 inline constexpr Absence kQwen4Absent[]  = {{"memory", "infernix_qwen4_memory_exhausted_real_test runs its steps"}};
+
+inline constexpr Absence kInklingAbsent[] = {{"waiting", "its Program does not load a waiting request's blocks ahead of its lane"}};
 
 inline constexpr FamilyRecord kFamilies[] = {
     {.name = "qwen3_5", .artifact_variable = "INFERNIX_TEST_ARTIFACT", .pause_is_fast_path = true, .absent = kQwen35Absent},
@@ -68,13 +73,16 @@ inline constexpr FamilyRecord kFamilies[] = {
      .artifact_variable = "INFERNIX_INKLING2_ARTIFACT",
      .kv                = KvCacheStorage::BFloat16,
      .neighbour_kept    = true,
-     .cancel_aborts     = true},
+     .cancel_aborts     = true,
+     .absent            = kInklingAbsent},
     {.name              = "mistral5",
      .artifact_variable = "INFERNIX_TEST_MISTRAL5_FULL",
      .kv                = KvCacheStorage::BFloat16,
+     .always_reasons    = true,
      .host_counts       = HostCounts::Rebuilds},
     {.name              = "muse_glimmer",
      .artifact_variable = "INFERNIX_TEST_MUSE_TARGET_ARTIFACT",
+     .replies_exact     = true,
      .host_counts       = HostCounts::EveryDraw},
 };
 
@@ -143,6 +151,20 @@ struct Run {
 inline Run generate(Engine& engine, const Tokens& ids, std::uint32_t outputs, bool reuse) {
     const GenerationResult result = engine.generate(engine.prepare_tokens(ids), greedy(outputs, reuse));
     return {result.generated_token_ids, result.reused_prompt_tokens, result.cached_block_tokens, result.cache_created_prompt_tokens};
+}
+
+// The same of a conversation, with its prompt's length.
+struct ChatRun {
+    Run run;
+    std::uint32_t prompt = 0;
+};
+inline ChatRun generate_chat(Engine& engine, PromptInput input, std::uint32_t outputs, bool reuse = true) {
+    PreparedPrompt prepared        = engine.prepare(std::move(input));
+    const std::uint32_t tokens     = prepared.summary().prompt_tokens;
+    RequestOptions options         = greedy(outputs, reuse);
+    options.stop.include_model_defaults = true; // declared tools need them
+    const GenerationResult result = engine.generate(std::move(prepared), options);
+    return {{result.generated_token_ids, result.reused_prompt_tokens, result.cached_block_tokens, result.cache_created_prompt_tokens}, tokens};
 }
 
 } // namespace infernix::test::conformance

@@ -96,6 +96,13 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
         const runtime::paged_prefix::PrefixHostLayout host = runtime::paged_prefix::plan_prefix_host_layout(kv.pool.spec.geometry, image, 0);
         out.prefix_slab_bytes               = host.slab_bytes;
         out.prefix_image_slabs              = host.image_slabs;
+        // Copied here first, a snapshot is out of the lanes' way in a fraction of a millisecond. The copy over the link takes
+        // about 7 ms, which the lane's next call, and every call behind it in the stream, waited out. --lossless calls take
+        // far longer than that.
+        if (options.prefix_cache && !options.lossless) {
+            out.capture_stage = image + (options.dspark ? Drafter::kSnapshotBytes : 0U) +
+                                (options.dflash2 && config.dflash2 ? DFlash2Drafter::snapshot_bytes(config) : 0U);
+        }
     }
     out.io        = static_cast<std::uint64_t>(config.text.vocab_size) * 4 * lanes * 2 +
              detail::mask_bytes(options, config.text.vocab_size) + detail::constraint_bytes(options);
@@ -201,6 +208,8 @@ bool Program::hybrid_reclaim(runtime::ContextResourceUsage shortage) { return im
 void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue, std::span<const ResumeState* const> resumes) {
     impl_->hold_queue(queue, resumes);
 }
+bool Program::hybrid_holds_stale() const noexcept { return impl_->holds_stale(); }
+void Program::hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline) noexcept { impl_->hold_continuation(deadline); }
 std::uint32_t Program::pause_replay_tokens(SequenceHandle sequence) const noexcept {
     return impl_->pause_replay_tokens(sequence);
 }

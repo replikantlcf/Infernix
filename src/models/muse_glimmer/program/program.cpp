@@ -57,6 +57,7 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
     if (spec.lanes == 0 || spec.lanes > kMaxLanes || spec.context == 0 || spec.context > kTargetMaxContext ||
         spec.chunk == 0 || spec.chunk > spec.context || spec.drafts >= kMaxDraftWidth ||
         ((spec.int8_scores || spec.pv8) && spec.kv != KvCacheStorage::Int8Group64) ||
+        (spec.weights == WeightPrecision::Q8G128 ? spec.terms || spec.head_terms || (spec.a8 && spec.lossless) : spec.a8) ||
         (spec.lossless && (spec.drafts != 0 || spec.copies != 0 || spec.terms || spec.head_terms || spec.gated ||
                            spec.kv != KvCacheStorage::BFloat16)) ||
         spec.copies > kMaxCopies || (spec.copies != 0 && spec.drafts != 0 && !spec.adaptive) || spec.pages < minimum_pages(spec) ||
@@ -73,8 +74,8 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
     LayoutBuilder layout;
     plan.state     = plan_target_state(layout, spec.lanes, spec.context + spec.overhang(), spec.pages, spec.kv, rows.empty() ? 0 : columns);
     plan.workspace = layout.add(spec.lossless ? TextTrunk::lossless_workspace_bytes(std::max(spec.chunk, columns), spec.context, spec.lora,
-                                                                                    spec.bf16_logits ? std::max(columns, spec.score_rows) : 0)
-                                              : TextTrunk::workspace_bytes(spec.chunk, columns, spec.lora != 0),
+                                                                                    spec.bf16_logits ? std::max(columns, spec.score_rows) : 0, spec.weights)
+                                              : TextTrunk::workspace_bytes(spec.chunk, columns, spec.lora != 0, spec.weights),
                                 256, "Muse trunk workspace");
     plan.sample    = layout.add(ops::sampling_workspace_capacity_bytes(kVocab, 1, sampled), 256, "Muse sampling workspace");
     plan.sample_top = layout.add(ops::sample_top_k_workspace_bytes(kVocab, sampled), 256, "Muse top-k workspace");
@@ -118,8 +119,8 @@ Program::Program(const TextTrunk& trunk, const ProgramLayout& plan, DeviceContex
                  std::unique_ptr<DFlash2Drafter> drafter, std::unique_ptr<VisionTower> vision)
     : trunk_(trunk), plan_(plan), device_(device), arena_(plan.bytes), backing_{arena_.p, arena_.bytes},
       drafter_(std::move(drafter)), vision_(std::move(vision)), widths_(call_widths(plan.spec)) {
-    if (static_cast<bool>(drafter_) != (plan.spec.drafts != 0)) {
-        throw std::invalid_argument("Muse Glimmer: the plan and the drafter disagree");
+    if (static_cast<bool>(drafter_) != (plan.spec.drafts != 0) || trunk.weights() != plan.spec.weights) {
+        throw std::invalid_argument("Muse Glimmer: the plan and the drafter or the weights disagree");
     }
     if (plan.spec.trees()) {
         policy_.emplace(tree_call_rows(plan.spec), plan.spec.lanes);
@@ -446,7 +447,8 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     const std::uint32_t pages = pages_through(end);
     std::optional<runtime::paged_prefix::QuotePins> pins;
     if (source.quote) {
-        if (!prefix_ || source.reused_tokens == 0 || source.reused_tokens >= prompt || (resume != nullptr && source.reused_tokens >= target)) {
+        // A paused request may find its whole state; a fresh one always computes a token.
+        if (!prefix_ || source.reused_tokens == 0 || (resume != nullptr ? source.reused_tokens > target : source.reused_tokens >= prompt)) {
             return {.source_valid = false};
         }
         pins = runtime::paged_prefix::pin_quote(*prefix_, *source.quote, source.reused_tokens);
@@ -487,6 +489,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     }
     next.pages.reserve(pages_through(extent));
     next.permit = std::move(*permit);
+    if (prefix_) { prefix_->order_lane_reuse(id.value); } // the last request's end may still be copied out of the rings
     if (penalized(next.options.sampling)) { clear_counts(id.value); }
     clear_unpackable(id.value);
     if (gate_) {
@@ -509,6 +512,10 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     next.active      = true;
     lanes_[id.value] = std::move(next);
     binding_         = SequenceHandle{this, id.value, epoch_};
+    if (Lane& bound = lanes_[id.value]; resume != nullptr && bound.processed == target) { // nothing to replay
+        bound.replay_end = 0;
+        recount(id.value);
+    }
     return {.reserved = true};
 }
 
@@ -541,7 +548,9 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
         }
     } else if (pause_) {
         result.kind = ContextProgress::Kind::Pause;
-        Lane& l     = lane(*std::exchange(pause_, std::nullopt));
+        const auto slot = pause_->lane;
+        Lane& l         = lane(*std::exchange(pause_, std::nullopt));
+        if (result.published && captures_reply(l, 1)) { capture_reply(l, slot); }
         runtime::paged_prefix::CacheLedger::Paused published;
         release_prefix(l, result.published ? &published : nullptr);
         if (result.published) {
@@ -560,7 +569,8 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
 std::uint32_t Program::pause_replay_tokens(SequenceHandle s) const noexcept {
     if (!valid(s)) { return 0; }
     // What the resume is expected to restore: the deepest snapshot below the frontier that this binding used or captured.
-    const Lane& l   = lanes_[s.lane];
+    const Lane& l = lanes_[s.lane];
+    if (captures_reply(l, 1)) { return 0; }
     const auto end  = std::max(l.processed, l.replay_end);
     const auto kept = l.prefix.deepest();
     return end - (kept < end ? kept : 0);
@@ -742,7 +752,7 @@ DiscardResult Program::abort_pending(PendingBatch&& batch) noexcept {
     return {runtime::ConsumeStatus::Consumed, std::exchange(batch.rows_, 0)};
 }
 
-FinishResult Program::finish(SequenceHandle s) noexcept {
+FinishResult Program::end(SequenceHandle s, bool keep) noexcept {
     FinishResult result;
     if (!valid(s)) { return result; }
     Lane& l                  = lanes_[s.lane];
@@ -751,6 +761,9 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
     result.speculative       = std::move(l.speculation);
     result.constrained_draws = std::move(l.draws);
     if (gate_) { result.ablation_gate = ablate::gate_decision(l.gate, *gate_); }
+    // A block's worth of tokens pays for the snapshot's copy. A decision (publish_endpoint) has no next turn.
+    if (keep && l.options.publish_endpoint && captures_reply(l, runtime::prefix_cache::kBlockTokens)) { capture_reply(l, s.lane); }
+    l.prefix.finished = keep;
     release_prefix(l);
     result.cache_created_prompt_tokens = l.cached;
     l = {};

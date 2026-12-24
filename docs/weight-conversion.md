@@ -105,6 +105,8 @@ The built-in recipes are ordinary Python functions in
 | Recipe | Main representation choices | Additional source |
 |---|---|---|
 | `mistral5_nano` | BF16 text matrices, checkpoint MXFP8 scales and native MXFP4 routed experts | None |
+| `muse_glimmer_1_5_nvfp4` | Meta's NVFP4 release as stored, with its MXFP8 vision tower and DFlash2 drafter ([guide](muse-glimmer.md)) | `dflash2` for the drafter |
+| `muse_glimmer_1_5_int8` | Meta's BF16 release with every text matrix in `q8_g128_fp16` (the scale of a group of 128 its largest value / 127), the embedding and norms in BF16; the NVFP4 release's vision tower and drafter as stored ([guide](muse-glimmer.md#8-bit-weights)) | `vision` (the NVFP4 release) for the tower, `dflash2` for the drafter |
 | `qwen3_6_27b` | Q4/Q5 projections, Q6 vocabulary weights | None |
 | `qwen3_8_27b` | Q4/Q5 projections, Q8 vocabulary weights | None |
 | `qwen3_8_27b_q6` | Q4/Q5 projections, Q6 MLP gate/up, Q8 vocabulary weights | None |
@@ -183,7 +185,9 @@ the artifact was converted with (its `.conversion.json` records them): every ref
 keep its id, format, layout and shape, and each refreshed parameter its binding and Uses, or nothing
 is written. An object a kept parameter or kept Use also reads (an activation divisor shared between the
 drafter and the main model, for example) cannot be refreshed alone: name every component that reads
-it. The new artifact keeps the existing directory, n-gram binding and grafts, records the
+it. `--refresh text=ARTIFACT` also converts the copies of the text head again, the proposal head and the
+2-bit head screens, and is refused without the `--proposal` and `--screen-heads` options they were made
+with. The new artifact keeps the existing directory, n-gram binding and grafts, records the
 refresh under `provenance.refreshed`, and gets its own `artifact_id`. Several components are named
 with commas (`--refresh mtp,dflash2=ARTIFACT`); each must also be in `--components`.
 For NVIDIA's QAD 27B, whose export keeps the MTP decoder layer but omits its stem (`mtp.fc` and the

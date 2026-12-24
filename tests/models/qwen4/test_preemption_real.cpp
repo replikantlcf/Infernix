@@ -52,6 +52,7 @@
 #include "infernix/engine.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -107,6 +108,9 @@ std::size_t common_prefix(const std::vector<infernix::TokenId>& a, const std::ve
                                         .first -
                                     a.begin());
 }
+
+// The most a token after a Replay may lie below a cold prompt's best token, in nats of log-probability.
+constexpr double kReplayMargin = 0.5;
 
 enum class Mode { Plain, Mtp, DFlash2Pairs };
 
@@ -201,6 +205,29 @@ int run_mode(const char* artifact, const char* ngram, Mode mode, const char* dra
                     static_cast<unsigned long long>(rb.scheduling.replayed_tokens),
                     common_prefix(rb.generated_token_ids, solo_b));
         failures += check(ra.scheduling.preemptions + rb.scheduling.preemptions >= 1, "the shared pool forces a pause");
+        // The tokens after a Replay: each is the model's own choice after the text before it, as a cold prompt over that text
+        // reads it, to within what the two routes' rounding moves a near-tie (a Replay that rebuilt another state fails).
+        const auto follows = [&](const std::string& label, const std::vector<infernix::TokenId>& prompt,
+                                 const infernix::GenerationResult& result, const std::vector<infernix::TokenId>& solo) {
+            if (result.scheduling.preemptions != 1) { return 0; } // the counts below are one pause's
+            const auto kept = static_cast<std::size_t>(result.scheduling.replayed_tokens - kPrompt);
+            int bad = check(kept > 0 && common_prefix(result.generated_token_ids, solo) >= kept,
+                            label + ", paused, keeps the " + std::to_string(kept) + " tokens committed before its pause");
+            double worst = 0.0;
+            for (std::size_t i = kept; i < std::min<std::size_t>(kept + 12, result.generated_token_ids.size()); ++i) {
+                std::vector<infernix::TokenId> forced = prompt;
+                forced.insert(forced.end(), result.generated_token_ids.begin(), result.generated_token_ids.begin() + static_cast<std::ptrdiff_t>(i));
+                infernix::RequestOptions options          = greedy(false);
+                options.execution.requested_output_tokens = 1;
+                options.execution.readout_tokens          = {result.generated_token_ids[i]};
+                const infernix::GenerationResult read     = engine.generate(engine.prepare_tokens(forced), options);
+                worst = std::max(worst, static_cast<double>(read.readout.value().top_logprob - read.readout->logprobs.at(0)));
+            }
+            std::printf("  replay: %s's 12 tokens after its pause lie at most %.4f nats below a cold prompt's best\n", label.c_str(), worst);
+            return bad + check(worst <= kReplayMargin, label + ", paused, goes on as a cold prompt over its text would");
+        };
+        failures += follows("A", prompt_a, ra, solo_a);
+        failures += follows("B", prompt_b, rb, solo_b);
         for (const auto& [label, result, solo] :
              {std::tuple<const char*, const infernix::GenerationResult&, const std::vector<infernix::TokenId>&>{"A", ra, solo_a},
               std::tuple<const char*, const infernix::GenerationResult&, const std::vector<infernix::TokenId>&>{"B", rb, solo_b}}) {
@@ -378,6 +405,62 @@ int run_penalty_pause(const char* artifact, const char* ngram) {
 //            Dense8's weights, and the start was refused while the pool asked for them. The plan must fit with a pool
 //            of at least one context and report at least that context, and a start must serve four requests at once.
 //            Offloaded experts keep --max-context x --max-concurrency (their pool grows into the expert cache): skip.
+// A turn that is paused while it writes and then asked for again (IC-D63): it starts where it began, at the end of the reply
+// before it, although the Host tier has filled meanwhile. The pause's snapshot lies inside the reply and cannot serve it.
+int run_pause_keeps_start(const char* artifact, const char* ngram) {
+    std::printf("== a turn paused while it writes, then asked for again\n");
+    infernix::EngineOptions options;
+    options.artifact_path = artifact;
+    if (ngram != nullptr) { options.ngram_volume_path = ngram; }
+    options.max_context          = 2560;
+    options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(2560); // both replies do not fit (run_mode)
+    options.prefill_chunk        = 512;
+    options.kv_cache             = infernix::KvCacheStorage::Int8Group64;
+    options.max_concurrency      = 2;
+    options.max_pending_requests = 4;
+    options.fast_paths           = true;
+    options.context_cache.host_capacity_bytes = 560ULL << 20; // six state images, their blocks and little more
+    infernix::Engine engine(options, infernix::test::engine_host());
+    const auto ask = [&](const std::vector<infernix::TokenId>& prompt, std::uint32_t outputs) {
+        infernix::RequestOptions request          = greedy(true);
+        request.execution.requested_output_tokens = outputs;
+        return engine.submit(engine.prepare_tokens(prompt), request);
+    };
+    // Two chats at their second turn, side by side: the pool pauses one of them, whichever the Engine picks.
+    struct Chat {
+        std::vector<infernix::TokenId> turn;
+        std::uint32_t start = 0; // where its second turn begins: the state behind the first reply's last token
+        infernix::GenerationResult result;
+    };
+    std::array<Chat, 2> chats;
+    for (std::uint32_t c = 0; c < 2; ++c) {
+        std::vector<infernix::TokenId>& turn   = chats[c].turn;
+        turn                                   = synthetic_tokens(700, 31U + c);
+        const infernix::GenerationResult first = ask(turn, 80).wait();
+        turn.insert(turn.end(), first.generated_token_ids.begin(), first.generated_token_ids.end());
+        chats[c].start  = static_cast<std::uint32_t>(turn.size()) - 1U;
+        const auto next = synthetic_tokens(100, 33U + c);
+        turn.insert(turn.end(), next.begin(), next.end());
+    }
+    {
+        auto a = ask(chats[0].turn, kOutputs), b = ask(chats[1].turn, kOutputs);
+        chats[0].result = a.wait();
+        chats[1].result = b.wait();
+    }
+    const Chat& chat = chats[0].result.scheduling.preemptions != 0 ? chats[0] : chats[1];
+    int failures     = check(chat.result.scheduling.preemptions >= 1, "the shared pool pauses a turn while it writes");
+    failures += check(chat.result.reused_prompt_tokens == chat.start, "the turn began at the end of the reply before it");
+    // Two short prompts, worth less than any snapshot of the chats: they take the room of what is superseded.
+    for (std::uint32_t k = 0; k < 2; ++k) { (void)ask(synthetic_tokens(100, 40U + k), 2).wait(); }
+    const infernix::GenerationResult again = ask(chat.turn, 8).wait();
+    const std::uint64_t evictions          = engine.runtime_stats().hybrid_host_snapshot_evictions;
+    std::printf("        prompt %zu, began at %u, paused %llu times, again at %u; Host snapshot evictions %llu\n", chat.turn.size(), chat.start,
+                static_cast<unsigned long long>(chat.result.scheduling.preemptions), again.reused_prompt_tokens,
+                static_cast<unsigned long long>(evictions));
+    failures += check(evictions != 0, "the Host tier was full");
+    return failures + check(again.reused_prompt_tokens == chat.start, "asked for again, it starts where it began");
+}
+
 int run_auto_pool(const char* artifact, const char* ngram) {
     std::printf("== --kv-capacity auto with resident experts: 262,144 tokens, four lanes, INT8 KV\n");
     constexpr std::uint32_t kContext = 262144;
@@ -473,6 +556,7 @@ INFERNIX_REAL_TEST(preemption) {
         if (auto_pool) { failures += run_auto_pool(artifact, ngram); }
         if (plain) {
             failures += run_mode(artifact, ngram, Mode::Plain);
+            failures += run_pause_keeps_start(artifact, ngram);
             failures += run_prompt_pause(artifact, ngram);
         }
         if (penalties) { failures += run_penalty_pause(artifact, ngram); }

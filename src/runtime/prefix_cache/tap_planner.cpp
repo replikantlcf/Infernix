@@ -2,6 +2,7 @@
 #include "runtime/prefix_cache/block_hash.h"
 
 #include <algorithm>
+#include <iterator>
 #include <optional>
 
 namespace infernix::runtime::prefix_cache {
@@ -22,6 +23,8 @@ struct Candidate {
     bool shared = false;
     // The generation opener, or the earlier boundary of its cluster that stands for it.
     bool opener = false;
+    // It marks the conversation's latest turn: the generation opener or the protocol-automatic marker.
+    bool latest_turn = false;
 };
 
 // Moves a position out of any exclusion to the exclusion start, repeatedly.
@@ -50,6 +53,19 @@ TapExclusion media_exclusion(std::uint32_t begin, std::uint32_t end) noexcept {
     return TapExclusion{begin, std::max(end, block_end)};
 }
 
+bool resumed_past_latest_reply(std::uint32_t frontier, std::span<const std::uint32_t> reply_frontiers) noexcept {
+    return !reply_frontiers.empty() && frontier >= reply_frontiers.back();
+}
+
+std::vector<TapHint> without_latest_turn(std::span<const TapHint> hints) {
+    std::vector<TapHint> kept;
+    kept.reserve(hints.size());
+    std::copy_if(hints.begin(), hints.end(), std::back_inserter(kept), [](const TapHint& hint) {
+        return hint.kind != TapHintKind::GenerationOpener && hint.kind != TapHintKind::Automatic;
+    });
+    return kept;
+}
+
 std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t base,
                                   std::span<const TapHint> hints,
                                   std::span<const std::uint32_t> existing_frontiers,
@@ -67,13 +83,13 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
             candidates.push_back({hint.position, Priority::Explicit, true});
             break;
         case TapHintKind::GenerationOpener:
-            candidates.push_back({hint.position, Priority::GenerationOpener, false, true});
+            candidates.push_back({hint.position, Priority::GenerationOpener, false, true, true});
             break;
         case TapHintKind::Structural:
             candidates.push_back({hint.position, Priority::Structural, true});
             break;
         case TapHintKind::Automatic:
-            candidates.push_back({hint.position, Priority::Structural, false});
+            candidates.push_back({hint.position, Priority::Structural, false, false, true});
             break;
         case TapHintKind::MessageBoundary:
             boundaries.push_back(hint.position);
@@ -201,6 +217,7 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
             .placement = flexible ? TapPlacement::Flexible : TapPlacement::Exact,
             .boundary  = candidate.shared,
             .forward   = forward,
+            .opener    = candidate.opener && candidate.latest_turn,
         });
     }
     std::sort(accepted.begin(), accepted.end(),

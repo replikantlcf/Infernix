@@ -62,23 +62,36 @@ void select_target_screen(EngineOptions& o, const artifact::Reader& reader) {
     }
 }
 
+// free-cache-resume, on every weight set and KV format (design §16.2), ahead
+// of its gate: the next turn resumes from its reply as it was decoded, its
+// first token after 32 ms in place of 234.
+bool replies_registered(const EngineOptions& o) {
+    return o.fast_paths && !o.lossless && !o.reference && o.purpose == EnginePurpose::Generation && o.context_cache.enabled &&
+           o.context_cache.host_capacity_bytes != 0;
+}
+
 // The default route's selection joins the named candidates, so every
 // later reader sees one list.
-void select_prompt_paths(EngineOptions& o) {
+void select_default_paths(EngineOptions& o) {
     const bool registered = prompt_paths_registered(o);
     const auto& out = o.fast_path_exclusions;
     for (const auto path : out) {
         const bool prompt = prompt_path_applies(o, path) &&
                             std::find(std::begin(kPromptPaths), std::end(kPromptPaths), path) != std::end(kPromptPaths);
         const bool screen = path == FastPath::ScreenedLmHead && target_screen_registered(o);
-        if (!registered || candidate(o, path) || !(prompt || screen)) {
+        const bool replies = path == FastPath::FreeCacheResume && replies_registered(o);
+        if (candidate(o, path) || !(replies || (registered && (prompt || screen)))) {
             throw std::invalid_argument(std::string("Mistral 5 --no-fast-path ") + fast_path_name(path) +
                                         ": the default route of this configuration does not select it");
         }
     }
+    const auto excluded = [&](FastPath path) { return std::find(out.begin(), out.end(), path) != out.end(); };
+    if (replies_registered(o) && !candidate(o, FastPath::FreeCacheResume) && !excluded(FastPath::FreeCacheResume)) {
+        o.fast_path_candidates.push_back(FastPath::FreeCacheResume);
+    }
     if (!registered) { return; }
     for (const auto path : kPromptPaths) {
-        if (prompt_path_applies(o, path) && !candidate(o, path) && std::find(out.begin(), out.end(), path) == out.end()) {
+        if (prompt_path_applies(o, path) && !candidate(o, path) && !excluded(path)) {
             o.fast_path_candidates.push_back(path);
         }
     }
@@ -205,7 +218,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     if (o.expert_a4_activations && (o.lossless || !o.fast_paths || o.expert_a16_activations)) {
         throw std::invalid_argument("Mistral 5 --expert-a4-activations excludes lossless, reproducible and A16");
     }
-    select_prompt_paths(o);
+    select_default_paths(o);
     const bool target_screen = candidate(o, FastPath::ScreenedLmHead);
     const bool sampled = candidate(o, FastPath::SampledMtpDrafts);
     const bool prompt_mma = candidate(o, FastPath::Bf16PromptMma);
@@ -291,7 +304,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
             }
         } else if (copies.ngram_draft_tokens_auto || copies.ngram_min_match != defaults.ngram_min_match) {
             throw std::invalid_argument("Mistral 5 --ngram-min-match and --ngram-draft-tokens need a copy window of "
-                                        "1-7 drafts");
+                                        "1-15 drafts");
         }
         if (o.speculative.ngram_batch_draft_tokens) {
             throw std::invalid_argument("Mistral 5 copies with one window at every lane count (no --ngram-batch-draft-tokens)");
@@ -368,7 +381,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         throw std::invalid_argument("Mistral 5 --cache-tool-hold-secs must not be negative");
     }
     cache.hybrid.device_snapshot_slots = 0;
-    if (!cache.hybrid.tool_call_hold || !cache.enabled) { cache.hybrid.tool_call_hold = std::chrono::milliseconds{0}; }
+    cache.hybrid.tool_call_hold = cache.enabled ? cache.hybrid.tool_call_hold.value_or(kDefaultToolCallHold) : std::chrono::milliseconds{0};
     // Off until the idle pass is measured to shorten the next turn.
     auto& quiet = cache.hybrid.next_turn_prefill_quiet;
     if (!quiet || !cache.enabled) { quiet = std::chrono::milliseconds{0}; }
@@ -571,9 +584,12 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             // cost all of them their frames. Scoring's calls end at 4096.
             const bool widest = o.purpose == EnginePurpose::Generation && o.kv_cache == KvCacheStorage::Int8Group64 &&
                                 (o.max_concurrency == 1 || (shape.layers && !streamed));
+            // The pages a start with this capacity maps: an explicit one's own, which may be several contexts.
+            const auto requested = o.kv_capacity.mode == KvCapacityMode::Explicit
+                                       ? std::max(minimum, (o.kv_capacity.explicit_tokens + 63) / 64) : minimum;
+            const bool lends = o.purpose == EnginePurpose::Generation && shape.layers && !streamed;
             const auto lendable = [&] {
-                const auto kv = o.kv_capacity.mode == KvCapacityMode::Explicit
-                                    ? std::max(minimum, (o.kv_capacity.explicit_tokens + 63) / 64) : maximum;
+                const auto kv = o.kv_capacity.mode == KvCapacityMode::Explicit ? requested : maximum;
                 const auto wide = m::plan_program(geometry, o, kv, {.vision = false, .prompt = true});
                 const auto used = wide.device_bytes() + Cache::table_bytes(shape, wide.columns());
                 if (used >= budget) { return false; }
@@ -586,7 +602,12 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                 o.prefill_chunk = size;
                 if (size > 4096 && o.max_concurrency > 1 && !lendable()) { continue; }
                 const auto wide = m::plan_program(geometry, o, minimum);
-                if (wide.device_bytes() + Cache::table_bytes(shape, wide.columns()) + Cache::kChunkBytes < budget) { break; }
+                // Beside an explicit capacity above one context the scratch must fit as well, or be lent by the expert cache:
+                // otherwise a narrower chunk starts where this one would be refused.
+                if (wide.device_bytes() + Cache::table_bytes(shape, wide.columns()) + Cache::kChunkBytes < budget &&
+                    (requested == minimum || m::plan_program(geometry, o, requested).device_bytes() <= budget || (lends && lendable()))) {
+                    break;
+                }
                 o.prefill_chunk = 128;
             }
         }
@@ -874,7 +895,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         summary.fast_paths.emplace_back("free-cache-resume");
         summary.prefill_signature += "-free-cache-resume";
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
-                           "Mistral 5 free-cache-resume candidate: replies and pauses resume from their decoded state");
+                           "Mistral 5 free-cache-resume: replies and pauses resume from their decoded state");
     }
     if (candidate(o, FastPath::SampledMtpDrafts)) {
         summary.request_invariant = false;

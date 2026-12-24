@@ -3,6 +3,7 @@
 #include "runtime/prefix_cache/prefix_index_internal.h"
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
 #include <stdexcept>
 #include <utility>
@@ -64,7 +65,9 @@ PrefixCacheIndex::PrefixCacheIndex(const PrefixIndexConfig& config, PrefixIndexB
 }
 
 void PrefixCacheIndex::set_cost(const CacheCostModel& cost) {
-    config_.cost = cost;
+    const double ssd_rate = config_.cost.ssd_bytes_per_second;
+    config_.cost          = cost;
+    if (ssd_rate_measured_) { config_.cost.ssd_bytes_per_second = ssd_rate; }
     for (std::uint32_t index = 0; index < snapshots_.size(); ++index) {
         if (snapshots_[index].occupied) { update_priority(index); }
     }
@@ -215,7 +218,7 @@ AdmissionChoice PrefixCacheIndex::choose(const MatchResult& match,
     return best;
 }
 
-void PrefixCacheIndex::note_hit(SnapshotRef snapshot, bool counted) {
+void PrefixCacheIndex::note_hit(SnapshotRef snapshot, bool counted, bool moves_on) {
     Snapshot& entry = require(snapshot);
     ++counters_.snapshot_hits;
     entry.last_hit_tick = ++tick_;
@@ -225,10 +228,47 @@ void PrefixCacheIndex::note_hit(SnapshotRef snapshot, bool counted) {
     }
     if (!entry.superseded) {
         update_priority(snapshot.index);
-        return;
+    } else {
+        // Resumed from again (a retry, or a second branch): retained until this lineage moves on.
+        retain_again(snapshot.index);
     }
-    // Resumed from again (a retry, or a second branch): retained until this lineage moves on.
-    retain_again(snapshot.index);
+    if (!counted || !moves_on) { return; }
+    const SnapshotRef source = std::exchange(entry.behind, SnapshotRef{});
+    if (source.valid() && valid(source)) {
+        (void)supersede(source, path_tokens(entry, snapshots_[source.index].frontier));
+    }
+}
+
+void PrefixCacheIndex::keep_behind(SnapshotRef snapshot, SnapshotRef source) {
+    if (snapshot == source) { return; }
+    Snapshot& entry = require(snapshot);
+    if (require(source).frontier >= entry.frontier) { return; }
+    entry.behind = source;
+    if (snapshots_[source.index].kind != SnapshotKind::Endpoint) { return; }
+    snapshots_[source.index].kept_for = snapshot;
+    update_priority(source.index);
+    update_priority(snapshot.index);
+}
+
+SnapshotRef PrefixCacheIndex::kept_source(SnapshotRef snapshot) const {
+    const SnapshotRef source = require(snapshot).behind;
+    return source.valid() && valid(source) ? source : SnapshotRef{};
+}
+
+bool PrefixCacheIndex::kept_behind(const Snapshot& snapshot) const noexcept {
+    return !snapshot.superseded && snapshot.kept_for.valid() && valid(snapshot.kept_for) && !snapshots_[snapshot.kept_for.index].superseded;
+}
+
+std::vector<TokenId> PrefixCacheIndex::path_tokens(const Snapshot& snapshot, std::uint32_t from) const {
+    if (from >= snapshot.frontier) { return {}; }
+    std::vector<TokenId> tokens(snapshot.frontier - from);
+    std::uint32_t begin = snapshot.frontier - snapshot.tail_len;
+    for (std::uint32_t p = std::max(from, begin); p < snapshot.frontier; ++p) { tokens[p - from] = snapshot.tail[p - begin]; }
+    for (std::uint32_t node = snapshot.anchor; node != kNoId && begin > from; node = nodes_[node].parent) {
+        begin -= kBlockTokens;
+        for (std::uint32_t p = std::max(from, begin); p < begin + kBlockTokens; ++p) { tokens[p - from] = nodes_[node].tokens[p - begin]; }
+    }
+    return tokens;
 }
 
 void PrefixCacheIndex::retain_again(std::uint32_t index) {
@@ -1265,14 +1305,27 @@ std::optional<std::uint32_t> PrefixCacheIndex::acquire_device_slot(double claim)
     return std::nullopt;
 }
 
-double PrefixCacheIndex::estimate_priority(std::uint32_t base_frontier, std::uint32_t frontier,
-                                           bool tail) const noexcept {
-    // update_priority for a snapshot that has not been published yet: no hits, and the blocks
-    // between its nearest retained snapshot and itself are its own.
+double PrefixCacheIndex::estimate_priority(std::uint32_t base_frontier, std::uint32_t frontier, bool tail,
+                                           std::span<const NodeRef> path) const noexcept {
+    const std::size_t known = std::min<std::size_t>(path.size(), frontier / kBlockTokens);
+    const NodeRef deepest   = known == 0 ? NodeRef{} : path[known - 1];
+    return new_priority(base_frontier, frontier, tail, valid(deepest) ? deepest.index : kNoId);
+}
+
+double PrefixCacheIndex::new_priority(std::uint32_t base_frontier, std::uint32_t frontier, bool tail, std::uint32_t deepest) const noexcept {
+    // update_priority for a snapshot that has not been published yet: no hits, and its own are the blocks past its
+    // nearest retained snapshot that no other retained snapshot keeps.
     if (frontier <= base_frontier) { return inflation_; }
+    std::uint32_t kept = base_frontier / kBlockTokens; // the blocks of the path that stay without it
+    for (std::uint32_t node = deepest; node != kNoId && nodes_[node].depth >= kept; node = nodes_[node].parent) {
+        if (nodes_[node].retained_below != 0) {
+            kept = nodes_[node].depth + 1U;
+            break;
+        }
+    }
     const double saved = config_.cost.prefill_seconds(base_frontier, frontier - base_frontier) -
                          config_.cost.restore_seconds(config_.image_bytes);
-    const std::uint64_t exclusive_blocks = frontier / kBlockTokens - base_frontier / kBlockTokens;
+    const std::uint64_t exclusive_blocks = frontier / kBlockTokens - kept;
     const double size =
         static_cast<double>(config_.image_bytes) +
         static_cast<double>(tail ? config_.block_bytes : 0ULL) +
@@ -1439,8 +1492,8 @@ PublishResult PrefixCacheIndex::publish_image(NodeRef anchor, std::uint32_t fron
         // Make room by evicting a superseded snapshot, otherwise the GDSF minimum, and that one only for a
         // snapshot worth at least as much (GDSF never inserts what it would evict next).
         const std::uint32_t victim = pick_victim(false, kNoId);
-        const double worth         = claim.value_or(estimate_priority(
-            retained_frontier_above(anchor_index, frontier, tail), frontier, !tail.empty()));
+        const double worth         = claim.value_or(new_priority(
+            retained_frontier_above(anchor_index, frontier, tail), frontier, !tail.empty(), anchor_index));
         if (victim == kNoId || (!snapshots_[victim].superseded && snapshots_[victim].priority > worth)) {
             release_image();
             return PublishResult{};
@@ -1483,6 +1536,8 @@ PublishResult PrefixCacheIndex::publish_image(NodeRef anchor, std::uint32_t fron
     snapshot.superseded      = false;
     snapshot.superseded_tick = 0;
     snapshot.passed_by       = kNoId;
+    snapshot.behind          = {};
+    snapshot.kept_for        = {};
     snapshot.hold            = kNoHold;
     ++snapshot_epoch_;
     if (device_slot != kNoId) {
@@ -1505,19 +1560,29 @@ PublishResult PrefixCacheIndex::publish_image(NodeRef anchor, std::uint32_t fron
     return PublishResult{ref_of_snapshot(index), true};
 }
 
+// How often a turn is asked for again, against the reuse the value of any other snapshot takes for granted. 2 to 4 % of the
+// turns of recorded agent sessions were (18 December 2026); most other snapshots are never read either, so a quarter.
+constexpr double kRepeatShare = 0.25;
+
 void PrefixCacheIndex::update_priority(std::uint32_t index) {
     // GDSF value of keeping this snapshot, given that superseded snapshots go first: without it,
     // a request continuing its lineage resumes from the nearest retained snapshot above it and
     // prefills the rest, and evicting it frees its image, its tail and the blocks no other
     // retained snapshot keeps.
-    Snapshot& snapshot                    = snapshots_[index];
-    const std::uint32_t ancestor          = retained_ancestor(index);
+    Snapshot& snapshot     = snapshots_[index];
+    std::uint32_t ancestor = retained_ancestor(index);
+    // What is kept behind this endpoint (keep_behind) counts as gone: for the prefill saved, and for the blocks it shares.
+    const Snapshot* behind = nullptr;
+    if (ancestor != kNoId && snapshot.behind == ref_of_snapshot(ancestor) && snapshots_[ancestor].kept_for == ref_of_snapshot(index)) {
+        behind   = &snapshots_[ancestor];
+        ancestor = retained_ancestor(ancestor);
+    }
     const std::uint32_t ancestor_frontier = ancestor == kNoId ? 0U : snapshots_[ancestor].frontier;
-    const std::uint32_t own               = snapshot.superseded ? 0U : 1U;
+    std::uint32_t own                     = snapshot.superseded ? 0U : 1U;
     std::uint64_t exclusive_blocks        = 0;
-    for (std::uint32_t current = snapshot.anchor;
-         current != kNoId && nodes_[current].retained_below <= own;
-         current = nodes_[current].parent) {
+    for (std::uint32_t current = snapshot.anchor; current != kNoId; current = nodes_[current].parent) {
+        if (behind != nullptr && current == behind->anchor) { ++own; }
+        if (nodes_[current].retained_below > own) { break; }
         ++exclusive_blocks;
     }
     const double saved =
@@ -1528,8 +1593,13 @@ void PrefixCacheIndex::update_priority(std::uint32_t index) {
         static_cast<double>(config_.image_bytes) +
         static_cast<double>(snapshot.tail_len != 0 ? config_.block_bytes : 0ULL) +
         static_cast<double>(exclusive_blocks) * static_cast<double>(config_.block_bytes);
-    const double frequency = 1.0 + static_cast<double>(snapshot.hits);
+    const double frequency = kept_behind(snapshot) ? kRepeatShare : 1.0 + static_cast<double>(snapshot.hits);
     snapshot.priority      = snapshot.priority_base + frequency * cost / std::max(size, 1.0);
+    // The two share their blocks, so by its own bytes the kept one could still look dearer than the endpoint: it never is.
+    if (kept_behind(snapshot)) {
+        snapshot.priority = std::min(snapshot.priority, std::nextafter(snapshots_[snapshot.kept_for.index].priority, 0.0));
+    }
+    if (behind != nullptr) { update_priority(snapshot.behind.index); }
 }
 
 // ---- snapshot ancestry -------------------------------------------------------------------------
@@ -1761,7 +1831,7 @@ void PrefixCacheIndex::remove_snapshot(std::uint32_t index) {
     if (anchor != kNoId) { adjust_live(anchor, -1); }
     if (release_tail) { backend_->release_device_block(tail_device); }
     for (const std::uint32_t other : dependents) { update_priority(other); }
-    if (retained_above != kNoId) { update_priority(retained_above); }
+    if (retained_above != kNoId) { update_priority(retained_above); } // what it kept behind among them: an ordinary one again
     // A retained snapshot on another branch that shared path blocks with this one has them to itself again.
     if (retained) { revalue_sibling(anchor, kNoId, 0); }
     if (held) { refresh_holds(); }

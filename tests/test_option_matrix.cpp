@@ -91,8 +91,11 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--spec", "mtp", "--draft-tokens", "4", "--spec-min-p", "0.1"},
     {"--spec", "dflash2", "--draft-tokens", "8", "--spec-min-p", "0.1"},
     {"--ngram-draft-tokens", "8", "--ngram-tree-nodes", "8"},
+    {"--spec", "dflash2", "--draft-tokens", "auto", "--draft-model", "drafter.infernix", "--draft-tree-nodes", "0"}, // chains: refused where trees are the only choice
+    {"--no-prefix-reuse"},
     {"--spec", "mtp", "--draft-tokens", "3", "--draft-tree-nodes", "auto"},
     {"--no-thinking"},
+    {"--reasoning-effort", "low"},
     {"--ngram-draft-tokens", "8", "--ngram-archive-mib", "64", "--ngram-session-mib", "8"},
     {"--ngram-draft-tokens", "8", "--ngram-session-mib", "8"},
     {"--ngram-draft-tokens", "8", "--ngram-archive-mib", "64", "--ngram-session-mib", "8", "--ngram-native-sessions"},
@@ -156,6 +159,10 @@ std::string outcome(const Kind& kind, std::vector<std::string> arguments) {
         } else if (kind.architecture == models::Architecture::Inkling2Loop) {
             const EngineOptions resolved = runtime::normalize_inkling2_options(std::move(engine), true, {});
             (void)runtime::normalize_inkling2_options(resolved, true);
+            // The metrics and the request log read it, with the prefix cache off too.
+            if (!resolved.context_cache.hybrid.device_snapshot_slots) {
+                throw std::logic_error("Inkling 2's snapshot slots are not resolved");
+            }
         } else if (kind.architecture == models::Architecture::MuseGlimmer) {
             // Without --kv-dtype INT8, and BF16 where the route needs it; a format that was named stays.
             const KvCacheStorage kv = !options.kv_cache_auto ? options.kv_cache
@@ -174,6 +181,30 @@ std::string outcome(const Kind& kind, std::vector<std::string> arguments) {
             if (!drafts(true, false, true) || drafts(false, false, true) || drafts(true, true, true) || drafts(true, false, false)) {
                 throw std::logic_error("Muse Glimmer 1.5's bundled drafter");
             }
+            // An artifact with 8-bit weights: 8-bit prompt activations only where asked for, the embedding always in RAM, no path of the
+            // 4-bit weights. `refusal` is part of the expected message, empty where the options hold.
+            const auto eight_bit = [](const char* what, EngineOptions options, std::string_view refusal) {
+                options.artifact_path = "model.infernix";
+                options.kv_cache_auto = true;
+                const bool a8         = options.a8_activations;
+                std::string got;
+                try {
+                    options = runtime::normalize_muse_glimmer_options(runtime::normalize_muse_glimmer_options(std::move(options), true, true), true, true);
+                    const bool streamed = options.vision_offload == VisionOffload::On;
+                    if (!options.embedding_host || options.a8_activations != a8 || streamed != options.enable_vision) { got = "resolved wrongly"; }
+                } catch (const std::invalid_argument& e) { got = e.what(); }
+                if (refusal.empty() ? !got.empty() : got.find(refusal) == std::string::npos) {
+                    throw std::logic_error(std::string("Muse Glimmer 1.5 with 8-bit weights, ") + what + ": " + (got.empty() ? "accepted" : got));
+                }
+            };
+            eight_bit("no options", {}, "");
+            eight_bit("--a8-activations", {.a8_activations = true}, "");
+            eight_bit("--vision", {.enable_vision = true}, "");
+            eight_bit("--lossless", {.lossless = true}, "");
+            eight_bit("--a8-activations --lossless", {.lossless = true, .a8_activations = true}, "is approximate");
+            eight_bit("--a8-activations --reproducible", {.a8_activations = true, .fast_paths = false}, "is approximate");
+            eight_bit("--fast-path attention-a4-residual", {.fast_path_candidates = {FastPath::AttentionA4Residual}}, "are for the NVFP4 weights");
+            eight_bit("--fast-path prompt-pv8", {.fast_path_candidates = {FastPath::PromptPv8}}, "");
         } else {
             runtime::validate_engine_options(engine, kind.architecture, kind.offloaded);
             (void)runtime::normalize_engine_options(std::move(engine), kind.architecture, kind.offloaded, {});

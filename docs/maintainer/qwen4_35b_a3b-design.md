@@ -1309,6 +1309,43 @@ and battery.
   The host still waits for the call before this one (an event recorded after each such call), so at most two prompt
   calls are in flight and a decode round enqueued next waits behind at most those two.
 - **Last-chunk handoff.** The final chunk's last token goes to the decode graph as Flash-Next does.
+- **An echoing client's turn is one prompt call (2026-12-23).** A turn's last 6 or 7 tokens used to run as a call of
+  their own (below about 600 columns, as one pair call with the head), to leave a snapshot where a client that does not
+  send a reply back token for token resumes its next turn: at the API's automatic marker, which stands for the
+  generation opener ([hybrid prefix cache](hybrid-prefix-cache-spec.md#71-tap-planning), section 7.1). A request that
+  resumed at its latest reply's endpoint, with an earlier reply's reasoning in its history (or thinking off), shows that
+  its client does send replies back so. Its next turn will resume at its own endpoint, and with resident experts it
+  takes no snapshot before that.
+  - **Measured** through `infernix-serve` (Dense8, INT8 KV, `--spec auto --draft-tokens auto --preserve-thinking`, two
+    lanes, one request at a time; a tool-calling conversation of 28 turns, 2.6K to 55K tokens; two starts a build in the
+    order new, old, old, new; RTX 5090, memory at 13,801 MHz under load; the Engine's time to the first token). All 28
+    turns are faster, by 7.2 to 15.9 ms, median 10.7 ms or 12 %:
+
+    | New tokens | Turns | Before | After |
+    |---|---:|---:|---:|
+    | 161-172 | 4 | 45.7 ms | 34.3 ms |
+    | 564-588 | 4 | 60.4 ms | 48.9 ms |
+    | 922-964 | 4 | 67.6 ms | 58.2 ms |
+    | 1,663-1,736 | 8 | 86.7 ms | 76.6 ms |
+    | 2,779-2,898 | 4 | 117.0 ms | 105.6 ms |
+    | 4,866-5,069 | 4 | 186.9 ms | 177.4 ms |
+
+    A client that drops the reasoning (21 turns) keeps its calls and its times: median difference 0.4 ms, -7.9 to 6.4.
+  - **Cost (not timed).** When a reply does not come back as generated after all, or a turn is cancelled and sent again,
+    the next request resumes one turn earlier and computes that turn's new tokens again. The snapshot it needs stays
+    retained until the turn after resumes at this one's endpoint (`keep_behind`, hybrid prefix cache section 9.3). The
+    first form superseded it at once, so in a full Host tier it was the first to go and such a request recomputed the
+    conversation: after 15 turns (17,269 tokens, `--host-context-mib 1500`) it reused nothing and took 586 ms, against
+    13 ms before the change (IC-D63, fixed the same day). In the agent replays of 18
+    December 23 of 1,080 continuing turns (2.1 %) resumed at a snapshot instead of a reply's end, and about 20 of 1,320
+    requests sent a prompt again.
+  - **Reach.** The rule applies to 1,063 of the 1,077 turns of those replays that resumed at a reply's end (the condition
+    applied to their logs). Unchanged: a conversation's first turn, a client that drops reasoning while thinking is on,
+    decisions, breakpoints the client names, and offloaded experts.
+  - **Bits.** On the default route the turn's last tokens now run in its wide call, so its text can change: 50 of 52
+    greedy replies were equal between the builds, 51 between two starts of the old one. `--reproducible` gave the
+    same tokens, resumes and calls in all 36 requests; there, and with `--lossless`, taps sit on the call grid and the
+    rule does not apply.
 
 ## 12. Speculation (D9)
 
@@ -1461,6 +1498,43 @@ and battery.
     (Dense8, INT8 KV, greedy replies of 256 tokens, two servers an arm against the release before, with that day's other
     changes in it): four requests +12 to +15 %, eight +17 to +21 % (1,156 → 1,384 and 1,208 → 1,434 tok/s). Rounds past 8
     columns still take other kernels in attention, so a greedy reply may part from plain decoding's at a near-tie.
+  - **Packed rounds (2026-12-23, resident experts, DFlash2 with `--draft-tokens auto`).** A round of one width gives every
+    row the longest row's columns, so a request whose drafts are safe waits for the others or makes them verify columns that
+    are worth nothing. A packed round's call holds up to 16 columns that each verify something: every request's anchor and
+    drafts follow the previous request's, and every request takes its own number of drafts.
+    - *The call* is a plain round of as many rows: each column has its request's state slot, block table row, window row
+      and position. Only the Ops that need a request's columns together read where they begin
+      ([`packed_rows.h`](../../include/infernix/ops/packed_rows.h)): the GDN's recurrence, head norm and fold, QSA's pooled
+      keys, selection and tail commit, the n-gram convolution and its commit, the draft acceptance. They read it on the
+      device, so one captured graph serves every division of its total. Each request gets the bits of a call of its own
+      (`infernix_ops_recurrent_test packed_rows`; past 8 columns, of a call as wide, whose attention splits its sums alike).
+    - *The totals* are few, so a start captures no more graphs than rectangles took (18 shapes for 19): 4, 6, 8, 12 and 16
+      columns at two requests; 6, 12 and 16 at three; 8, 12 and 16 at four and five; 12 and 16 at six; 16 at seven and eight.
+      Against every possible total they lose at most 0.3 % of the expected speed (3,560 logged rounds).
+    - *The division* (`packed_round.h`): a request offers the tokens it is expected to emit with k drafts, from its drafts'
+      calibrated probabilities or from its copy's bucket. A table over the requests finds the best division of every total
+      exactly, and the round takes the total with the most expected tokens for its measured cycle, a plain round among
+      them. The proposal makes 7 drafts a request up to four requests, then 6, 5, 4 and 3. Expected and emitted tokens a
+      round agree: 5.33 and 5.38 at two requests, 7.70 and 7.79 at three, 14.69 and 14.69 at eight.
+    - *Speed*, served, against the engine before with its rounds of one width (Dense8, INT8 KV, ten prompts, half the
+      replies greedy and half drawn at temperature 0.7, two servers an arm, A B B A, RTX 5090):
+
+      | Requests at once | One width | Packed | | A reply's time | In a batch: a reply's | the batch's |
+      |---:|---:|---:|---:|---:|---:|---:|
+      | 2 | 1,131 tok/s | 1,146 tok/s | +1.4 % | -1.4 % | -2.5 % | -0.1 % |
+      | 3 | 1,278 tok/s | 1,311 tok/s | +2.6 % | -3.5 % | -12.3 % | -5.5 % |
+      | 4 | 1,441 tok/s | 1,528 tok/s | +6.0 % | -5.5 % | -10.4 % | -0.4 % |
+      | 6 | 1,486 tok/s | 1,682 tok/s | +13.2 % | -13.3 % | -20.0 % | -6.2 % |
+      | 8 | 1,658 tok/s | 1,722 tok/s | +3.8 % | -7.5 % | -10.0 % | +1.4 % |
+
+      The rates and the first times are under continuous load (as many clients, each asking again once it is answered; 128
+      replies of up to 384 tokens), the last two columns batches of as many requests (up to 448 tokens); times are means
+      over the replies. The columns go where they are worth most: at three to eight requests JSON, code and lists decoded
+      20 to 150 % faster, explanations and C++ between 11 % slower and 32 % faster, free prose between 8 % faster and 21 %
+      slower (the slow end at six and eight clients). A batch ends with its slowest reply, so as a whole it gains little.
+    - *Quality*, greedy replies of 320 tokens after 144 passages of 512 (books, encyclopaedia, Python, C++), every token
+      judged by the lossless route: plain decoding lies 0.0148 nats a token below its choice and over 1 nat at 3.2 tokens in
+      1,000; rounds of two, three, five and eight requests 0.0126 to 0.0153 nats and at 2.4 to 3.5 in 1,000.
   - **With Qwen's new MTP heads (2026-12-08): DFlash2 stays the auto choice at every lane count.** Build 6e56de6db
     plus the family rename, `infernix_decode_quality_gen`, 16 segments of 512 prompt and 256 new tokens from English
     reference text and Infernix code, prefill chunk 4,096, the artifacts' n-gram tables, greedy and sampled (temperature

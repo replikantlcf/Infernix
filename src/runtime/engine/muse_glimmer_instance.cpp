@@ -35,27 +35,42 @@ constexpr std::uint32_t kScoreRows    = 64;
 // What the kernels' images take as they load, beyond the pages planned_start_device_bytes counts.
 constexpr std::uint64_t kKernelAllowance = 16ULL << 20, kLosslessKernelAllowance = 64ULL << 20;
 // A captured graph's executable: an estimate until the start measures them (MemorySummary names both).
-constexpr std::uint64_t kGraphAllowance = 3ULL << 20;
+// A start with one graph measured 4 MiB with 8-bit weights, one with fourteen 10.
+constexpr std::uint64_t kGraphAllowance = 3ULL << 20, kFirstGraphExtra = 1ULL << 20;
 
 void refuse(bool condition, const char* what) {
     if (condition) { throw std::invalid_argument(std::string("Muse Glimmer 1.5: ") + what); }
 }
 
-// The fast paths: the attention projections' and the head's, of every call, and two of prompt calls over an INT8 history, which need one.
-constexpr std::array kPaths{FastPath::AttentionA4Residual, FastPath::HeadA4Residual3, FastPath::PromptInt8Scores, FastPath::PromptPv8};
-bool applies(FastPath path, const EngineOptions& o) {
-    return !o.lossless && (path == FastPath::AttentionA4Residual || path == FastPath::HeadA4Residual3 || o.kv_cache == KvCacheStorage::Int8Group64);
+// The fast paths: with the NVFP4 weights the attention projections' and the head's, of every call; two of prompt calls over an INT8 history, which need one; and
+// where one of those two or --a8-activations runs, free-cache-resume (2026-12-23, ahead of its gate; a next turn's first token 47 -> 18 ms): a cached reply then
+// holds the bits of decoding, not those of a prompt that repeats it.
+constexpr std::array kPaths{FastPath::AttentionA4Residual, FastPath::HeadA4Residual3, FastPath::PromptInt8Scores, FastPath::PromptPv8,
+                            FastPath::FreeCacheResume};
+bool runs(FastPath path, const EngineOptions& o, bool eight_bit);
+bool prompts_differ(const EngineOptions& o, bool eight_bit) {
+    return o.a8_activations || runs(FastPath::PromptInt8Scores, o, eight_bit) || runs(FastPath::PromptPv8, o, eight_bit);
+}
+bool applies(FastPath path, const EngineOptions& o, bool eight_bit) {
+    if (path == FastPath::FreeCacheResume) { return o.purpose == EnginePurpose::Generation && o.context_cache.enabled && prompts_differ(o, eight_bit); }
+    const bool terms = path == FastPath::AttentionA4Residual || path == FastPath::HeadA4Residual3; // of 4-bit weights
+    return !o.lossless && (terms ? !eight_bit : o.kv_cache == KvCacheStorage::Int8Group64);
 }
 bool listed(const std::vector<FastPath>& paths, FastPath path) { return std::ranges::find(paths, path) != paths.end(); }
 
 // A path runs on the default route and where --fast-path names it.
-bool runs(FastPath path, const EngineOptions& o) {
-    return applies(path, o) && (listed(o.fast_path_candidates, path) || (o.fast_paths && !listed(o.fast_path_exclusions, path)));
+bool runs(FastPath path, const EngineOptions& o, bool eight_bit) {
+    return applies(path, o, eight_bit) && (listed(o.fast_path_candidates, path) || (o.fast_paths && !listed(o.fast_path_exclusions, path)));
 }
-std::vector<std::string> names(const EngineOptions& o, bool (*chosen)(FastPath, const EngineOptions&)) {
+// The cache keeps replies on every route: everywhere else a token has the same bits in a prompt and in a reply.
+bool keeps_replies(const EngineOptions& o, bool eight_bit) {
+    return o.context_cache.enabled && (!prompts_differ(o, eight_bit) || runs(FastPath::FreeCacheResume, o, eight_bit));
+}
+
+std::vector<std::string> names(const EngineOptions& o, bool eight_bit, bool (*chosen)(FastPath, const EngineOptions&, bool)) {
     std::vector<std::string> out;
     for (const FastPath path : kPaths) {
-        if (chosen(path, o)) { out.emplace_back(fast_path_name(path)); }
+        if (chosen(path, o, eight_bit)) { out.emplace_back(fast_path_name(path)); }
     }
     return out;
 }
@@ -100,7 +115,14 @@ bool artifact_has_muse_glimmer_drafter(const artifact::Reader& reader) noexcept 
     return artifact_is_muse_glimmer(reader) && reader.directory().components.contains("dflash2");
 }
 
-EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
+bool artifact_has_eight_bit_muse_glimmer(const artifact::Reader& reader) noexcept {
+    if (!artifact_is_muse_glimmer(reader)) { return false; }
+    try {
+        return parse_text_config(reader.directory()).weight_precision == WeightPrecision::Q8G128;
+    } catch (...) { return false; } // the start says what is wrong
+}
+
+EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool eight_bit) {
     const bool scoring = o.purpose == EnginePurpose::CausalScoring;
     if (o.kv_cache_auto) { o.kv_cache = o.lossless || o.reference ? KvCacheStorage::BFloat16 : KvCacheStorage::Int8Group64; }
     o.kv_cache_auto = false;
@@ -123,12 +145,24 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
                "--lossless has no speculation (no --draft-model or --ngram-draft-tokens)");
     }
     refuse(o.expert_a4_activations || o.expert_a16_activations,
-           "the checkpoint fixes its arithmetic: 4-bit activations in the MLP, 16-bit ones in the attention and the head");
+           eight_bit ? "8-bit weights take 16-bit activations, or in prompts 8-bit ones with --a8-activations"
+                     : "the checkpoint fixes its arithmetic: 4-bit activations in the MLP, 16-bit ones in the attention and the head");
+    refuse(o.a8_activations && !eight_bit,
+           "the NVFP4 checkpoint fixes its arithmetic; --a8-activations is for the artifact with 8-bit weights");
+    refuse(o.a8_activations && (o.lossless || !o.fast_paths), "--a8-activations is approximate: not with --reproducible or --lossless");
+    // Its rows are 2.7 GB in BF16, of which a call reads 13 KB a token.
+    o.embedding_host = o.embedding_host || eight_bit;
     for (const auto* paths : {&o.fast_path_candidates, &o.fast_path_exclusions}) {
         for (const FastPath path : *paths) {
             refuse(std::ranges::find(kPaths, path) == kPaths.end(),
-                   "its fast paths are attention-a4-residual, head-a4-residual-3 and, with --kv-dtype int8, prompt-int8-scores and prompt-pv8");
-            refuse(!applies(path, o), "--fast-path and --no-fast-path take prompt-int8-scores and prompt-pv8 with --kv-dtype int8 only");
+                   "its fast paths are attention-a4-residual, head-a4-residual-3 and, with --kv-dtype int8, prompt-int8-scores, prompt-pv8 and "
+                   "free-cache-resume");
+            refuse(eight_bit && (path == FastPath::AttentionA4Residual || path == FastPath::HeadA4Residual3),
+                   "attention-a4-residual and head-a4-residual-3 are for the NVFP4 weights; this artifact's are 8-bit");
+            refuse(path == FastPath::FreeCacheResume && !applies(path, o, eight_bit),
+                   "free-cache-resume is a choice only beside prompt-int8-scores, prompt-pv8 or --a8-activations: without them a cached reply changes no output, and "
+                   "the prefix cache always keeps it");
+            refuse(!applies(path, o, eight_bit), "--fast-path and --no-fast-path take prompt-int8-scores and prompt-pv8 with --kv-dtype int8 only");
         }
     }
     refuse(!o.fast_path_exclusions.empty() && !o.fast_paths, "--no-fast-path leaves a path out of the default route");
@@ -168,6 +202,7 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
            "--draft-tokens needs the DFlash2 drafter");
     // A round that chooses verifies a tree a request, of the drafter's candidates and of copies together.
     const auto& table = spec.draft_tree_nodes;
+    refuse(spec.draft_trees_off, "--draft-tree-nodes 0 has no meaning here: --draft-tokens N verifies chains of N drafts instead of trees");
     refuse(std::ranges::any_of(table, [&](auto n) { return n != table[0]; }) || (spec.draft_tree_auto && table[0] != 0),
            "--draft-tree-nodes takes one number, the most columns a request takes of a round, or auto");
     refuse(table[0] != 0 && (table[0] < 2 * kRowColumns || table[0] > kMaxLaneColumns || table[0] % kRowColumns != 0),
@@ -180,7 +215,8 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
 
     o.kv_window_cache = KvCacheStorage::BFloat16;
     o.head_screens    = o.head_screens && drafter && !scoring; // the drafter's
-    if (o.vision_offload == VisionOffload::Auto) { o.vision_offload = VisionOffload::Off; }
+    // Beside 8-bit weights the tower's 1.6 GiB are most of what is left for the context, and streaming it costs an image 5 ms.
+    if (o.vision_offload == VisionOffload::Auto) { o.vision_offload = eight_bit && o.enable_vision ? VisionOffload::On : VisionOffload::Off; }
     if (o.prefill_chunk == 0) { o.prefill_chunk = o.lossless ? kLosslessChunk : kDefaultChunk; }
     auto& cache = o.context_cache;
     if (scoring || !cache.enabled || cache.host_capacity_bytes == 0) {
@@ -191,6 +227,9 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
         cache.host_capacity_bytes = 0;
     }
     cache.hybrid.device_snapshot_slots = 0U; // resolved: the metrics and the request log read it
+    auto& hold = cache.hybrid.tool_call_hold;
+    hold       = cache.enabled ? hold.value_or(kDefaultToolCallHold) : std::chrono::milliseconds{0};
+    refuse(hold->count() < 0, "--cache-tool-hold-secs must not be negative");
     if (scoring) {
         o.max_concurrency = 1;
         o.decision_lanes  = 0;
@@ -228,7 +267,9 @@ MuseGlimmerInstance::MuseGlimmerInstance(artifact::MaterializedArtifact&& target
                                .thinking_budget_message = options.thinking_budget_message,
                                .grammar_cache_bytes     = options.grammar_cache_bytes,
                                .vision                  = options.enable_vision,
+                               .media_cache_bytes       = options.media_cache_bytes,
                                .media_live_bytes        = options.media_live_bytes,
+                               .media_preprocess_threads = options.media_preprocess_threads,
                                .ngram_archive           = options.speculative.ngram_archive_bytes != 0,
                                .exact_budget            = !options.fast_paths,
                                .listings                = options.speculative.ngram_draft_tokens != 0}),
@@ -237,7 +278,8 @@ MuseGlimmerInstance::MuseGlimmerInstance(artifact::MaterializedArtifact&& target
 ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, DeviceContext& device, EnginePlan* output) {
     const auto began   = std::chrono::steady_clock::now();
     const artifact::Reader reader(requested.artifact_path);
-    auto options       = normalize_muse_glimmer_options(requested, artifact_has_muse_glimmer_drafter(reader));
+    const bool eight_bit = artifact_has_eight_bit_muse_glimmer(reader);
+    auto options       = normalize_muse_glimmer_options(requested, artifact_has_muse_glimmer_drafter(reader), eight_bit);
     // Before the weights load, so a file that cannot be read fails the start, and a plan, at once.
     std::string chat_template = options.chat_template_path.empty() ? std::string() : read_chat_template(options.chat_template_path);
     const bool scoring = options.purpose == EnginePurpose::CausalScoring;
@@ -247,11 +289,9 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     const bool automatic = options.kv_capacity.mode != KvCapacityMode::Explicit;
     auto& cache          = options.context_cache;
 
-    const auto config = parse_text_config(reader.directory());
-    refuse(config.weight_precision != WeightPrecision::Nvfp4ModelOpt, "only the NVFP4 release runs");
     artifact::Binder binder(reader);
     const auto embedding = options.embedding_host ? artifact::Residency::HostPinned : artifact::Residency::Device;
-    const TextBindings bindings = bind_nvfp4_text(binder, embedding);
+    const TextBindings bindings = bind_text(binder, embedding);
     std::optional<LoraBinding> lora;
     if (!options.lora_path.empty()) { lora.emplace(bind_lora(options.lora_path)); }
     const std::size_t lora_bytes = !lora ? 0 : options.lossless ? lora->lossless_device_bytes() : lora->device_bytes();
@@ -305,14 +345,17 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
                          .shared_chunk = chosen || options.lossless ? 0 : kSharedChunk,
                          .drafts     = drafted ? options.speculative.draft_tokens : 0,
                          .snapshots  = !scoring && options.context_cache.enabled,
+                         .replies    = !scoring && keeps_replies(options, eight_bit),
                          .adaptive   = drafted && options.speculative.draft_tokens_auto,
                          .copies     = options.speculative.ngram_draft_tokens,
                          .copy_match = options.speculative.ngram_min_match,
                          .score_rows = scoring ? kScoreRows : 0,
-                         .terms = runs(FastPath::AttentionA4Residual, options),
-                         .head_terms = runs(FastPath::HeadA4Residual3, options),
-                         .int8_scores  = runs(FastPath::PromptInt8Scores, options),
-                         .pv8          = runs(FastPath::PromptPv8, options),
+                         .terms = runs(FastPath::AttentionA4Residual, options, eight_bit),
+                         .head_terms = runs(FastPath::HeadA4Residual3, options, eight_bit),
+                         .int8_scores  = runs(FastPath::PromptInt8Scores, options, eight_bit),
+                         .pv8          = runs(FastPath::PromptPv8, options, eight_bit),
+                         .weights      = bindings.config.weight_precision,
+                         .a8           = options.a8_activations,
                          .lossless     = options.lossless,
                          .kv           = options.kv_cache,
                          .lora         = lora ? lora->rank : 0,
@@ -328,7 +371,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
         return drafted ? DFlash2Drafter::device_bytes(spec.context, spec.lanes, spec.chunk, call_widths(spec).back(), options.head_screens, spec.trees()) : 0;
     };
     const auto graph_bytes = [&](const ProgramSpec& spec) -> std::uint64_t {
-        return graphs ? kGraphAllowance * graph_count(spec) : 0;
+        return graphs ? kFirstGraphExtra + kGraphAllowance * graph_count(spec) : 0;
     };
     // Everything beside the weights with the smallest pool.
     const auto floor_bytes = [&](const ProgramSpec& spec) -> std::uint64_t {
@@ -366,7 +409,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     };
 
     std::string error;
-    if (device.compute_capability() != 120) { error = "Muse Glimmer 1.5 NVFP4 needs an SM120 device (an RTX 5090)"; }
+    if (device.compute_capability() != 120) { error = "Muse Glimmer 1.5 needs an SM120 device (an RTX 5090)"; }
     const auto host_tier = [&](const VramSnapshot& vram, bool start) -> HostTierSize {
         if (!cache.enabled) { return {}; }
         if (cache.host_capacity_bytes) { return {*cache.host_capacity_bytes, 0}; }
@@ -457,9 +500,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     if (options.dynamic_ablation && !scoring) { program.start_gate(*ablate->sidecar.gate); } // a score is the stock model's
 
     LoadSummary& load = out.load;
-    load.prefill_signature = spec.lossless ? "muse-lossless-1" : spec.terms ? "muse-a4-terms-3" : "muse-a16-invariant";
+    load.prefill_signature = spec.lossless ? "muse-lossless-1" : eight_bit ? "muse-q8-g128-1" : spec.terms ? "muse-a4-terms-3" : "muse-a16-invariant";
     if (spec.int8_scores) { load.prefill_signature += "+int8-scores"; }
     if (spec.pv8) { load.prefill_signature += "+pv8"; }
+    if (spec.a8) { load.prefill_signature += "+a8"; }
+    if (spec.replies && prompts_differ(options, eight_bit)) { load.prefill_signature += "+free-cache-resume"; }
     if (options.reference) { load.prefill_signature += "+reference"; }
     if (cache.enabled) {
         program.start_prefix(cache);
@@ -499,7 +544,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     initialize.complete();
 
     load.architecture      = kTextArchitecture;
-    load.model_name        = "Muse Glimmer 1.5 30B NVFP4";
+    load.model_name        = eight_bit ? "Muse Glimmer 1.5 30B INT8" : "Muse Glimmer 1.5 30B NVFP4";
     if (lora) {
         const std::string source = lora->adapter->weights_path().parent_path().string(), what = lora->describe();
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "LoRA adapter %s: %s; %llu MiB of VRAM",
@@ -513,19 +558,19 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
         if (options.dynamic_ablation && !scoring) { report_ablation_gate(options, *ablate->sidecar.gate); }
     }
     load.cuda_sync_mode    = device.sync_mode();
-    load.weight_formats    = {"bf16", "fp32", "nvfp4_mul"};
+    load.weight_formats    = eight_bit ? std::vector<std::string>{"bf16", "q8_g128_fp16"} : std::vector<std::string>{"bf16", "fp32", "nvfp4_mul"};
     load.prefill_chunk     = spec.chunk;
     load.draft_head_screen = drafted && options.head_screens;
     // With a prompt's own attention arithmetic a cached turn's generated tokens hold the decode route's bits and a prompt's its own:
     // what a later request reuses decides which of the two a token has.
-    load.request_invariant   = !(spec.int8_scores || spec.pv8);
+    load.request_invariant   = !(spec.replies && prompts_differ(options, eight_bit));
     load.fast_paths_disabled = !options.fast_paths;
-    load.fast_paths_applicable = names(options, applies);
-    load.fast_paths            = names(options, runs);
+    load.fast_paths_applicable = names(options, eight_bit, applies);
+    load.fast_paths            = names(options, eight_bit, runs);
     fill_load_stats(load, instance.backing.stats(), false, began,
                     instance.draft_backing ? &instance.draft_backing->stats() : nullptr);
-    out.model_metadata            = base_metadata("muse-glimmer-1.5-30b-nvfp4", kTargetVocabSize, kTargetHiddenSize, kTargetMaxContext);
-    out.model_metadata.weights_id = "nvfp4_mul";
+    out.model_metadata            = base_metadata(eight_bit ? "muse-glimmer-1.5-30b-int8" : "muse-glimmer-1.5-30b-nvfp4", kTargetVocabSize, kTargetHiddenSize, kTargetMaxContext);
+    out.model_metadata.weights_id = eight_bit ? "q8_g128_fp16" : "nvfp4_mul";
     out.model_metadata.parameters = text_parameters();
     out.model_metadata.weight_bytes = weights;
     out.options                     = std::move(options);

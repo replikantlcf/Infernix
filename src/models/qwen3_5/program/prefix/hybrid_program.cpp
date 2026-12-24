@@ -1293,6 +1293,8 @@ void ProgramImpl::complete_hybrid_binding(ContextTransaction& tx, ContextProgres
             prompt.reply_frontiers.empty() || reuse >= prompt.reply_frontiers.back();
         if (reuse != 0 && latest_reply_echoed &&
             index.snapshot(quote.snapshot).kind == pc::SnapshotKind::Endpoint) {
+            // An API's automatic marker keeps its tap a few tokens before: inside the pass (the pair window) it costs
+            // nothing measurable on the 27B (hybrid-prefix-cache-spec §7.1).
             std::erase_if(hints, [](const pc::TapHint& hint) {
                 return hint.kind == pc::TapHintKind::GenerationOpener;
             });
@@ -1337,7 +1339,7 @@ void ProgramImpl::complete_hybrid_binding(ContextTransaction& tx, ContextProgres
     ++counters.admissions;
     if (reuse != 0) {
         // A resume is the request admitted before, recovering: no GDSF frequency.
-        index.note_hit(quote.snapshot, tx.resume == nullptr);
+        index.note_hit(quote.snapshot, tx.resume == nullptr, base.summary.publish_endpoint);
         ++counters.snapshot_hits;
         counters.reused_tokens += reuse;
         index.unpin_snapshot(quote.snapshot);
@@ -1439,20 +1441,26 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
         const bool anchored         = lane.path.size() >= full;
         const bool tail_block_ready = tail == 0 || lane.path.size() > full;
         std::optional<HybridBlockPages> tail_source;
+        const auto own_page = [&] {
+            HybridBlockPages own{.text = text_kv_addresses->logical_page(sequence.kv->text, full)};
+            if (sequence.kv->backend) {
+                own.backend = backend_kv_addresses->logical_page(*sequence.kv->backend, full);
+            }
+            return own;
+        };
         if (anchored && tail != 0) {
             if (tail_block_ready) {
-                tail_source = hybrid_->block(index.node(lane.path[full]).device_id);
+                // A node whose Device copy another sequence's restore is still filling has no readable page yet
+                // (nothing orders this stream behind that copy). The lane then kept its own page, which holds the
+                // same tokens and was written on this stream.
+                const pc::NodeView node = index.node(lane.path[full]);
+                tail_source = node.device == pc::CopyState::Resident ? hybrid_->block(node.device_id) : own_page();
             } else if (finishing && sequence.kv && sequence.text_kv_valid >= tap.frontier &&
                        (!sequence.kv->backend ||
                         backend_kv_valid(sequence) >= hybrid_backend_frontier(tap.frontier))) {
                 // The finishing lane's own partial page holds the tail; it is copied before the
                 // lane releases it.
-                HybridBlockPages own{.text =
-                                         text_kv_addresses->logical_page(sequence.kv->text, full)};
-                if (sequence.kv->backend) {
-                    own.backend = backend_kv_addresses->logical_page(*sequence.kv->backend, full);
-                }
-                tail_source = own;
+                tail_source = own_page();
             }
         }
         // A marked lane's snapshot inside its first block would be keyed by its tokens alone (short_source_allowed).
@@ -1594,7 +1602,7 @@ std::optional<HybridPendingTap> ProgramImpl::hybrid_reserve_tap(SequenceState& s
         .tap    = hybrid_supersede_tap(lane, frontier),
     };
     const std::optional<std::uint32_t> slot = index.acquire_device_slot(
-        index.estimate_priority(lane.last_capture, frontier, frontier % kBlock != 0));
+        index.estimate_priority(lane.last_capture, frontier, frontier % kBlock != 0, lane.path));
     if (!slot) {
         hybrid_undo_supersession(lane, superseded);
         if (!retry) {
@@ -1846,7 +1854,7 @@ void ProgramImpl::hybrid_withdraw(HybridLaneState& lane) {
     lane.owned.clear();
     lane.created.clear();
     pc::PrefixCacheIndex& index = hybrid_->index();
-    (void)index.withdraw(hybrid_withdrawal_);
+    (void)pc::withdraw_failed(index, hybrid_->ssd(), hybrid_withdrawal_);
     // What its captures superseded serves again (unsupersede is a no-op on one already restored).
     for (const HybridSuperseded& entry : lane.superseded) {
         if (entry.snapshot.valid() && index.valid(entry.snapshot)) { index.unsupersede(entry.snapshot); }
@@ -1931,9 +1939,21 @@ pc::SnapshotRef ProgramImpl::hybrid_publish_endpoint(SequenceState& sequence, bo
                 state_store->role(sequence.state.write) == StateImageRole::ActiveMutable) {
                 pc::PrefixCacheIndex& index = hybrid_->index();
                 // The lineage moves past its source here, so a slot it needs comes from its own
-                // lineage before another conversation's snapshot. Undone if no endpoint results.
-                const HybridSupersession superseded{
-                    .resume = hybrid_supersede_resume(lane_state, frontier, sequence.ledger)};
+                // lineage before another conversation's snapshot. Undone if no endpoint results. A turn that took
+                // no snapshot of its own starts again at that source, which then stays until the next turn resumes
+                // at the endpoint (keep_behind) and gives way only where the endpoint finds no room otherwise.
+                // Not a paused turn's own resume point past its prompt: a repeated turn cannot start there, and the start
+                // that one kept passes to this endpoint.
+                pc::SnapshotRef kept, start;
+                if (kind == pc::SnapshotKind::Endpoint && lane_state.resume_snapshot.valid() && index.valid(lane_state.resume_snapshot)) {
+                    if (lane_state.resume_frontier < lane_state.prompt_tokens) {
+                        kept = lane_state.resume_snapshot;
+                    } else {
+                        start = index.kept_source(lane_state.resume_snapshot);
+                    }
+                }
+                HybridSupersession superseded;
+                if (!kept.valid()) { superseded.resume = hybrid_supersede_resume(lane_state, frontier, sequence.ledger); }
                 bool endpoint_published = false;
                 const auto skipped      = [&] {
                     hybrid_undo_supersession(lane_state, superseded);
@@ -1941,9 +1961,14 @@ pc::SnapshotRef ProgramImpl::hybrid_publish_endpoint(SequenceState& sequence, bo
                 };
                 // A pause's resume point takes a slot over any Device-only snapshot that is not pinned or
                 // held, as its Host image is admitted below.
-                const std::optional<std::uint32_t> slot = index.acquire_device_slot(
-                    pausing ? pc::kResumePointClaim
-                            : index.estimate_priority(lane_state.deepest_snapshot, frontier, frontier % kBlock != 0));
+                const double claim = pausing ? pc::kResumePointClaim
+                                             : index.estimate_priority(lane_state.deepest_snapshot, frontier,
+                                                                       frontier % kBlock != 0, lane_state.path);
+                std::optional<std::uint32_t> slot = index.acquire_device_slot(claim);
+                if (!slot && kept.valid()) {
+                    superseded.resume = hybrid_supersede_resume(lane_state, frontier, sequence.ledger);
+                    slot              = index.acquire_device_slot(claim);
+                }
                 if (!slot) { skipped(); }
                 if (slot) {
                     try {
@@ -2010,16 +2035,29 @@ pc::SnapshotRef ProgramImpl::hybrid_publish_endpoint(SequenceState& sequence, bo
                             } else {
                                 ++hybrid_->counters().endpoints_created;
                             }
-                            // Superseded first, so the Host write below can take its slabs.
-                            (void)hybrid_supersede_resume(lane_state, lane_state.deepest_snapshot,
-                                                          sequence.ledger);
+                            // Superseded first, so the Host write below can take its slabs; a kept one only if the
+                            // write finds none.
+                            if (!kept.valid()) {
+                                (void)hybrid_supersede_resume(lane_state, lane_state.deepest_snapshot,
+                                                              sequence.ledger);
+                            }
                             // A pause's resume point goes to the Host over any retained snapshot that is
                             // not pinned or held (a refused image would be lost with its Device slot, and
                             // the resume would replay); its retention priority is its own afterwards.
-                            (void)hybrid_->start_snapshot_host_write(
-                                published.snapshot, device.stream, device.transfer_stream,
-                                pausing ? std::optional<double>(pc::kResumePointClaim)
-                                        : std::nullopt);
+                            const auto write = [&] {
+                                return hybrid_->start_snapshot_host_write(
+                                    published.snapshot, device.stream, device.transfer_stream,
+                                    pausing ? std::optional<double>(pc::kResumePointClaim) : std::nullopt);
+                            };
+                            if (!write() && kept.valid() && hybrid_->host_tier()) {
+                                (void)hybrid_supersede_resume(lane_state, lane_state.deepest_snapshot, sequence.ledger);
+                                (void)write();
+                            }
+                            if (lane_state.resume_snapshot.valid() && index.valid(lane_state.resume_snapshot)) {
+                                index.keep_behind(published.snapshot, std::exchange(lane_state.resume_snapshot, pc::SnapshotRef{}));
+                            } else if (start.valid() && index.valid(start)) {
+                                index.keep_behind(published.snapshot, start);
+                            }
                         } else if (published.device_adopted) {
                             // The identical snapshot had lost its Device image and took this one's slot: the
                             // lane's image is its own now, and backs it on the Host where it has no copy.

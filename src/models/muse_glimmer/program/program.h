@@ -52,6 +52,7 @@ struct ProgramSpec {
     std::uint32_t shared_chunk = 0; // a prompt call's columns while other lanes are active; 0: chunk
     std::uint32_t drafts = 0; // the most positions of the drafter's block a round verifies; 0: no drafter
     bool snapshots       = false; // the prefix cache takes snapshots of the lanes
+    bool replies         = false; // it keeps the state after a reply and at a pause too (Program::capture_reply)
     bool adaptive        = false; // each round chooses what it verifies (draft_policy.h); false: always a chain of `drafts`
     std::uint32_t copies = 0;     // the most tokens copied from a lane's own history a round verifies; 0: none
     std::uint32_t copy_match = 12; // the fewest tokens a copy's source must share with the lane's end
@@ -61,6 +62,8 @@ struct ProgramSpec {
     bool head_terms          = false; // head-a4-residual-3: TrunkCall::head_terms
     bool int8_scores         = false; // prompt-int8-scores, over an INT8 history: TrunkCall::int8_scores
     bool pv8                 = false; // prompt-pv8, the same: TrunkCall::pv8
+    WeightPrecision weights  = WeightPrecision::Nvfp4ModelOpt; // the trunk's matrices
+    bool a8                  = false; // --a8-activations: TrunkCall::a8 of the prompt calls, with 8-bit weights
     bool lossless            = false; // --lossless: the trunk's exact route, every call eager
     KvCacheStorage kv        = KvCacheStorage::BFloat16; // the global layers' (--kv-dtype): BF16 or INT8-G64
     std::uint32_t lora       = 0;     // --lora: the adapter's rank, whose terms need more workspace; 0: none
@@ -159,8 +162,8 @@ public:
     [[nodiscard]] CommitResult commit(PendingBatch&&, std::span<const runtime::CommitDecision>, runtime::CommitObservation,
                                       runtime::ExecutionTiming* = nullptr);
     [[nodiscard]] DiscardResult abort_pending(PendingBatch&&) noexcept;
-    [[nodiscard]] FinishResult finish(SequenceHandle) noexcept;
-    [[nodiscard]] FinishResult abort(SequenceHandle s) noexcept { return finish(s); }
+    [[nodiscard]] FinishResult finish(SequenceHandle s) noexcept { return end(s, true); }
+    [[nodiscard]] FinishResult abort(SequenceHandle s) noexcept { return end(s, false); }
     void fail_all_cleanup() noexcept;
     void shutdown_cleanup() noexcept;
     [[nodiscard]] bool recover_after_failure() noexcept;
@@ -189,10 +192,16 @@ public:
     [[nodiscard]] std::uint32_t hybrid_resume_grid() const noexcept { return 1; }
     [[nodiscard]] std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept { return {}; }
     [[nodiscard]] CacheStats hybrid_stats() const noexcept;
+    // A waiting request's blocks that lie only on the Host or the SSD tier go to spare pages while it waits.
+    [[nodiscard]] std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan& base, bool spare_only);
+    [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept { return prefix_ ? prefix_->prefetch_room() : 0; }
     [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept { return prefix_ ? prefix_->index().hold_revision() : 0; }
-    [[nodiscard]] bool hybrid_holds_stale() const noexcept { return false; }
+    [[nodiscard]] bool hybrid_holds_stale() const noexcept { return prefix_ && tool_holds_.stale(*prefix_); }
     void hybrid_hold_queue(std::span<const RequestBasePlan* const>, std::span<const ResumeState* const>);
-    void hybrid_hold_continuation(std::chrono::steady_clock::time_point) noexcept {}
+    // Keeps what the turn after the request finished last resumes from, behind every waiting request's, until `deadline`.
+    void hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline) noexcept {
+        if (prefix_) { tool_holds_.place(*prefix_, deadline); }
+    }
     [[nodiscard]] std::optional<runtime::prefix_cache::PersistResult> save_prefix_cache_now(const CancellationView&);
     void maintain() {
         (void)hybrid_poll_storage();
@@ -227,6 +236,8 @@ private:
         }
     };
 
+    // Ends a request; `keep`: its reply stays in the prefix cache for the conversation's next turn.
+    [[nodiscard]] FinishResult end(SequenceHandle s, bool keep) noexcept;
     [[nodiscard]] bool valid(SequenceHandle) const noexcept;
     [[nodiscard]] Lane& lane(SequenceHandle);
     void require_idle(const char* what) const;
@@ -368,6 +379,19 @@ private:
     [[nodiscard]] std::uint32_t next_chunk(const Lane& l) const noexcept;
     // After a prompt call: its full blocks enter the cache, and the snapshots it reached are taken.
     void publish_prefix(Lane& l, std::uint32_t slot);
+    // The lane reads block `block` from the cache's page from now on.
+    void map_shared(Lane& l, std::uint32_t slot, std::size_t block, DeviceKVPageHandle page);
+    // The state after a reply, or at a pause past the prompt, under the keys of a later prompt that holds the reply: whether it is worth
+    // keeping, at least `gain` tokens past the lane's deepest snapshot, and the snapshot. A failure costs the snapshot alone.
+    [[nodiscard]] bool captures_reply(const Lane& l, std::uint32_t gain) const noexcept;
+    void capture_reply(Lane& l, std::uint32_t slot) noexcept;
+    // What a request may start from: its prompt, or a reply paused past it, whose last token is pending.
+    [[nodiscard]] bool resumes_reply(const RequestBasePlan& base, const ResumeState* resume) const noexcept {
+        return plan_.spec.replies && resume != nullptr && resume->frontier() >= base.limits.prompt_tokens;
+    }
+    [[nodiscard]] std::span<const TokenId> source_tokens(const RequestBasePlan& base, const ResumeState* resume) const noexcept {
+        return resumes_reply(base, resume) ? std::span<const TokenId>(resume->saved.tokens) : std::span<const TokenId>(base.prompt->token_ids);
+    }
     // `paused`: the request pauses, and its record of what it published goes there.
     void release_prefix(Lane& l, runtime::paged_prefix::CacheLedger::Paused* paused = nullptr) noexcept;
     // Whether requests may use the cache now. One whose bookkeeping failed is rebuilt empty here once no lane maps its pages.
@@ -390,6 +414,7 @@ private:
     std::uint64_t next_capture_ = 0;
     bool waiting_for_ssd_       = false;
     runtime::paged_prefix::CacheLedger ledger_; // withdrawals and the cache file
+    runtime::prefix_cache::ToolHolds tool_holds_;
     double coalesce_wait_       = 0.0;
     double snapshot_seconds_    = 0.0; // a snapshot's way to the Host and back
     [[nodiscard]] bool await_sibling(const RequestBasePlan& base, std::uint32_t reuse);
@@ -454,7 +479,7 @@ struct RuntimeTypes {
         .score_lookahead      = runtime::absent("not built"),
         .tap_retries          = runtime::absent("not built: a tap refused for room is skipped"),
         .device_snapshots     = runtime::absent("snapshots are taken straight to the Host"),
-        .queue_prefetch       = runtime::absent("not built: a binding restores what only the Host holds"),
+        .queue_prefetch       = runtime::kBuilt,
     };
     using Frontend               = muse_glimmer::Frontend;
     using PreparedPrompt         = muse_glimmer::PreparedPrompt;

@@ -946,13 +946,18 @@ void test_option_support() {
     check(spec_values(drafting) == std::vector<std::string>{"off", "auto", "dflash2"} &&
               !supports_option(serve_table(), drafting, "--draft-model") && supports_option(serve_table(), drafting, "--draft-tokens"),
           "Muse Glimmer with its drafter in the artifact needs no companion");
+    ScannedModel eight_bit = drafting; // the text in 8 bits
+    eight_bit.quantization = "Q8";
+    muse.quantization      = "NVFP4";
+    check(muse_eight_bit(eight_bit) && !muse_eight_bit(muse) && supports_option(serve_table(), eight_bit, "--a8-activations"),
+          "Muse Glimmer with 8-bit weights takes --a8-activations");
     for (const char* flag : {"--kv-dtype", "--lossless", "--lora", "--ablate", "--ngram-draft-tokens", "--dynamic-ablation", "--embedding-host",
                              "--draft-tree-nodes", "--ngram-archive-mib", "--logits-dtype", "--reasoning-loop"}) {
         check(supports_option(serve_table(), muse, flag), (std::string("Muse Glimmer takes ") + flag).c_str());
     }
     // Its start refuses the two tree options: a round's tree already holds its copies, and as many paths as pay.
     for (const char* flag : {"--a8-activations", "--a16-activations", "--expert-ram-mib", "--preserve-thinking",
-                             "--tolerant-tool-calls", "--vision", "--ngram-tree-nodes", "--draft-tree-paths"}) {
+                             "--vision", "--ngram-tree-nodes", "--draft-tree-paths"}) {
         check(!supports_option(serve_table(), muse, flag), (std::string("Muse Glimmer does not take ") + flag).c_str());
     }
     // One row each of what the Engine accepts and refuses.
@@ -1059,6 +1064,7 @@ void test_option_support() {
             continue; // these also ask the artifact (above)
         }
         for (const ScannedModel* model : std::array<const ScannedModel*, 6>{&dense, &moe, &moe_off, &next, &inkling, &muse}) {
+            if (model == &muse && option.flag == "--a8-activations") { continue; } // of its 8-bit form alone (above)
             const std::string name(serve_table().kind_name(model->model_type, model->offloaded_experts));
             const bool listed = std::find(option.applies.begin(), option.applies.end(), name) != option.applies.end();
             check(supports_option(serve_table(), *model, option.flag) == listed, ("the table's row: " + option.flag + " on " + name).c_str());
@@ -1477,6 +1483,14 @@ void test_router_observer_failure() {
     router.shutdown();
 }
 
+// The value a suggestion gives `flag`; none when it leaves the option alone.
+std::optional<std::string> change_of(const LoadSuggestion& suggestion, std::string_view flag) {
+    for (const FlagChange& change : suggestion.changes) {
+        if (change.flag == flag) { return change.value; }
+    }
+    return std::nullopt;
+}
+
 void test_load_advice() {
     // infernix-serve's words when the official 27B NVFP4 did not fit at 240,000 tokens (RTX 5090).
     const std::string kv_error =
@@ -1494,7 +1508,7 @@ void test_load_advice() {
           "a port in use is a port failure");
     const std::vector<LoadSuggestion> fixed_port = suggest_port_fixes(61000, true);
     check(!fixed_port.empty() && fixed_port.front().title == "Let the launcher choose the server's port" &&
-              std::none_of(fixed_port.begin(), fixed_port.end(), [](const LoadSuggestion& s) { return s.args.has_value(); }),
+              std::none_of(fixed_port.begin(), fixed_port.end(), [](const LoadSuggestion& s) { return !s.changes.empty(); }),
           "a fixed port's advice starts with the automatic port, and changes no launch parameter");
     const std::vector<LoadSuggestion> automatic_port = suggest_port_fixes(61000, false);
     check(!automatic_port.empty() && automatic_port.front().title == "Stop the program that holds port 61000",
@@ -1517,24 +1531,24 @@ void test_load_advice() {
     const std::vector<LoadSuggestion> fixes = suggest_load_fixes("vram", dense, args, figures, facts);
     // Measured: the artifact starts at up to ~196,000 tokens beside the 1 GiB headroom.
     const auto lower = std::find_if(fixes.begin(), fixes.end(), [](const LoadSuggestion& s) {
-        return s.args && flag_value(*s.args, "--max-context") != "240000";
+        return change_of(s, "--max-context").has_value();
     });
     check(lower != fixes.end(), "a smaller context is suggested");
     if (lower != fixes.end()) {
-        const std::uint64_t context = std::stoull(*flag_value(*lower->args, "--max-context"));
+        const std::uint64_t context = std::stoull(*change_of(*lower, "--max-context"));
         check(context >= 160000 && context <= 196000 && context % 4096 == 0, "the suggested context fits, in 4,096 steps");
-        check(flag_value(*lower->args, "--kv-dtype") == "int8", "a suggestion changes one thing");
+        check(lower->changes.size() == 1, "a suggestion changes one thing");
     }
     check(std::any_of(fixes.begin(), fixes.end(),
-                      [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--vram-headroom-mib") == "0"; }),
+                      [](const LoadSuggestion& s) { return change_of(s, "--vram-headroom-mib") == "0"; }),
           "the headroom can be given up");
     check(std::any_of(fixes.begin(), fixes.end(),
-                      [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--max-concurrency") == "1"; }),
+                      [](const LoadSuggestion& s) { return change_of(s, "--max-concurrency") == "1"; }),
           "one lane is suggested");
     check(std::none_of(fixes.begin(), fixes.end(),
-                       [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--kv-dtype") != "int8"; }),
+                       [](const LoadSuggestion& s) { return change_of(s, "--kv-dtype").has_value(); }),
           "INT8 KV is not suggested again");
-    check(std::any_of(fixes.begin(), fixes.end(), [](const LoadSuggestion& s) { return !s.args; }),
+    check(std::any_of(fixes.begin(), fixes.end(), [](const LoadSuggestion& s) { return s.changes.empty(); }),
           "other programs' GPU memory is named");
 
     ScannedModel offloaded;
@@ -1544,22 +1558,21 @@ void test_load_advice() {
         "ram", offloaded, {"--max-context", "262144", "--host-context-mib", "8192"}, figures, facts);
     check(std::any_of(ram.begin(), ram.end(),
                       [](const LoadSuggestion& s) {
-                          return s.args && flag_value(*s.args, "--ram-free-mib") == "12288" &&
-                                 flag_value(*s.args, "--expert-ram-mib") == "auto";
+                          return change_of(s, "--ram-free-mib") == "12288" && change_of(s, "--expert-ram-mib") == "auto";
                       }),
           "more RAM left free with automatic expert sizing");
     check(std::any_of(ram.begin(), ram.end(),
-                      [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--host-context-mib") == "4096"; }),
+                      [](const LoadSuggestion& s) { return change_of(s, "--host-context-mib") == "4096"; }),
           "a smaller Host prefix cache");
     // Without the plan's figures: the suggestions that need none (no estimated context, no RAM-free figure guessed).
     const std::vector<LoadSuggestion> blind = suggest_load_fixes("vram", dense, args, PlanFigures{}, facts);
     check(std::none_of(blind.begin(), blind.end(),
-                       [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--vram-headroom-mib") == "0"; }),
+                       [](const LoadSuggestion& s) { return change_of(s, "--vram-headroom-mib").has_value(); }),
           "no headroom figure without the plan");
     const std::vector<LoadSuggestion> blind_ram =
         suggest_load_fixes("ram", offloaded, {"--max-context", "262144"}, PlanFigures{}, facts);
     check(std::none_of(blind_ram.begin(), blind_ram.end(),
-                       [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--ram-free-mib").has_value(); }),
+                       [](const LoadSuggestion& s) { return change_of(s, "--ram-free-mib").has_value(); }),
           "no --ram-free-mib suggestion without its current figure");
 }
 
@@ -1611,6 +1624,18 @@ void test_plan_runs_like_the_load() {
     fs::remove_all(root, ec);
 }
 
+// A plan run that left no report says why in the server's own words (GitHub issue 124).
+void test_plan_failure_names_the_reason() {
+    const auto says = [](std::string output, int code) { return plan_run_failure(CaptureResult{std::move(output), code}); };
+    check(says("infernix-serve: unknown option: --effort\r\nusage: infernix-serve <model.infernix> [options]\r\n", 1) ==
+              "infernix-serve refused these settings: unknown option: --effort",
+          "refused arguments are named");
+    check(says("some other text\nusage: infernix-serve: x\n", 1) == "infernix-serve --plan wrote no report (exit status 1)" &&
+              says("", 139) == "infernix-serve --plan wrote no report (exit status 139)",
+          "output without a reason gives the exit status");
+    check(plan_run_failure(std::nullopt) == "infernix-serve --plan did not finish", "a run that did not finish");
+}
+
 // RX-398 / RX-399.
 void test_round7_option_and_advice() {
     ScannedModel q35;
@@ -1642,7 +1667,7 @@ void test_round7_option_and_advice() {
     const auto offers_int8 = [&](const Args& args) {
         const std::vector<LoadSuggestion> fixes = suggest_load_fixes("vram", dense, args, PlanFigures{}, facts);
         return std::any_of(fixes.begin(), fixes.end(),
-                           [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--kv-dtype") == "int8"; });
+                           [](const LoadSuggestion& s) { return change_of(s, "--kv-dtype") == "int8"; });
     };
     check(offers_int8({"--max-context", "65536"}), "a normal start is offered INT8 KV");
     check(offers_int8({"--max-context", "65536", "--kv-dtype", "bf16"}), "an explicit bf16 start is offered INT8 KV");
@@ -1652,18 +1677,16 @@ void test_round7_option_and_advice() {
     const std::vector<LoadSuggestion> already =
         suggest_load_fixes("vram", dense, {"--max-context", "65536", "--kv-dtype", "int8"}, PlanFigures{}, facts);
     check(!already.empty() && std::none_of(already.begin(), already.end(),
-                                           [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--kv-dtype") != "int8"; }),
+                                           [](const LoadSuggestion& s) { return change_of(s, "--kv-dtype").has_value(); }),
           "an INT8 start is not offered a KV change");
     const std::vector<LoadSuggestion> lossless =
         suggest_load_fixes("vram", dense, {"--max-context", "65536", "--max-concurrency", "2", "--lossless"}, PlanFigures{}, facts);
     check(std::any_of(lossless.begin(), lossless.end(),
-                      [](const LoadSuggestion& s) {
-                          return s.args && flag_value(*s.args, "--max-concurrency") == "1" && has_flag(*s.args, "--lossless");
-                      }) &&
+                      [](const LoadSuggestion& s) { return change_of(s, "--max-concurrency") == "1"; }) &&
               std::any_of(lossless.begin(), lossless.end(),
-                          [](const LoadSuggestion& s) {
-                              return s.args && flag_value(*s.args, "--max-context") != "65536" && has_flag(*s.args, "--lossless");
-                          }),
+                          [](const LoadSuggestion& s) { return change_of(s, "--max-context").has_value(); }) &&
+              std::none_of(lossless.begin(), lossless.end(),
+                           [](const LoadSuggestion& s) { return change_of(s, "--lossless").has_value(); }),
           "lossless keeps the context and concurrency suggestions, and --lossless");
 }
 
@@ -2800,6 +2823,7 @@ void test_model_updates() {
         ModelUpdates::Hooks hooks;
         hooks.jobs       = [&] { return jobs; };
         hooks.list_files = [&](const std::string&, const std::atomic<bool>*) { return listing; };
+        hooks.on_disk    = [](const std::filesystem::path&) { return true; };
         ModelUpdates updates(hooks);
         updates.check();
         const auto until = std::chrono::steady_clock::now() + 10s;
@@ -3322,6 +3346,7 @@ int main(int argc, char** argv) {
     test_load_advice();
     test_round7_option_and_advice();
     test_plan_runs_like_the_load();
+    test_plan_failure_names_the_reason();
     test_event_log();
     test_routing();
     test_launch_scripts();

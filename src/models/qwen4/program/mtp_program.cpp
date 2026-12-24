@@ -1,6 +1,9 @@
 // The MTP drafter (design 11.2): ProgramImpl's members declared in program_impl.h.
 
 #include "models/qwen4/program/program_impl.h"
+#include "core/pinned_upload.h"
+
+#include <array>
 
 namespace infernix::models::qwen4::detail {
 
@@ -408,10 +411,12 @@ void ProgramImpl::mtp_draft(std::span<const std::uint32_t> lanes, std::int32_t s
     mtp_sampled_round_ = sampled;
     if (sampled) { stage_mtp_samplers(lanes, s); }
     run_mtp_draft_steps(batch, steps, sampled);
-    CUDA_CHECK(cudaMemcpyAsync(mtp_host(mtp_io_.drafts), mtp_device(mtp_io_.drafts), 4ULL * steps * batch,
-                               cudaMemcpyDeviceToHost, s));
-    CUDA_CHECK(cudaMemcpyAsync(mtp_host(mtp_io_.logprobs), mtp_device(mtp_io_.logprobs), 4ULL * steps * batch,
-                               cudaMemcpyDeviceToHost, s));
+    // By the SMs, as every round's results: the one copy engine serves both directions in order, so a readback waited for the
+    // promotions or the snapshot copy under way (IC-48).
+    const std::array<PinnedResult, 2> drafted{
+        PinnedResult{mtp_host(mtp_io_.drafts), mtp_device(mtp_io_.drafts), 4ULL * steps * batch},
+        PinnedResult{mtp_host(mtp_io_.logprobs), mtp_device(mtp_io_.logprobs), 4ULL * steps * batch}};
+    store_pinned_group(drafted, s);
     if (while_drafting) {
         device_.flush();
         while_drafting();
@@ -581,7 +586,7 @@ void ProgramImpl::sample(std::span<const std::uint32_t> lanes, std::span<const s
     }
     upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig) * batch, s);
     upload_pinned(sample_pos_.p, sample_positions, 4ULL * batch, s);
-    const bool constrained = stage_constraints(lanes, 1);
+    const bool constrained = stage_constraints(lanes, RoundColumns::rectangle(static_cast<std::int32_t>(lanes.size()), 1));
     if (constrained) { constrain(logits, nullptr); }
     Tensor out(sampled_.p, DType::I32, {batch});
     Tensor logical(sample_pos_.p, DType::I32, {batch});
@@ -590,7 +595,8 @@ void ProgramImpl::sample(std::span<const std::uint32_t> lanes, std::span<const s
         ops::sample(logits, out, token_domain_, static_cast<const ops::SamplingConfig*>(configs_.p), logical,
                     ops::kSamplePurposeDecode, *work_, s);
     }
-    CUDA_CHECK(cudaMemcpyAsync(host_sampled_.data(), sampled_.p, 4ULL * batch, cudaMemcpyDeviceToHost, s));
+    const PinnedResult sampled{host_sampled_.data(), sampled_.p, 4ULL * batch};
+    store_pinned_group({&sampled, 1}, s);
     if (prompts) { // the device has all its work: a short prompt's last call may already be done, and then waited for its sampler
         for (const std::uint32_t lane : lanes) { build_proposer(lanes_[lane]); }
     }

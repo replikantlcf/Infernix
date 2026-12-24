@@ -113,6 +113,8 @@ std::string tool_choice_name(const ToolChoice& choice) {
         return "auto";
     case ToolChoiceMode::None:
         return "none";
+    case ToolChoiceMode::Required:
+        return "required"; // a named tool and Anthropic's `any` and `tool` too
     }
     return "unknown";
 }
@@ -138,6 +140,8 @@ const char* kv_cache_json_name(infernix::KvCacheStorage storage) {
         return "k4v2";
     case infernix::KvCacheStorage::Bf16Packed:
         return "bf16p";
+    case infernix::KvCacheStorage::Fp8Blocked:
+        return "fp8-blocked";
     }
     return "unknown";
 }
@@ -556,6 +560,9 @@ std::string format_server_start_json(
              {"default_output_tokens", options.default_max_tokens},
              {"default_thinking",
               options.enable_thinking ? Json(*options.enable_thinking) : Json(nullptr)},
+             {"default_reasoning_effort", options.reasoning_effort
+                                               ? Json(std::string(infernix::reasoning_effort_name(*options.reasoning_effort)))
+                                               : Json(nullptr)},
              {"default_thinking_budget", std::move(default_thinking_budget)},
              {"max_thinking_budget",
               options.max_thinking_budget ? Json(*options.max_thinking_budget) : Json(nullptr)},

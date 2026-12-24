@@ -142,6 +142,7 @@ std::vector<int> restore_source(PrefixCache& cache, DeviceKVPagePool& pool, cons
     for (const pc::NodeRef node : quote.path) { mapped.push_back(static_cast<int>(pool.page_number(cache.page(index.node(node).device_id)))); }
     if (tail) { mapped.push_back(static_cast<int>(pool.page_number(pages.back().handle()))); }
     use.base   = frontier;
+    use.source = quote.snapshot;
     use.resume = quote.snapshot;
     use.path   = quote.path;
     index.note_hit(quote.snapshot, !resumed);
@@ -152,7 +153,7 @@ std::vector<int> restore_source(PrefixCache& cache, DeviceKVPagePool& pool, cons
     return mapped;
 }
 
-bool capture_lane(PrefixCache& cache, LaneUse& use, const CaptureAt& at, std::span<const TokenId> tokens, std::span<const DeviceKVPageLease> pages,
+bool capture_lane(PrefixCache& cache, LaneUse& use, const CaptureAt& at, std::span<const TokenId> tokens, std::span<DeviceKVPageLease> pages,
                   cudaStream_t stream) {
     const std::size_t blocks = at.frontier / pc::kBlockTokens;
     PrefixCache::Capture c;
@@ -165,23 +166,47 @@ bool capture_lane(PrefixCache& cache, LaneUse& use, const CaptureAt& at, std::sp
         c.tail_page = pages[blocks].valid() ? pages[blocks].handle() : cache.page(cache.index().node(use.path[blocks]).device_id);
     }
     c.kind       = at.kind;
-    c.claim      = cache.index().estimate_priority(use.deepest(), at.frontier, !c.tail.empty());
+    c.claim      = cache.index().estimate_priority(use.deepest(), at.frontier, !c.tail.empty(), use.path);
     c.supersedes = use.resume; // the lineage resumes from the newer state
     if (!cache.capture(at.lane, std::move(c), std::span<const pc::NodeRef>(use.path).first(blocks), stream)) { return false; }
     use.captured = at.frontier;
     use.resume.reset();
     use.captures.push_back(at.id);
+    if (at.ends) {
+        if (!tail.empty() && pages[blocks].valid()) { cache.hold_tail(at.id, std::move(pages[blocks])); }
+        return true;
+    }
     // The path's blocks no longer change: their transfers may overlap what follows.
     for (const cudaEvent_t event : cache.capture_events(at.id)) { CUDA_CHECK(cudaStreamWaitEvent(stream, event, 0)); }
     return true;
 }
 
-std::uint32_t release_lane(PrefixCache& cache, CacheLedger& ledger, LaneUse& use, std::uint32_t prompt_tokens, CacheLedger::Paused* paused,
-                           const std::function<void(const std::string&)>& report) noexcept {
+std::optional<std::uint32_t> prefetch_source(PrefixCache& cache, const pc::MatchResult& match, std::optional<std::size_t> chosen,
+                                             bool spare_only) {
+    if (!chosen) { return 0; }
+    const pc::MatchCandidate& candidate = match.candidates[*chosen];
+    if (candidate.ssd_bytes != 0) {
+        // Its Device copy follows once the promotion has landed.
+        const auto promotion = cache.promote(candidate.snapshot);
+        if (promotion == pc::SsdTier::Promotion::Pending) { return {}; }
+        if (promotion == pc::SsdTier::Promotion::Unavailable) { return 0; }
+    }
+    if (candidate.host_only_blocks == 0) { return 0; }
+    constexpr std::uint32_t kBatchPages = 256; // 40 to 110 MB: another request's restore waits at most for one batch
+    return cache.prefetch(std::span(match.path).first(candidate.path_blocks), kBatchPages, spare_only);
+}
+
+std::uint32_t release_lane(PrefixCache& cache, CacheLedger& ledger, pc::ToolHolds& holds, LaneUse& use, std::uint32_t prompt_tokens,
+                           CacheLedger::Paused* paused, const std::function<void(const std::string&)>& report) noexcept {
     try {
         if (!use.path.empty()) { cache.index().release_path(use.path); }
         cache.poll(); // what has landed since is published now, whoever asks next
         if (paused != nullptr) { *paused = ledger.pause(use); }
+        if (use.finished && use.withdraw) {
+            holds.finished_without_state(cache);
+        } else if (use.finished) {
+            holds.finished(cache, use.captures, use.source); // the captures it leaves are forgotten below
+        }
         const CacheLedger::Settled settled = ledger.settle(cache, use, paused != nullptr);
         if (settled.withdrew && report) { report(CacheLedger::describe(settled)); }
     } catch (...) { ledger.fail(); }

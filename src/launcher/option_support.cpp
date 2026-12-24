@@ -95,6 +95,8 @@ bool supports_option(const OptionTable& table, const ScannedModel& model, std::s
         return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
     if (flag == "--a16-activations") { return takes_a16(model); }
+    // Of Muse Glimmer 1.5's two forms the one with 8-bit weights; the NVFP4 checkpoint fixes its arithmetic.
+    if (flag == "--a8-activations" && kind == ModelKind::MuseGlimmer) { return muse_eight_bit(model); }
     // YaRN raises the context ceiling to the native length times its factor, at most the Engine's 1,048,576 positions
     // (qwen4 TextConfig::context_ceiling): a model whose native length is already that (Qwen4-35B-A3B) has nothing to
     // gain from it.
@@ -139,6 +141,16 @@ bool keeps_experts_offloaded(const Args& args) {
     const std::optional<std::string> skip = flag_value(args, "--expert-tail-skip");
     return has_flag(args, "--expert-csf") || flag_value(args, "--expert-stripe").has_value() ||
            (ram && *ram != "auto") || (skip && nonzero_count(*skip));
+}
+
+bool saves_prefix_cache(const Args& args) {
+    if (has_flag(args, "--no-prefix-reuse")) { return false; }
+    // Zero as infernix-serve reads a size in MiB (serve_options.cpp parse_host_context_mib: decimal digits, a fraction
+    // allowed): "0", "00", "0.0". Any other text is a size, `auto`, or left for the server to refuse.
+    const std::optional<std::string> host = flag_value(args, "--host-context-mib");
+    const bool zero = host && host->starts_with('0') && !host->ends_with('.') &&
+                      host->find_first_not_of("0.") == std::string::npos && std::count(host->begin(), host->end(), '.') <= 1;
+    return !zero;
 }
 
 bool supports_context_auto(const ScannedModel& model, const Args& args) {

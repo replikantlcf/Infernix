@@ -58,7 +58,9 @@ The suite is safe to run concurrently on one GPU. `tests/CMakeLists.txt` applies
 every registered entry after all registrations: an entry whose name contains `_real` (it loads a
 real artifact and holds most of the device and its pinned host memory) gets `RUN_SERIAL`, the
 `gpu;real` labels and skip code 77, and every entry without its own `TIMEOUT` gets one (900 s, or
-3600 s for `_real` entries), so a hung wait fails its entry instead of stalling the run.
+3600 s for `_real` entries), so a hung wait fails its entry instead of stalling the run. A `_real` entry registered `CPU`
+reads a real model's resource files and no device (Nano's and Inkling 2's tokenizer, frontend and grammar tests): it is
+labelled `cpu;real`, so `ctest -L cpu` runs it too, and it skips without its files.
 `ctest -LE real` runs everything else. Every entry is labelled `cpu` or `gpu` (`infernix_add_test`'s
 required `CPU` / `GPU`; an entry added with `add_test` appends its label, and the op families' entries are
 `gpu`), and configuring fails on an entry with neither: `ctest -L cpu` (or `-LE gpu`) runs only entries that need no
@@ -168,6 +170,14 @@ shapes; `infernix_qwen4_loop_adapter_test` (host only, synthetic adapters) the a
 gate-slot rule, the visits and every refusal; `infernix_qwen3_5_frontend_test` a request's `loop_passes` against a
 per-request and a fixed depth; and `infernix_ops_recurrent_test gdn_replay_fold` the replay fold at the looped visit
 counts.
+
+Packed rounds ([design](../docs/maintainer/qwen4_35b_a3b-design.md#121-the-optimised-auto-configuration-r14-the-fastest-toks)):
+`infernix_packed_rows_test` holds every Op that takes a call whose sequences have different numbers of columns to a call of
+each sequence alone, bit for bit, eager and as a captured graph replayed with other divisions; `infernix_qwen4_packed_round_test`
+(host only) the choice and division of a round's columns to an exhaustive search. `infernix_qwen4_shared_rounds_real_test`
+(`INFERNIX_QWEN4_ARTIFACT`, `INFERNIX_QWEN4_DFLASH2`) decodes eight texts alone and two, three, five and eight at once
+(Qwen3.8-Flash-Next: two), scores every stream on its own prefix by the lossless route, and runs short requests that end on a
+KV page's last position beside a long one.
 
 `--ablate` ([Ablation sidecars](../docs/ablate.md)): `infernix_direction_cut_test` checks the cut injects (the plain
 lane form and the fused MoE combine) at Flash-Next's shapes and the single-stream cut after a lane's write
@@ -314,15 +324,15 @@ test support library. Both those libraries and the Op test executables receive t
 `-fno-fast-math` and `-ffp-contract=off` options on GNU/Clang C++ compilers.
 
 Run the native Python suites with the project Python environment from the repository root
-(`pytest.ini` lists them: `tests/artifact`, `tests/convert`, `tests/bench/ttft`, `tests/quality` and
-the root `tests/test_*.py` files; it keeps collection out of `.claude/worktrees` and build trees):
+(`pytest.ini` collects every `test_*.py` under `tests` except those CTest runs itself, which it names;
+`tests/test_test_registration.py` fails when a test file would run in neither place):
 
 ```bash
 python3 -m pytest
 ```
 
 With `pytest-xdist` installed, `python3 -m pytest -n auto` runs them in parallel. The suites under
-`tests/text` and `tests/models` drive built probe binaries and run through CTest.
+`tests/text` and `tests/models/qwen3_5` drive built probe binaries and run through CTest.
 
 The Python suites exercise conversion, encoded output and measurement tools without model inference.
 The maintained environment uses Python 3.11 with the dependencies for those suites. C++ binding and Engine tests
@@ -331,7 +341,8 @@ cover consumption of their resulting representation.
 The launcher's web UI checks its pure helpers (duration formatting, the routes' wildcard rule, repository
 links) with `npm test` in `apps/launcher/web`, after `npm ci` there; no browser is needed.
 
-The real loading test accepts an explicit artifact path and optional component selection:
+The real loading test reads `INFERNIX_TEST_ARTIFACT`, or accepts an explicit artifact path and optional component
+selection:
 
 ```bash
 ./build/tests/infernix_qwen3_5_loading_real_test \
@@ -405,8 +416,14 @@ the dense path the QAD artifact skips) runs `ctest -L artifact_pass` instead: th
 memory forecasts, and `infernix_qwen4_expert_store_real_test` (that artifact's own expert records).
 Scheduling, lifecycle and test-switch cases run on the first artifact only.
 
-They cover the forward pass against the FP64 reference, the SSD tier's records, the route trace, VRAM
-pressure, the prefix cache, preemption, `/v1/decide` and recovery from a failed expert read.
+They cover the forward pass (decoding against the prompt route, a decode row's bits at one to eight rows a call, a prompt's
+trimmed last layer), scoring through the Engine against the forward's own logits, the SSD tier's records, the route
+trace, VRAM pressure, the prefix cache, preemption, `/v1/decide` and recovery from a failed expert read. The forward and
+scoring entries read their text from `tests/fixtures/qwen4/forward.ids`; the reference the scoring entry compares with
+(0.3 GB) is written by a fixture entry before it and removed after it. Against the FP64 reference the forward is compared
+by hand: the program's `--logits` with `tools/flash_next/reference.py` and `compare_logits.py`. The route trace entry
+needs offloaded experts: it runs on Qwen3.8-Flash-Next and on Qwen4-35B-A3B's FP8 artifact, and skips on the NVFP4
+artifacts of Qwen4-35B-A3B, whose experts all stay in VRAM.
 `infernix_qwen4_vision_lend_real_test` (an artifact with the vision tower) uses a test hook that limits the
 expert frames a Vision window may be lent (the image request waits or is refused alone with
 `media_budget_exceeded`). The hybrid prefix test's `pair-window`,
@@ -699,7 +716,8 @@ requires the one-column launch (`moe_single`) to give the separate kernels' rout
 and in graphs interleaving both paths.
 `infernix_inkling2_chat_template_test` (CPU only) renders `tools/chat_templates/inkling2.jinja` (the checkpoint's,
 byte for byte) through the Jinja engine against transformers' `apply_chat_template`
-(`tests/fixtures/inkling2/chat_template_golden.json`, from `generate_chat_template_golden.py`).
+(`tests/fixtures/inkling2/chat_template_golden.json`, from `generate_chat_template_golden.py`), and requires that the
+render shows each of several image placeholders to be its own image's (`src/text/template_media.h`).
 Three CPU tests run on the real tokenizer (`INFERNIX_TEST_INKLING_TOKENIZER_DIR`, as the tokenizer test):
 `infernix_inkling2_prompt_real_test` tokenizes those renders with the Jinja engine's literal spans and requires
 Hugging Face's ids (the golden's `ids`) for every conversation whose client text spells no marker, and for one whose
@@ -833,7 +851,10 @@ decode and beside another lane, requires the prefix cache and its file to hold w
 `cache_created_prompt_tokens` the retries report; `requests` checks concurrent requests, a cancellation inside the decode
 rounds and a thinking budget's forced tokens under penalties; `paused` and `paused_prompt` fail a request after a pause
 (in its decode, in its prompt) and a resume; `memory` sweeps device memory shortages over a request's work
-(Inkling 2, Nano and Muse Glimmer; the Qwen families' own tests run the same steps). A family is a record in
+(Inkling 2, Nano and Muse Glimmer; the Qwen families' own tests run the same steps); `reply` requires a next turn that repeats
+a reply to resume at its end and to go on as the reply would have, on the default route, and where replies are kept on the
+reproducible route too (Muse Glimmer) to equal an uncached run, also after a pause inside a reply; `next_turn` requires the idle prefill to
+compute the history as the next request renders it, after a text and after a tool call. A family is a record in
 `tests/models/conformance/family_record.h`; a scenario it does not support is named there with the reason.
 `infernix_inkling2_lossless_real_test` (GPU, `INFERNIX_INKLING2_ARTIFACT`) checks the `--lossless` route's cache form
 (generation) against its window form (scoring), the exact oracle: a 1,226-token sequence's logits byte for byte over
@@ -857,7 +878,12 @@ is read as `<think>` ... `</think>` with calls joined directly; a reply of reaso
 text and a call, of reasoning and an answer (unconstrained), and of a call with thinking off, taken as the next
 request's history holds it, is allowed id by id by the constrained route's masks, read by the output session as that
 reply, and rebuilt from what it published into the same history ids (the reply frontier is the generation prompt's
-end); and a thinking budget's control ends with a bare `</think>` that a call follows directly.
+end); the marks a chat API and the template give the next request lie within its last 8 tokens, and a turn that resumed
+at the reply's endpoint plans no snapshot for them; the history shows whether its client returns reasoning; and a
+thinking budget's control ends with a bare `</think>` that a call follows directly. On the GPU, `infernix_qwen4_real_cases prefix_cache --echo` counts such turns' prefill calls and
+snapshots: on a Qwen4-35B-A3B NVFP4 artifact with its experts in VRAM one call and no snapshot (a snapshot still for a
+client that may drop the next reply's reasoning), and with
+`INFERNIX_EXPERT_RAM_MIB=18600` (experts in RAM), as on Flash-Next, a snapshot every turn.
 
 The agent entry checks multi-turn continuation and branching. The preemption entry exercises
 Replay recovery and cancellation while paused or replaying; `INFERNIX_PREEMPTION_REAL_SCENARIO`

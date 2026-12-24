@@ -30,6 +30,7 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPrompt&& prompt, const runtime
     base->reuse                           = prefix_ != nullptr && options.allow_prefix_reuse && data.identity.reusable;
     base->summary.publish_continuation    = base->reuse;
     base->summary.publish_endpoint        = options.publish_endpoint;
+    base->summary.background              = options.background;
     base->vision   = std::move(vision);
     base->sampling            = translate(options.sampling);
     base->sampling.gumbel_max = options_.gumbel_sampling;
@@ -132,7 +133,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             if (resume != nullptr && resume->impl_->follow != PrefixFollow::Unknown) {
                 // A paused request starting over keeps its conversation's evidence (as prefix_select does).
                 selection->follow = resume->impl_->follow;
-                selection->plan   = plan_prefill(data, 0, {}, b.reuse, 0, selection->follow);
+                selection->plan   = plan_prefill(data, 0, {}, b.reuse, 0, selection->follow, b.summary.publish_endpoint);
             }
         }
         prefix_pin(*selection);
@@ -172,7 +173,6 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         lane.prefix.hashes = data.block_hashes;
         lane.prefix.extras = data.block_extras;
         lane.prefix.trailing_extra = ablation_trailing_extra(data, cut);
-        lane.prefix.hints  = data.tap_hints.hints;
         lane.prefix.exclusions = prefix_exclusions(data);
         // Make room before reserving: an elastic pool grows only for what eviction cannot free, so
         // idle cache blocks never hold memory the expert frames could use (design §19.3.11). Only room
@@ -203,6 +203,8 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         stage = BindingStage::Activating;
         prefix_activate(lane, index, *selection, *reservation, q.pages, resume != nullptr);
         stage = BindingStage::Activated;
+        // Its conversation is back; the Engine's idle pass over it is no client.
+        if (selection->snapshot && !q.summary.background) { tool_holds_.resumed(*this, *selection->snapshot); }
         lane.prefix.cached_tokens  = selection->cached_tokens;
         lane.prefix.restored_bytes = prefix_->counters().host_restore_bytes - restored;
         lane.reservation    = std::move(*reservation);

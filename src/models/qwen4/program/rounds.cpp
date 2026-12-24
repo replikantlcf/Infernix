@@ -303,8 +303,20 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
         }
         positions[b] = static_cast<std::int32_t>(lane.state_tokens);
     }
+    const auto row_count = static_cast<std::size_t>(batch);
+    // Qwen4-35B-A3B's shared rounds with DFlash2 and --draft-tokens auto: every row its own drafts (packed_round.h).
+    if (rows_packed_ && batch >= 2 && batch <= plan_.verify_rows) {
+        const std::span<const std::uint32_t> packed_lanes(lanes.data(), row_count);
+        const std::span<const std::int32_t> packed_positions(positions.data(), row_count);
+        if (std::optional<PendingBatch> round = packed_round(sequences, packed_lanes, packed_positions, budgets, start)) {
+            return std::move(*round);
+        }
+        return decode_plain(sequences, packed_lanes, packed_positions, start);
+    }
     // Proposals: a round verifies 1 + the longest row's drafts; a row may draft at most one token
-    // fewer than it may still emit, so every verified position lies in its reservation. A longer
+    // fewer than it may still emit, so every token it can emit lies in its reservation. Its padding to the
+    // longest row's columns lies there too, because the row with the fewest positions left in its pages bounds
+    // the round (column_room): behind them the block table names an earlier request's pages. A longer
     // n-gram copy proposal replaces a row's MTP drafts. By round size (design 11.3, 19.3.5):
     // - one row: its own draft length, maximizing its expected tokens per round time;
     // - two rows, with the adaptive-speculation fast path: one draft length for both
@@ -347,6 +359,8 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
     std::array<std::int32_t, kMaximumConcurrency> extents{};
     std::int32_t width    = 1;
     std::int32_t budgeted = 0; // the drafter's longest extent within the rows' output budgets (RX-70)
+    std::int32_t room     = chain_width_;
+    for (std::int32_t b = 0; b < batch && batch > 1; ++b) { room = std::min(room, column_room(lanes_[lanes[b]])); }
     for (std::int32_t b = 0; b < batch && max_width_ > 1; ++b) {
         Lane& lane = lanes_[lanes[b]];
         drafts_[b].clear();
@@ -356,14 +370,14 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
             static_cast<std::size_t>(b) < budgets.size() ? budgets[b].generated_tokens_remaining : 0U;
         if (remaining < 2) { continue; }
         auto limit = std::min<std::uint32_t>(static_cast<std::uint32_t>(chain_width_ - 1), remaining - 1U);
-        if (batch > 1) { limit = std::min<std::uint32_t>(limit, static_cast<std::uint32_t>(pair_k)); }
+        if (batch > 1) { limit = std::min<std::uint32_t>(limit, static_cast<std::uint32_t>(std::max(0, std::min(pair_k, room - 1)))); }
         if (drafter_live(lane) && wanted[b] > 0) {
             extents[b] = static_cast<std::int32_t>(std::min<std::uint32_t>(limit, static_cast<std::uint32_t>(wanted[b])));
             budgeted   = std::max(budgeted, extents[b]);
         }
         ngram_bucket_[b] = -1;
         const bool rested = lane.copy_cooldown.begin_round();
-        if (speculate && lane.proposer && rested) {
+        if (speculate && limit > 0 && lane.proposer && rested) {
             auto match = lane.proposer->propose(lane.history, limit, options_.ngram_min_match);
             const int bucket   = ngram_bucket(match.matched);
             copy_available_[b] = !match.tokens.empty();
@@ -400,7 +414,7 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
             if (width == 1) { return; }
             for (std::int32_t b = 0; b < batch; ++b) {
                 staged[b] = from_ngram_[b] ? width : 1;
-                stage_verify_ngram(lanes_[lanes[b]], static_cast<std::size_t>(b), positions[b], width, 0, staged[b]);
+                stage_verify_ngram(lanes_[lanes[b]], static_cast<std::size_t>(b), positions[b], b * width, 0, staged[b]);
             }
         });
         for (std::int32_t b = 0; b < batch && max_width_ > 1; ++b) {
@@ -428,7 +442,7 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
             settle_round();
             for (std::int32_t b = 0; b < batch; ++b) {
                 staged[b] = from_ngram_[b] ? width : 1;
-                stage_verify_ngram(lanes_[lanes[b]], static_cast<std::size_t>(b), positions[b], width, 0, staged[b]);
+                stage_verify_ngram(lanes_[lanes[b]], static_cast<std::size_t>(b), positions[b], b * width, 0, staged[b]);
             }
         };
         if (!neural) { settle_round(); }
@@ -466,7 +480,8 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
                 }
                 // The proposal staged row b's columns at b x the earlier width: they move to b x the round's.
                 if (pair_width != width) {
-                    restage_verify_ngram(std::span<std::int32_t>(staged.data(), rows), width, pair_width);
+                    restage_verify_ngram(std::span<std::int32_t>(staged.data(), rows), RoundColumns::rectangle(batch, width),
+                                         RoundColumns::rectangle(batch, pair_width));
                     width = pair_width;
                 }
             }
@@ -506,38 +521,43 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
         rows_last_width_   = width;
         rows_last_drafted_ = rows_round_drafted(static_cast<bool>(mtp_), pair_k, steps);
     }
+    const std::span<const std::uint32_t> round_lanes(lanes.data(), row_count);
+    const std::span<const std::int32_t> round_positions(positions.data(), row_count);
     if (width > 1) {
-        return verify(sequences, std::span<const std::uint32_t>(lanes.data(), batch),
-                      std::span<const std::int32_t>(positions.data(), batch), width,
-                      std::span<const std::int32_t>(staged.data(), batch), start);
+        return verify(sequences, round_lanes, round_positions, RoundColumns::rectangle(batch, width),
+                      std::span<const std::int32_t>(staged.data(), row_count), start);
     }
+    return decode_plain(sequences, round_lanes, round_positions, start);
+}
+
+PendingBatch ProgramImpl::decode_plain(std::span<const SequenceHandle> sequences, std::span<const std::uint32_t> lanes,
+                                       std::span<const std::int32_t> positions, Clock::time_point start) {
+    const auto batch = static_cast<std::int32_t>(lanes.size());
     for (std::int32_t b = 0; b < batch; ++b) { ++lanes_[lanes[b]].speculative.fallback_steps; }
     round_width_ = 1;
     plain_round_ = true;
-    const std::span<const std::uint32_t> round_lanes(lanes.data(), static_cast<std::size_t>(batch));
-    const std::span<const std::int32_t> round_positions(positions.data(), static_cast<std::size_t>(batch));
     // A replayed round reads its rows after the launch, while the GPU embeds and runs layer 0,
     // and releases them to the gate before ple_embed (design §12.3, n-gram S4b); a round that
     // warms or captures its graph reads them first.
     // A round whose rows are all in the host cache reads nothing, so it stages them first.
-    const bool screened = stage_head(round_lanes, batch);
+    const bool screened = stage_head(lanes, batch);
     DecodeGraph& graph  = decode_graph(batch, screened);
-    const bool gated    = graph.executable.ready() && !decode_rows_cached(round_lanes, round_positions);
-    stage_decode(round_lanes, round_positions);
+    const bool gated    = graph.executable.ready() && !decode_rows_cached(lanes, positions);
+    stage_decode(lanes, positions);
     const std::uint32_t word = next_gate_word();
     if (!gated) {
-        stage_decode_rows(round_lanes, round_positions);
+        stage_decode_rows(lanes, positions);
         publish_pinned_word(gate_ready(), word);
     }
-    run_decode(batch, round_positions[0], graph, screened);
+    run_decode(batch, positions[0], graph, screened);
     if (gated) {
         read_behind_gate(lanes_[lanes[0]], word, io_prefix(batch) - io_layout_.ngram,
-                         [&] { stage_decode_rows(round_lanes, round_positions); });
+                         [&] { stage_decode_rows(lanes, positions); });
     }
     residency_->enqueue_route_download(device_.stream, batch);
     for (std::int32_t b = 0; b < batch; ++b) { ++lanes_[lanes[b]].state_tokens; }
-    sample(round_lanes, round_positions);
-    defer_round(batch, 1, false, 1, round_lanes);
+    sample(lanes, positions);
+    defer_round(batch, 1, false, 1, lanes);
     runtime::ExecutionTiming timing;
     timing.submit_host_ns = elapsed_ns(start);
     for (std::int32_t b = 0; b < batch; ++b) {
@@ -780,6 +800,7 @@ FinishResult ProgramImpl::finish_lane(SequenceHandle sequence, bool release_lane
         report_cache(lanes_[index]);
         report_ngram(lanes_[index]);
         prefix_finish(lanes_[index], index);
+        prefix_note_finished(lanes_[index]);
         // The prompt tokens past the reused prefix that this request's accepted captures made
         // reusable for a later request (Anthropic's cache_creation_input_tokens).
         if (const Lane& lane = lanes_[index]; prefix_ && lane.prefix.reuse) {
@@ -862,6 +883,7 @@ bool ProgramImpl::recover_after_failure() noexcept {
         deferred_.pending    = false; // the failed round's cache update
         device_.synchronize();
         clear_front_exchange();
+        if (cpu_service_ && !cpu_service_->reset()) { return false; }
         if (prefix_) {
             prefix_->drain();
             if (clear_prefix_on_release_) {

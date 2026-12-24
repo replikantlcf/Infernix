@@ -436,7 +436,12 @@ return decode_tree(sequences[0], tree.row, tree.drafts,
                     dflash2_->context(last - inputs + 1, inputs, device_.stream);
                 }
             }
-            sample(sequences, rows, logit_rows, ops::kSamplePurposeDecode, masks);
+            // The head ran whole here too: a row that draws over the screen beside rows of its own kind does so now
+            // (sample_behind), whatever another row's forced tokens made of the round.
+            stage_sample(rows, logit_rows, ops::kSamplePurposeDecode, masks);
+            fill_staged_masks(masks);
+            sample_behind(false, rows.size(), logit_rows);
+            finish_sample(rows.size());
         }
         for (const std::uint32_t index : order) {
             Lane& lane     = lanes_[index];
@@ -616,6 +621,8 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
     out.speculative   = std::move(stats.speculative);
     out.ablation_gate = gate_decision(lanes_[index]);
     report_rounds(lanes_[index]);
+    keep_reply(index);
+    lanes_[index].prefix.finished = true;
     // The prompt tokens past the reused prefix that this request's accepted captures made reusable for a later
     // request (Anthropic's cache_creation_input_tokens), as the other families report them.
     if (const Lane& lane = lanes_[index]; prefix_ && lane.prefix.reuse) {

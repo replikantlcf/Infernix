@@ -166,6 +166,7 @@ void ProgramImpl::create_prefix_cache() {
     config.ssd_write_bytes_per_hour = options_.prefix_ssd_write_bytes_per_hour;
     config.ssd_kept_file            = options_.prefix_ssd_kept_file;
     config.host_ceiling_bytes       = options_.prefix_host_growth_bytes;
+    tool_holds_.enable(options_.tool_call_holds);
     prefix_           = std::make_unique<prefix::PrefixCache>(config, *pool_, kv_geometry_, *lane_image_,
                                                             options_.prefix_host_bytes, device_.stream);
     if (mtp_) {
@@ -330,7 +331,7 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
         // the shared tokens after the frontier again.
         const std::uint32_t branch =
             cached_tokens < n && cached_tokens >= s.frontier + kBranchTapMinTokens ? cached_tokens : 0;
-        s.plan          = plan_prefill(prompt, s.frontier, s.existing, base.reuse, branch, s.follow);
+        s.plan = plan_prefill(prompt, s.frontier, s.existing, base.reuse, branch, s.follow, base.summary.publish_endpoint);
         s.cached_tokens = cached_tokens;
         return s;
     };
@@ -412,7 +413,8 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
             if (resumed) {
                 s.follow = resume->follow;
             } else if (index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint) {
-                s.follow = PrefixFollow::Endpoint;
+                const bool echo = prompt.returns_reasoning && pc::resumed_past_latest_reply(c.frontier, prompt.reply_frontiers);
+                s.follow        = echo ? PrefixFollow::Echo : PrefixFollow::Endpoint;
             } else if (prefix_->meta(c.snapshot).opener) {
                 s.follow = PrefixFollow::Opener;
             }
@@ -565,9 +567,8 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
     if (!prefix_) { return; }
     if (resumes.size() != queue.size()) { throw std::logic_error("queue holds need one resume entry per request"); }
     pc::PrefixCacheIndex& index = prefix_->index();
-    std::vector<pc::SnapshotRef> holds;
-    for (std::size_t entry = 0; entry < queue.size(); ++entry) {
-        if (holds.size() == pc::kMaxQueueHolds) { break; }
+    pc::QueueHolds holds;
+    for (std::size_t entry = 0; entry < queue.size() && !holds.full(); ++entry) {
         const RequestBasePlan* base = queue[entry];
         if (base == nullptr || base->impl_ == nullptr || !base->impl_->reuse || !base->impl_->prompt) { continue; }
         ResumeStateImpl* resume = resumes[entry] ? resumes[entry]->impl_.get() : nullptr;
@@ -583,7 +584,7 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
             });
             // bind_replay's choice (source_policy.h): the deepest.
             const std::vector<std::size_t> order = pc::source_order(match, std::nullopt, true);
-            if (!order.empty()) { holds.push_back(match.candidates[order.front()].snapshot); }
+            if (!order.empty()) { holds.add(match.candidates[order.front()].snapshot); }
             continue;
         }
         const auto n          = static_cast<std::uint32_t>(prompt.token_ids.size());
@@ -591,9 +592,20 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
         std::erase_if(match.candidates,
                       [&](const pc::MatchCandidate& c) { return prefix::inside_exclusion(c.frontier, spans); });
         const pc::AdmissionChoice choice = index.choose(match, n);
-        if (choice.candidate) { holds.push_back(match.candidates[*choice.candidate].snapshot); }
+        if (choice.candidate) { holds.add(match.candidates[*choice.candidate].snapshot); }
     }
-    index.set_queue_holds(holds);
+    tool_holds_.apply(*this, options_.free_cache_resume, holds);
+    index.set_queue_holds(holds.refs());
+}
+
+void ProgramImpl::forget_capture(std::uint64_t id) noexcept {
+    for (Lane& lane : lanes_) {
+        if (lane.prefix.capture == id && lane.prefix.capture_lent) {
+            lane.prefix.capture_lent = false;
+            return;
+        }
+    }
+    prefix_->forget_capture(id);
 }
 
 std::uint64_t ProgramImpl::hybrid_cache_epoch() const noexcept {
@@ -816,7 +828,7 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
             cache.release_path(to_anchor);
             if (k > 1) { cache.acquire_path(to_anchor.first(k - 1)); }
         }
-        cache.note_hit(*s.snapshot, !resumed);
+        cache.note_hit(*s.snapshot, !resumed, lane.prefix.publish_endpoint);
         cache.unpin_snapshot(*s.snapshot); // the restore batch holds its own pin while it lands
         lane.prefix.resume  = s.snapshot;
         lane.prefix.deepest = s.frontier;
@@ -876,7 +888,9 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
         lane.dflash_run = std::min(3U, lane.dflash_frontier);
     }
     // Taps for this prompt beyond the resume frontier, realized at the plan's call boundaries.
-    lane.prefix.taps = s.plan.taps;
+    lane.prefix.taps  = s.plan.taps;
+    const auto opener = std::find_if(s.plan.taps.begin(), s.plan.taps.end(), [](const pc::PlannedTap& tap) { return tap.opener; });
+    lane.prefix.opener = opener != s.plan.taps.end() ? opener->position : 0U;
     // A conversation that continued an endpoint, or whose behaviour is not known yet, may resume its next
     // turn at this one's endpoint (one that continued only an opener resumes at this turn's opener).
     lane.prefix.close_endpoint = options_.free_cache_resume && s.follow != PrefixFollow::Opener;
@@ -887,15 +901,24 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
 // prefix taps beyond the frontier (no tap inside a Vision item), exact ones admitted by their cost.
 prefix::CallPlan ProgramImpl::plan_prefill(const qwen3_5::PreparedPromptData& prompt, std::uint32_t frontier,
                                            std::span<const std::uint32_t> existing, bool taps,
-                                           std::uint32_t branch, PrefixFollow follow) const {
+                                           std::uint32_t branch, PrefixFollow follow, bool endpoint) const {
     const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
     std::vector<pc::PlannedTap> planned;
     if (taps && prefix_) {
         const std::vector<pc::TapExclusion> spans = prefix_exclusions(prompt);
         // Unless the conversation echoes its generated turns, the next turn resumes at this prompt's
         // generation opener: its snapshot moves forward however close the resume frontier is (ZK-03).
-        const bool opener_forward = options_.free_cache_resume && follow != PrefixFollow::Endpoint;
-        planned = pc::plan_taps(n, frontier, prompt.tap_hints.hints, existing, spans, prefix_->taps(), opener_forward);
+        const bool opener_forward = options_.free_cache_resume && !from_endpoint(follow);
+        // A client that sends replies back token for token resumes its next turn at this one's endpoint, past the
+        // opener and the automatic marker. With resident experts no snapshot is taken there: it costs a call and an
+        // image every turn, and without it a next turn that does not echo after all only computes this turn's tokens
+        // again. With offloaded experts those tokens cost far more than the snapshot, which stays (design §19.3.1,
+        // "Checkpoints").
+        const bool next_at_endpoint = options_.free_cache_resume && options_.resident_experts && endpoint &&
+                                      follow == PrefixFollow::Echo;
+        const std::vector<pc::TapHint> hints =
+            next_at_endpoint ? pc::without_latest_turn(prompt.tap_hints.hints) : prompt.tap_hints.hints;
+        planned = pc::plan_taps(n, frontier, hints, existing, spans, prefix_->taps(), opener_forward);
         // A branch tap, and a test's forced tap (testing::set_forced_tap), as exact boundaries.
         const auto exact_boundary = [&](std::uint32_t position) {
             if (position <= frontier || position >= n || prefix::inside_exclusion(position, spans)) { return; }
@@ -961,6 +984,7 @@ HybridPrefixCacheStats ProgramImpl::prefix_stats() const noexcept {
     out.host_snapshot_evictions = index.host_snapshot_evictions;
     out.host_dead_reclaims      = index.host_dead_reclaims;
     out.unbacked_node_losses    = index.unbacked_node_losses;
+    out.tool_call_holds         = tool_holds_.placed();
     out.held_snapshots          = index.held_snapshots;
     out.held_device_evictions   = index.held_device_evictions;
     out.held_snapshot_losses    = index.held_snapshot_losses;
@@ -1165,21 +1189,24 @@ prefix::PrefixCache::Capture ProgramImpl::prefix_capture_at(Lane& lane, std::uin
         if (hand_over_tail) { c.tail_lease.emplace(std::move(page)); }
     }
     c.kind             = kind;
-    c.claim            = prefix_->index().estimate_priority(lane.prefix.deepest, F, !c.tail.empty());
+    c.claim            = prefix_->index().estimate_priority(lane.prefix.deepest, F, !c.tail.empty(), lane.prefix.path);
     c.meta.frontier    = F;
     c.meta.mtp_written = mtp_written;
     c.meta.mtp_next    = lane.history.size() > F ? lane.history[F] : -1;
     c.meta.lineage_echo = lane.prefix.lineage_echo;
-    c.meta.opener = kind != pc::SnapshotKind::Endpoint &&
-                    std::any_of(lane.prefix.hints.begin(), lane.prefix.hints.end(), [&](const pc::TapHint& hint) {
-                        return hint.kind == pc::TapHintKind::GenerationOpener && hint.position == F;
-                    });
+    c.meta.opener = kind != pc::SnapshotKind::Endpoint && F == lane.prefix.opener;
     c.meta.mtp_accept = lane.mtp_accept;
     c.meta.draft_frontier = !plan_.dspine2 || context_complete(lane) ? std::min(lane.dflash_frontier, F) : 0U;
     // The request's first capture supersedes the snapshot it resumed from, which then serves only
     // requests diverging before this one. Its own earlier captures stay retained: its ladder taps and
     // its system-block boundary are where edits and side calls over the history diverge (§19.3.1).
-    if (!lane.prefix.captured && lane.prefix.resume) { c.supersedes = *lane.prefix.resume; }
+    if (!lane.prefix.captured && lane.prefix.resume) {
+        c.supersedes   = *lane.prefix.resume;
+        // Where a repeated turn starts: not a paused turn's own resume point past its prompt, which passes on what it kept
+        // itself (PrefixCache::poll). A pause inside the prompt leaves a deeper start.
+        c.keeps_source = kind == pc::SnapshotKind::Endpoint && F >= lane.prompt_tokens && prefix_->index().valid(*lane.prefix.resume) &&
+                         prefix_->index().snapshot(*lane.prefix.resume).frontier < lane.prompt_tokens;
+    }
     if (lane.prefix.resume && prefix_->index().valid(*lane.prefix.resume)) {
         // On a shortage of Host room: a deeper state of the path replaces the source for every client. A first
         // capture that is an endpoint does so unless the conversation is known not to resume at endpoints (it
@@ -1194,7 +1221,7 @@ prefix::PrefixCache::Capture ProgramImpl::prefix_capture_at(Lane& lane, std::uin
             if (from < F) { c.continuation.assign(lane.history.begin() + from, lane.history.begin() + F); }
         }
     }
-    if (kind == pc::SnapshotKind::Endpoint && lane.prefix.captured && lane.prefix.follow == PrefixFollow::Endpoint &&
+    if (kind == pc::SnapshotKind::Endpoint && lane.prefix.captured && from_endpoint(lane.prefix.follow) &&
         !lane.prefix.abandoned) {
         c.replaces_opener = lane.prefix.capture;
     }
@@ -1290,6 +1317,25 @@ void ProgramImpl::prefix_finish(Lane& lane, std::uint32_t index, bool pausing) {
     lane.prefix.resident_capture = lane.prefix.deepest == F ? lane.prefix.capture : 0;
 }
 
+void ProgramImpl::prefix_note_finished(Lane& lane) {
+    if (!prefix_) { return; }
+    if (!lane.prefix.reuse || lane.prefix.withdraw) {
+        tool_holds_.finished_without_state(*this);
+        return;
+    }
+    // The lane's latest capture is lent, as to a paused request; the others kept leave the lane's list.
+    std::vector<std::uint64_t>& captures = lane.prefix.captures;
+    const bool latest                    = lane.prefix.captured && !lane.prefix.capture_lent;
+    if (latest) { captures.push_back(lane.prefix.capture); }
+    tool_holds_.finished(*this, captures, lane.prefix.resume);
+    if (!latest) { return; }
+    if (!captures.empty() && captures.back() == lane.prefix.capture) {
+        captures.pop_back(); // no holds: it stays the lane's
+    } else {
+        lane.prefix.capture_lent = true;
+    }
+}
+
 // The endpoint this lane published at its last finish, while its slot still holds that image: only
 // a snapshot the capture created (a duplicate's image came from another lineage).
 std::uint64_t ProgramImpl::prefix_trailing_extra(const qwen3_5::PreparedPromptData& prompt) {
@@ -1359,7 +1405,7 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
     lane.prefix.follow         = PrefixFollow::Unknown;
     lane.prefix.lineage_echo   = false;
     paused_captures_.sweep(*prefix_);
-    testing::record_known_captures(prefix_->known_captures());
+    testing::record_known_captures(prefix_->known_captures() - tool_holds_.known(*this));
 }
 
 // After a non-finite failure, once the lane's pins are released (hybrid-prefix-cache-spec §7.8):
@@ -1380,7 +1426,7 @@ void ProgramImpl::prefix_withdraw(Lane& lane) noexcept {
         const bool published = !lane.prefix.captures.empty() || !lane.prefix.owned.empty();
         prefix_withdrawal_.nodes.insert(prefix_withdrawal_.nodes.end(), lane.prefix.owned.begin(),
                                         lane.prefix.owned.end());
-        const std::uint32_t removed = prefix_->index().withdraw(prefix_withdrawal_);
+        const std::uint32_t removed = pc::withdraw_failed(prefix_->index(), prefix_->ssd(), prefix_withdrawal_);
         // The snapshots its bindings' first captures superseded serve again.
         for (const pc::SnapshotRef snapshot : lane.prefix.superseded) {
             if (prefix_->index().valid(snapshot)) { prefix_->index().unsupersede(snapshot); }

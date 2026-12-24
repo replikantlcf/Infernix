@@ -3,6 +3,7 @@
 #include "artifact/views.h"
 #include "core/device.h"
 #include "core/layout.h"
+#include "core/pinned_upload.h"
 #include "infernix/ops/candidate_selector.h"
 #include "infernix/ops/context_kv_materialize.h"
 #include "infernix/ops/linear.h"
@@ -12,6 +13,7 @@
 #include "infernix/ops/rmsnorm.h"
 #include "infernix/ops/rope.h"
 #include "infernix/ops/screened_head.h"
+#include "infernix/ops/q8_g128.h"
 #include "models/muse_glimmer/execution/text_kernels.h"
 
 #include <algorithm>
@@ -77,7 +79,7 @@ std::size_t workspace_bytes(std::uint32_t context, int lanes, std::uint32_t prom
         const std::size_t head =
             screened ? ops::screened_head_topk_workspace_bytes(columns) + kSlack
                      : static_cast<std::size_t>(V) * columns * 4 + kSlack +
-                           std::max(ops::rg16_linear_workspace_bytes(V, H, columns),
+                           std::max(std::max(ops::rg16_linear_workspace_bytes(V, H, columns), ops::q8_g128_planes_bytes(H, columns, ops::Q8G128Input::Bits16)),
                                     ops::logits_topk_workspace_capacity_bytes(V, 1, columns)) + kSlack;
         const std::size_t selector =
             std::max(trees ? 0 : ops::candidate_selector_path_workspace_capacity_bytes(1, K, 1, b),
@@ -301,7 +303,14 @@ void DFlash2Drafter::run_draft(std::int32_t batch, std::int32_t depth, cudaStrea
     } else {
         auto scope    = work_->scope();
         Tensor logits = work_->alloc(DType::FP32, {V, columns});
-        ops::rg16_linear(hidden, head_, logits, *work_, s);
+        if (head_.qtype == QType::Q8_G128_FP16) {
+            auto encoded      = work_->scope();
+            const auto planes = ops::q8_g128_planes(*work_, H, columns, ops::Q8G128Input::Bits16);
+            ops::q8_g128_encode(hidden, planes, ops::Q8G128Input::Bits16, s);
+            ops::q8_g128_linear(planes, ops::Q8G128Input::Bits16, head_, logits, s);
+        } else {
+            ops::rg16_linear(hidden, head_, logits, *work_, s);
+        }
         ops::logits_topk(logits, V, candidates, scores, *work_, s);
     }
     Tensor projected = work_->alloc(DType::BF16, {Rank, columns});
@@ -310,15 +319,17 @@ void DFlash2Drafter::run_draft(std::int32_t batch, std::int32_t depth, cudaStrea
         Tensor law(law_, DType::FP32, {C, C, K, batch});
         ops::candidate_selector_lattice(candidates.view({C, K, batch}), scores.view({C, K, batch}), projected.view({Rank, K, batch}), anchors,
                                         operands_.predecessor_codebook, operands_.successor_codebook, frontiers, configs_, law, s);
-        CUDA_CHECK(cudaMemcpyAsync(pinned_.data(), candidates_, candidates.bytes(), cudaMemcpyDeviceToHost, s));
-        CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(pinned_.data()) + kLawAt, law_, law.bytes(), cudaMemcpyDeviceToHost, s));
+        const PinnedResult results[] = {{pinned_.data(), candidates_, candidates.bytes()},
+                                        {static_cast<float*>(pinned_.data()) + kLawAt, law_, law.bytes()}};
+        store_pinned_group(results, s); // by the SMs: a snapshot on its way to the Host may hold the copy engine for milliseconds
         return;
     }
     Tensor drafts(drafts_, DType::I32, {K, batch}), law(law_, DType::FP32, {C, K, batch});
     ops::candidate_selector_path(candidates.view({C, K, batch}), scores.view({C, K, batch}), projected.view({Rank, K, batch}),
                                  anchors, operands_.predecessor_codebook, operands_.successor_codebook, frontiers, configs_,
                                  drafts, law, nullptr, *work_, s, 0.0F, true);
-    CUDA_CHECK(cudaMemcpyAsync(pinned_.data(), drafts_, drafts.bytes(), cudaMemcpyDeviceToHost, s));
+    const PinnedResult result{pinned_.data(), drafts_, drafts.bytes()};
+    store_pinned_group({&result, 1}, s);
 }
 
 // models::dflash2::materialize in two calls, with its buffers in its order: the context behind the projection, in both.

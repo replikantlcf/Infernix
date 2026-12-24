@@ -148,6 +148,8 @@ struct ContentPart {
     // A PDF page image resolve_documents rendered: the vision budget bounds it, so the request's media byte budget,
     // already charged with the PDF, does not count it again.
     bool derived = false;
+    // An image or video whose bytes resolve_documents already read and charged to that budget.
+    bool charged = false;
     // The longest side, in pixels, the image is scaled to before the Vision frontend; 0 = the model's
     // native geometry. OpenAI's detail 'low' sets kLowDetailLongSide (image_detail_long_side).
     std::uint32_t image_max_long_side = 0;
@@ -259,6 +261,21 @@ parse_requested_reasoning_effort(std::string_view value) noexcept {
     if (value == "xhigh") { return RequestedReasoningEffort::XHigh; }
     if (value == "max") { return RequestedReasoningEffort::Max; }
     return std::nullopt;
+}
+
+// The Engine's name for the same effort.
+[[nodiscard]] constexpr infernix::ReasoningEffort engine_reasoning_effort(RequestedReasoningEffort effort) noexcept {
+    using infernix::ReasoningEffort;
+    switch (effort) {
+    case RequestedReasoningEffort::None: return ReasoningEffort::None;
+    case RequestedReasoningEffort::Minimal: return ReasoningEffort::Minimal;
+    case RequestedReasoningEffort::Low: return ReasoningEffort::Low;
+    case RequestedReasoningEffort::Medium: return ReasoningEffort::Medium;
+    case RequestedReasoningEffort::High: return ReasoningEffort::High;
+    case RequestedReasoningEffort::XHigh: return ReasoningEffort::XHigh;
+    case RequestedReasoningEffort::Max: return ReasoningEffort::Max;
+    }
+    return ReasoningEffort::Medium; // no other value exists
 }
 
 [[nodiscard]] constexpr std::string_view

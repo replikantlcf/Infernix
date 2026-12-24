@@ -950,10 +950,26 @@ ChatTemplateRoleSupport Frontend::chat_template_role_support() const noexcept {
 VisionImageBudget Frontend::vision_image_budget() const noexcept {
     if (!impl_->vision_enabled) { return {}; }
     const fi::ProcessorOptions& processor = impl_->processor;
-    return VisionImageBudget{.prompt_tokens = processor.max_vision_tokens,
+    VisionImageBudget budget{.prompt_tokens = processor.max_vision_tokens,
                              .token_edge    = fi::merged_token_image_edge(),
                              .min_pixels    = processor.image_min_pixels,
-                             .max_pixels    = processor.image_max_pixels};
+                             .max_pixels    = processor.image_max_pixels,
+                             .item_tokens   = processor.max_item_tokens};
+    if (processor.max_vision_tokens < impl_->max_context) {
+        budget.image_tokens = [](const VisionImageBudget& limits, int width, int height,
+                                 std::uint32_t max_long_side) -> std::uint64_t {
+            fi::ProcessorOptions options;
+            options.image_min_pixels = limits.min_pixels;
+            options.image_max_pixels = limits.max_pixels;
+            options.max_item_tokens  = limits.item_tokens;
+            try {
+                return fi::image_vision_tokens(height, width, options, max_long_side);
+            } catch (const std::invalid_argument&) {
+                return 0; // a shape the processor refuses, and says why
+            } catch (const fi::ProcessorError&) { return 0; }
+        };
+    }
+    return budget;
 }
 
 Frontend make_frontend(const FrontendResources& resources, FrontendOptions options) {
@@ -1154,6 +1170,12 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         assign_text_positions(result);
     }
     (void)checked_token_count(result.token_ids.size());
+    // A reply without its reasoning goes on from this prompt's open reasoning with the close token.
+    result.returns_reasoning =
+        !result.starts_in_reasoning ||
+        std::any_of(result.reply_frontiers.begin(), result.reply_frontiers.end(), [&](std::uint32_t reply) {
+            return reply < result.token_ids.size() && result.token_ids[reply] != impl_->markers.reasoning_close;
+        });
     if (impl_->ngram_archive_enabled) {
         const std::span<const TokenId> tokens(result.token_ids);
         auto add = [&](std::span<const TokenId> span, runtime::speculative::NgramSourceKind kind, int priority) {

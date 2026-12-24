@@ -135,7 +135,6 @@ once the model has loaded; `--plan` reports them without loading.
 | Generation options on a `--causal-scoring` start (`--prefix-cache-file`, `--host-context-mib`, `--ssd-context-gib`, `--lm-head-draft`, the sizing options) | not refused: scoring runs without them, and the start lists them as unused in its log, as the other models do |
 | `--rope-yarn-factor` other than 1 | refused at startup: the model has no RoPE and reaches its full context natively |
 | `--expert-a4-activations` | refused at startup (it belongs to Qwen3.8-Flash-Next's FP4-Local artifact and Qwen4-35B-A3B) |
-| `--cache-tool-hold-secs` | refused unless `0`: not built for this model |
 | `--device-snapshot-slots`, `--cache-host-state` other than `fp32`, `--host-context-mib 0` | refused: snapshots live in the Host tier, exactly. Use `--no-prefix-reuse` to turn the cache off |
 
 ## DSpark drafting
@@ -498,8 +497,10 @@ Measured quality per format: [design §7.6](maintainer/inkling2_mini-design.md#7
   lanes 575K tokens become 500K), a prefix-cache snapshot spacing of 16,128 tokens instead of 8,192, and a decoding request waits twice as long
   behind a prefill call.
 - **The prefix cache** is on by default in `infernix-serve` (the `infernix` CLI runs without it). It
-  caches only state computed from prompts, so a continuing turn would resume at the previous prompt's
-  end and prefill the previous reply again; the server's idle [next-turn prefill](serving.md#next-turn-prefill)
+  keeps the state of prompts and, on the default route, of replies (the fast path `free-cache-resume`): a next turn that sends the
+  last reply back as the model wrote it resumes at its end. Decoding rounds a token's state differently from a prompt that
+  repeats it, so a later request's output can depend on what the cache holds; `--reproducible` and `--no-fast-path free-cache-resume` keep
+  the state of prompts alone. For every other next turn the server's idle [next-turn prefill](serving.md#next-turn-prefill)
   (`--cache-next-turn-ms`, 150 ms by default, off on `--lossless`) prefills the reply as the next request will
   render it once nothing else runs, so the next turn resumes at the history's end. Requests arriving together that share a long prefix (one
   document, different questions) prefill it once: the others wait for the first's snapshot where they

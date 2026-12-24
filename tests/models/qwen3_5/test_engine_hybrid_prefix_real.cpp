@@ -912,6 +912,21 @@ public:
 // ordinary request of the same shape afterwards publishes one, so the endpoint check is engaged. Both generate four
 // tokens: a request that ends at its first token ends inside its prompt, where its finish is a tap, not an endpoint.
 int exercise_decision_lanes(const char* artifact) {
+    // IC-D36: without a prefix cache, a capacity for every lane is more than the general lanes alone can use; the start
+    // failed at its end, where it only prices the decision lanes for its log.
+    {
+        infernix::EngineOptions uncached = hybrid_options(artifact, infernix::SpeculativeBackend::None, 4096, 0, 0);
+        uncached.context_cache.enabled   = false;
+        uncached.fast_path_candidates.clear(); // free-cache-resume needs the cache
+        uncached.max_concurrency         = 2;
+        uncached.decision_lanes          = 1;
+        uncached.kv_capacity             = infernix::KvCapacityPolicy::explicit_capacity(2 * 4096);
+        infernix::Engine engine          = infernix::test::start_engine(uncached);
+        if (engine.generate(engine.prepare_tokens(synthetic_tokens(300, 20)), greedy(4)).generated_token_ids.size() != 4) {
+            std::cerr << "decision-lanes: an Engine without a prefix cache did not answer\n";
+            return 1;
+        }
+    }
     infernix::EngineOptions options =
         hybrid_options(artifact, infernix::SpeculativeBackend::None, 16384, 1ULL << 30, 8);
     options.max_concurrency      = 3;
@@ -1144,6 +1159,51 @@ int exercise_turns(const char* artifact, std::size_t host_bytes) {
     if (stats.hybrid_taps_created == 0 || stats.hybrid_snapshot_hits < 2) {
         std::cerr << "turns: taps=" << stats.hybrid_taps_created
                   << " hits=" << stats.hybrid_snapshot_hits << '\n';
+        ++failures;
+    }
+    return failures;
+}
+
+// IC-D63: a chat whose client sends the replies back, in a Host tier other prompts keep full. Its turns take no snapshot of
+// their own end, so when the last one is asked for again (a regenerated reply) it resumes where it began, at the end of the
+// reply before it. The snapshot there must not have been the first to go when the turn's own endpoint was taken.
+int exercise_echo_full_tier(const char* artifact) {
+    infernix::EngineOptions options = hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, 900ULL << 20, 0);
+    options.context_cache.hybrid.device_snapshot_slots.reset();
+    infernix::Engine engine = infernix::test::start_engine(std::move(options));
+    std::vector<infernix::ChatMessage> history{text_message(infernix::ChatRole::System, "You keep the log of a warehouse.")};
+    const auto ask = [&] {
+        return engine.generate(engine.prepare(conversation(history)), greedy(96)); // no API marker: the turns drop their opener's tap
+    };
+    infernix::GenerationResult last;
+    bool on = true; // each turn resumes at the end of the reply before it
+    std::uint32_t endpoint = 0;
+    for (int turn = 0; turn < 5; ++turn) {
+        if (turn != 0) { history.push_back(text_message(infernix::ChatRole::Assistant, last.content)); }
+        std::string text = "Day " + std::to_string(turn) + ".";
+        for (int i = 0; i < 25; ++i) {
+            text += " Bay " + std::to_string(i % 11) + " received " + std::to_string((i * 37 + turn * 13) % 90) + " crates of part " +
+                    std::to_string((i * 7 + turn) % 19) + ".";
+        }
+        history.push_back(text_message(infernix::ChatRole::User, text + " Describe the day in detail, in at least 150 words."));
+        last     = ask();
+        on       = on && last.reused_prompt_tokens == endpoint;
+        endpoint = last.prompt.prompt_tokens + static_cast<std::uint32_t>(last.generated_token_ids.size()) - 1U;
+        std::cout << "echo, full tier: turn " << turn << ": prompt " << last.prompt.prompt_tokens << ", resumed at " << last.reused_prompt_tokens << '\n';
+        // The other prompts begin once the chat resumes at its replies' ends: before that its turns leave a snapshot of their own.
+        if (turn != 0) { (void)engine.generate(engine.prepare_tokens(synthetic_tokens(3000, 700 + static_cast<std::uint32_t>(turn))), greedy(2)); }
+    }
+    const infernix::GenerationResult again = ask();
+    const std::uint64_t evictions          = settled_stats(engine).hybrid_host_snapshot_evictions;
+    std::cout << "echo, full tier: prompt " << last.prompt.prompt_tokens << ", resumed at " << last.reused_prompt_tokens << ", then again at "
+              << again.reused_prompt_tokens << "; Host snapshot evictions " << evictions << '\n';
+    int failures = 0;
+    if (!on || evictions == 0) {
+        std::cerr << "echo, full tier: FAIL the chat's turns resume at replies' ends, and the Host tier was full\n";
+        ++failures;
+    }
+    if (again.reused_prompt_tokens < last.reused_prompt_tokens) {
+        std::cerr << "echo, full tier: FAIL the last turn, asked for again, resumes at least where it began\n";
         ++failures;
     }
     return failures;
@@ -2317,6 +2377,7 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
                                                           "vision",
                                                           "persist",
                                                           "turns-protocol",
+                                                          "echo-full-tier",
                                                           "coalesce",
                                                           "coalesce-vision",
                                                           "interleaved",
@@ -2358,6 +2419,7 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
             failures += exercise_pair_window(artifact, infernix::SpeculativeBackend::Mtp);
         }
         if (all || scenario == "pair-window-restore") { failures += exercise_pair_window_restore(artifact); }
+        if (all || scenario == "echo-full-tier") { failures += exercise_echo_full_tier(artifact); }
         if (all || scenario == "turns-device-only") { failures += exercise_turns(artifact, 0); }
         if (all || scenario == "vision") { failures += exercise_vision(artifact); }
         if (all || scenario == "vision-resume") { failures += exercise_vision_resume(artifact); }

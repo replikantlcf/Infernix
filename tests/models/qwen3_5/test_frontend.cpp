@@ -2087,6 +2087,14 @@ int test_image_smart_resize_canvases() {
         const auto& data = FrontendFactory::inspect(prepared);
         const std::uint64_t expected =
             static_cast<std::uint64_t>(c.canvas_width / 32) * static_cast<std::uint64_t>(c.canvas_height / 32);
+        // The rule the frontend hands out for sizing PDF pages beside images (VisionImageBudget::image_tokens).
+        const infernix::VisionImageBudget budget = frontend.vision_image_budget();
+        const bool rule_agrees =
+            budget.image_tokens != nullptr && budget.image_tokens(budget, c.width, c.height, 0) == expected;
+        if (!rule_agrees) {
+            std::cerr << "the image token rule differs from the preparation for " << c.width << "x" << c.height << '\n';
+        }
+        failures += rule_agrees ? 0 : 1;
         const bool matches = data.vision_items.size() == 1 && data.prepare.vision_tokens == expected &&
                              data.prepare.raw_patches == expected * 4;
         if (!matches) {
@@ -2137,6 +2145,14 @@ int test_image_detail_low_canvases() {
         const auto& data          = FrontendFactory::inspect(prepared);
         const std::uint64_t expected =
             static_cast<std::uint64_t>(c.canvas_width / 32) * static_cast<std::uint64_t>(c.canvas_height / 32);
+        const infernix::VisionImageBudget budget = frontend.vision_image_budget();
+        const bool rule_agrees =
+            budget.image_tokens != nullptr && budget.image_tokens(budget, c.width, c.height, c.long_side) == expected;
+        if (!rule_agrees) {
+            std::cerr << "the image token rule differs from the preparation for " << c.width << "x" << c.height << " cap "
+                      << c.long_side << '\n';
+        }
+        failures += rule_agrees ? 0 : 1;
         const bool matches = data.vision_items.size() == 1 && data.prepare.vision_tokens == expected &&
                              data.prepare.raw_patches == expected * 4 && counted == data.token_ids.size();
         if (!matches) {
@@ -2146,6 +2162,15 @@ int test_image_detail_low_canvases() {
         }
         failures += matches ? 0 : 1;
     }
+    // A shape the preparation refuses counts nothing, and a context no larger than the vision limit has no rule.
+    const infernix::VisionImageBudget budget = frontend.vision_image_budget();
+    failures += check(budget.image_tokens != nullptr && budget.image_tokens(budget, 10'000, 10, 0) == 0,
+                      "the image token rule counted an image past the aspect limit");
+    infernix::models::qwen3_5::FrontendOptions narrow;
+    narrow.vision_enabled = true;
+    narrow.max_context    = 32'768;
+    failures += check(make_frontend(owned, narrow).vision_image_budget().image_tokens == nullptr,
+                      "a context no larger than the vision limit has an image token rule");
     return failures;
 }
 
@@ -3552,6 +3577,58 @@ int test_reasoning_close_inside_a_call(const Frontend& frontend) {
     return failures;
 }
 
+// IC-D9: a constraint on the answer admits the close token as text, so it publishes as generated (it was dropped, and the
+// answer no longer met its constraint). With thinking, only the token that ends the reasoning is framing. A turn whose
+// grammar covers its tool calls only keeps the rule for free text.
+int test_reasoning_close_in_a_constrained_answer(const Frontend& frontend) {
+    infernix::PromptInput input;
+    input.options.enable_thinking = false;
+    input.messages.push_back({.role  = infernix::ChatRole::User,
+                              .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
+    const auto answer = [](std::string_view before, std::string_view after) {
+        std::vector<infernix::TokenId> tokens = fixture_tokens(before);
+        tokens.push_back(kFixtureThinkCloseToken);
+        const auto rest = fixture_tokens(after);
+        tokens.insert(tokens.end(), rest.begin(), rest.end());
+        return tokens;
+    };
+    int failures          = 0;
+    const auto plain      = frontend.prepare(input);
+    const auto json       = infernix::OutputConstraint::json_schema(
+        R"({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false})");
+    const auto thinking   = thinking_prompt(frontend);
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"record","strict":true,"parameters":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"],"additionalProperties":false}}})");
+    const auto with_tools = frontend.prepare(input);
+    infernix::ToolChoice automatic;
+    automatic.constraints = infernix::ToolConstraintMode::Automatic;
+    for (const std::size_t round : {0U, 1U, 3U}) {
+        const Published chosen = publish_rounds(
+            [&] { return frontend.make_output_session(plain, {}, {}, {}, infernix::OutputConstraint::choice({"a</think>b", "c"})); },
+            answer("a", "b"), round);
+        failures += check(chosen.content == "a</think>b", (std::string("a choice lost its close token: ") + chosen.content).c_str());
+        const Published object = publish_rounds([&] { return frontend.make_output_session(plain, {}, {}, {}, json); },
+                                                answer(R"({"text":"end )", R"( here"})"), round);
+        failures += check(object.content == R"({"text":"end </think> here"})", (std::string("a JSON answer lost its close token: ") + object.content).c_str());
+        std::vector<infernix::TokenId> thought = answer("thought", R"(
+
+{"text":"end )");
+        const auto tail = answer("", R"( here"})");
+        thought.insert(thought.end(), tail.begin(), tail.end());
+        const Published reasoned = publish_rounds([&] { return frontend.make_output_session(thinking, {}, {}, {}, json); }, thought, round);
+        failures += check(reasoned.reasoning == "thought" && reasoned.content == R"({"text":"end </think> here"})",
+                          (std::string("a JSON answer after thinking lost its close token: ") + reasoned.content).c_str());
+        const Published beside = publish_rounds(
+            [&] { return frontend.make_output_session(with_tools, {}, {}, {}, json, automatic); },
+            answer(R"({"text":"end )", R"( here"})"), round);
+        failures += check(beside.content == R"({"text":"end </think> here"})", (std::string("a JSON answer beside tools lost its close token: ") + beside.content).c_str());
+        const Published free = publish_rounds(
+            [&] { return frontend.make_output_session(with_tools, {}, {}, {}, {}, automatic); }, answer("end ", "here"), round);
+        failures += check(free.content == "end here", (std::string("a tool grammar published a stray close token in free text: ") + free.content).c_str());
+    }
+    return failures;
+}
+
 // A reply in open thinking reports its end-of-turn exclusion (the close token and the model's default stop tokens)
 // until it commits the close; a reply that starts outside thinking, or allows the end there, reports none.
 int test_reasoning_ban(const Frontend& frontend) {
@@ -4263,6 +4340,44 @@ int test_tool_call_marker_by_token_identity() {
         for (const std::size_t round : {1U, 3U}) {
             failures += check(publish_rounds(make_session, real, round) == whole,
                               ("decode rounds changed the published call" + label).c_str());
+        }
+    }
+    return failures;
+}
+
+// A turn that ends right after a call behind a stray backtick on its line publishes the call (GitHub #123), on both
+// routes and in rounds of any width; a `</think>` token in the call's value is the value's, as in any call.
+int test_call_in_open_code_span() {
+    const Frontend frontend = make_frontend(resources());
+    infernix::PromptInput input;
+    input.messages.push_back({.role  = infernix::ChatRole::User,
+                              .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
+    input.options.enable_thinking = false;
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})");
+    const auto prompt           = frontend.prepare(std::move(input));
+    const infernix::TokenId eos = frontend.default_stop_policy().token_ids.front();
+    const std::string before    = "Check line 435 (`\\`b_int`) first:";
+
+    int failures = 0;
+    for (const auto mode : {infernix::ToolConstraintMode::Automatic, infernix::ToolConstraintMode::Basic}) {
+        infernix::ToolChoice choice;
+        choice.constraints      = mode;
+        const auto make_session = [&] {
+            return frontend.make_output_session(prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {},
+                                                choice);
+        };
+        std::vector<infernix::TokenId> tokens = fixture_tokens(before);
+        const auto append = [&](const std::vector<infernix::TokenId>& more) { tokens.insert(tokens.end(), more.begin(), more.end()); };
+        append(fixture_tokenizer().encode("<tool_call>\n<function=bash>\n<parameter=command>\ngrep "));
+        tokens.push_back(kFixtureThinkCloseToken);
+        append(fixture_tokenizer().encode(" t.jinja\n</parameter>\n</function>\n</tool_call>"));
+        tokens.push_back(eos);
+        for (const std::size_t round : {0U, 1U, 3U}) {
+            const Published turn = publish_rounds(make_session, tokens, round);
+            failures += check(turn.content == before &&
+                                  turn.calls == std::vector<std::string>{R"(bash {"command":"grep </think> t.jinja"})"},
+                              ("a call after a stray backtick on its line was published as text: [" + turn.content + "]").c_str());
         }
     }
     return failures;
@@ -5732,30 +5847,102 @@ int test_next_turn_history() {
 }
 
 // RX-1057: two images bind to their placeholders by position, so a template that renders them in another order is
-// refused; in order, and a single image under any order, they render.
+// refused; in order, and a single image under any order, they render. The request's own render decides: a template that
+// orders an image-only message in another way than one with text is refused for the first and accepted for the second.
 int test_media_order_is_proven() {
-    const auto source = [](const char* items) {
-        return std::string("{%- for m in messages %}<|im_start|>{{ m.role }}\n{%- if m.content is string %}"
-                           "{{ m.content }}{% else %}{% for c in ") +
-               items +
-               " %}{% if c.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>{% elif c.type == 'text' %}"
-               "{{ c.text }}{% endif %}{% endfor %}{% endif %}<|im_end|>\n{% endfor %}"
-               "{%- if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    // A template that writes a message's content items with `content`, over the messages of `list`.
+    const auto source = [](const std::string& content, const std::string& list = "messages") {
+        return "{%- macro show(items) %}{% for c in items %}{% if c.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>"
+               "{% elif c.type == 'text' %}{{ c.text }}{% endif %}{% endfor %}{% endmacro %}{%- for m in " +
+               list + " %}{{ '<|im_start|>' + m.role + '\\n' }}{% if m.content is string %}{{ m.content }}{% else %}" + content +
+               "{% endif %}{{ '<|im_end|>\\n' }}{% endfor %}"
+               "{%- if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}";
     };
-    const auto in_order = fi::CompiledChatTemplate::resolve(source("m.content"));
-    const auto reversed = fi::CompiledChatTemplate::resolve(source("m.content | reverse"));
-    fi::ChatMessage two = chat_message(infernix::ChatRole::User, "compare");
+    const auto loop = [](const std::string& items) {
+        return "{% for c in " + items + " %}{% if c.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>{% elif c.type == 'text' %}"
+               "{{ c.text }}{% endif %}{% endfor %}";
+    };
+    fi::ChatMessage two = chat_message(infernix::ChatRole::User, " compare ");
     two.parts.push_back(fi::ChatPart::image({}));
     two.parts.push_back(fi::ChatPart::image({}));
+    fi::ChatMessage images = two;
+    images.parts.erase(images.parts.begin());
     fi::ChatMessage one = chat_message(infernix::ChatRole::User, "describe");
     one.parts.push_back(fi::ChatPart::image({}));
-    int failures = 0;
-    failures += check(in_order.render({two}).media_placeholders.size() == 2,
-                      "a template rendering two images in order was not accepted");
-    failures += check(throws_invalid_argument([&] { (void)reversed.render({two}); }),
-                      "a template rendering two images in reverse order was accepted");
-    failures += check(reversed.render({one}).media_placeholders.size() == 1,
-                      "a single image under a reordering template was refused");
+    fi::ChatMessage reply = one;
+    reply.role            = infernix::ChatRole::Assistant;
+
+    int failures       = 0;
+    const auto accepts = [&](const std::string& tmpl, const std::vector<fi::ChatMessage>& messages, std::size_t media, const char* what) {
+        try {
+            failures += check(fi::CompiledChatTemplate::resolve(tmpl).render(messages).media_placeholders.size() == media, what);
+        } catch (const std::invalid_argument& error) {
+            std::cerr << error.what() << '\n';
+            failures += check(false, what);
+        }
+    };
+    const auto refuses = [&](const std::string& tmpl, const std::vector<fi::ChatMessage>& messages, const char* what) {
+        failures += check(throws_invalid_argument([&] { (void)fi::CompiledChatTemplate::resolve(tmpl).render(messages); }), what);
+    };
+    const std::string in_order = source(loop("m.content")), reversed = source(loop("m.content | reverse"));
+    accepts(in_order, {two}, 2, "a template rendering two images in order was not accepted");
+    accepts(in_order, {one, reply}, 2, "a template rendering two messages' images in order was not accepted");
+    refuses(reversed, {two}, "a template rendering two images in reverse order was accepted");
+    accepts(reversed, {one}, 1, "a single image under a reordering template was refused");
+    const std::string branches =
+        source(loop("(m.content if m.content | selectattr('type', 'equalto', 'text') | list else m.content | reverse)"));
+    refuses(branches, {images}, "an image-only message rendered newest first was accepted");
+    accepts(branches, {two}, 2, "a message with text rendered in order was refused");
+    refuses(source(loop("m.content"), "messages | sort(attribute='role')"), {one, reply}, "messages sorted by role were accepted");
+    accepts(source("{{ show(m.content) | trim }}"), {two}, 2, "a macro rendering two images in order was refused");
+    refuses(source("{{ show(m.content | reverse) | trim }}"), {two}, "a macro rendering two images in reverse order was accepted");
+    accepts(source("{% set body %}" + loop("m.content") + "{% endset %}{{ body | trim }}"), {two}, 2,
+            "a captured block with two images in order was refused");
+    refuses(source("{% set ns = namespace(body='') %}{% for i in m.content %}{% set part %}{{ show([i]) }}{% endset %}"
+                   "{% set ns.body = part + ns.body %}{% endfor %}{{ ns.body }}"),
+            {two}, "captured blocks joined in reverse order were accepted");
+    // Where the render does not know each placeholder's image, the marked render alone decides.
+    const std::string pad   = "<|vision_start|><|image_pad|><|vision_end|>";
+    const std::string texts = "{% for c in m.content %}{% if c.type == 'text' %}{{ c.text }}{% endif %}{% endfor %}";
+    const std::string found = "m.content | selectattr('type', 'equalto', 'image') | list";
+    accepts(source(texts + "{% if " + found + " %}" + pad + "{% endif %}"), {one, reply}, 2,
+            "a placeholder written after the text by a flag was refused");
+    accepts(source(texts + "{% for n in range(" + found + " | length) %}" + pad + "{% endfor %}"), {one, reply}, 2,
+            "a placeholder written after the text by a count was refused");
+    refuses(source(texts + "{% for n in range(" + found + " | length) %}" + pad + "{% endfor %}"), {two},
+            "two placeholders written after both images' markers were accepted");
+    accepts(source("{% set ns = namespace(open=false) %}{% for c in m.content %}{% if ns.open %}" + pad +
+                   "{% endif %}{% set ns.open = c.type == 'image' %}{% if c.type == 'text' %}{{ c.text }}{% endif %}{% endfor %}{% if ns.open %}" +
+                   pad + "{% endif %}"),
+            {two}, 2, "placeholders in order, each written in the next item's turn, were refused");
+    refuses(source("{% set ns = namespace(kinds=[]) %}{% for c in m.content %}"
+                   "{% set ns.kinds = ['image' if c.type == 'image' else 'text'] + ns.kinds %}{% endfor %}"
+                   "{% for c in m.content %}{% if ns.kinds[loop.index0] == 'image' %}" +
+                   pad + "{% elif c.type == 'text' %}{{ c.text }}{% endif %}{% endfor %}"),
+            {images}, "placeholders written by a reversed list of flags were accepted");
+
+    // The maintained templates, with the text around the images trimmed and the images numbered.
+    fi::ChatMessage again = chat_message(infernix::ChatRole::User, "and ");
+    again.parts.push_back(fi::ChatPart::image({}));
+    again.parts.push_back(fi::ChatPart::video({}));
+    again.parts.push_back(fi::ChatPart::image({}));
+    again.parts.push_back(fi::ChatPart::text_part(" these? "));
+    for (const char* name : {"qwen3_6", "qwen3_8", "reasoning_effort_froggeric_v225_chat_template"}) {
+        const auto compiled = fi::CompiledChatTemplate::resolve(
+            read_template_fixture((std::string(INFERNIX_SOURCE_DIR "/tools/chat_templates/") + name + ".jinja").c_str()));
+        for (const bool numbered : {false, true}) {
+            try {
+                const auto rendered = compiled.render({two, chat_message(infernix::ChatRole::Assistant, "They differ."), again},
+                                                      {.add_vision_id = numbered});
+                failures += check(rendered.media_placeholders.size() == 5 &&
+                                      (rendered.text.find("Picture 4: <|vision_start|><|image_pad|>") != std::string::npos) == numbered,
+                                  "a maintained template lost an image");
+            } catch (const std::invalid_argument& error) {
+                std::cerr << name << ": " << error.what() << '\n';
+                failures += check(false, "a maintained template was refused for several images");
+            }
+        }
+    }
     return failures;
 }
 
@@ -5822,12 +6009,14 @@ int main() try {
     failures += test_tool_marker_after_quoted_marker();
     failures += test_open_reasoning_tool_recovery();
     failures += test_tool_call_marker_by_token_identity();
+    failures += test_call_in_open_code_span();
     failures += test_stop_strings_skip_tool_calls();
     failures += test_stop_strings_follow_call_openers();
     failures += test_stop_strings_skip_quoted_calls();
     failures += test_reasoning_split(frontend);
     failures += test_reasoning_close_by_token_identity(frontend);
     failures += test_stray_reasoning_close_is_dropped(frontend);
+    failures += test_reasoning_close_in_a_constrained_answer(frontend);
     failures += test_reasoning_close_inside_a_call(frontend);
     failures += test_reasoning_close_resolves_at_terminal(frontend);
     failures += test_thinking_tokens_without_budget(frontend);

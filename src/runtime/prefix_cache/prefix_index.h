@@ -336,7 +336,7 @@ public:
     [[nodiscard]] const PrefixIndexConfig& config() const noexcept { return config_; }
 
     // Replaces the machine model used by choose() and snapshot valuation. Existing priorities
-    // are refreshed.
+    // are refreshed. An SSD rate a read has measured (set_ssd_rate) stays.
     void set_cost(const CacheCostModel& cost);
 
     // ---- lookup and choice (§6.1, §6.2) -------------------------------------------------------
@@ -353,7 +353,20 @@ public:
     // paused request's resume (`counted` false) is the request admitted before, recovering: it
     // refreshes recency and retention but adds no GDSF frequency, so a source a request replays
     // from again and again does not outrank the snapshots of the conversations still moving on.
-    void note_hit(SnapshotRef snapshot, bool counted = true);
+    // A counted hit also shows that the conversation went on past what keep_behind set for the snapshot, unless the
+    // request is one beside the conversation (`moves_on` false: a decision, which leaves no endpoint).
+    void note_hit(SnapshotRef snapshot, bool counted = true, bool moves_on = true);
+    // Keeps `source`, where the turn that ended at the endpoint `snapshot` began (what it resumed from, or its own
+    // generation opener), although a deeper snapshot of its lineage exists: until the next turn resumes at `snapshot`,
+    // this one may still be asked for again, with its reply dropped or changed. That hit supersedes `source`, with the
+    // endpoints the lineage went past. A superseded snapshot is the first a full Host tier gives up, and then such a
+    // request would compute most of its conversation (IC-D63). An endpoint kept so is valued at kRepeatShare of what it
+    // saves and never above `snapshot`, and that one as if the other were not there: the pair gives up the one the next
+    // turn hardly ever needs.
+    void keep_behind(SnapshotRef snapshot, SnapshotRef source);
+    // What keep_behind set for the snapshot and no hit has released; invalid: nothing. A turn paused while it writes keeps
+    // its start behind the pause's snapshot, and its endpoint takes it over from there.
+    [[nodiscard]] SnapshotRef kept_source(SnapshotRef snapshot) const;
     // A lineage that resumed from `snapshot`, or captured it as a tap, has published a deeper
     // snapshot on the same path, so its next request resumes from that one: `snapshot` now serves
     // only requests that diverge before it. Superseded snapshots are evicted before every retained
@@ -508,10 +521,13 @@ public:
     // configured, or when every owner is pinned, held or worth more (counted as a refusal).
     [[nodiscard]] std::optional<std::uint32_t>
     acquire_device_slot(double claim = std::numeric_limits<double>::infinity());
-    // GDSF priority of a new snapshot at `frontier` whose nearest retained snapshot on its path
-    // is at `base_frontier` and which alone keeps the blocks between them (§9.3).
-    [[nodiscard]] double estimate_priority(std::uint32_t base_frontier, std::uint32_t frontier,
-                                           bool tail) const noexcept;
+    // GDSF priority of a new snapshot at `frontier` whose nearest retained snapshot on its path is at
+    // `base_frontier` (§9.3), as update_priority will value it. `path`: its blocks in the tree, root first; any past
+    // `frontier` are disregarded, and those not in the tree yet count as its own. A block another retained snapshot
+    // keeps too (conversations that open with the same system prompt or tools) is not charged to it: charged, it
+    // was worth less than every snapshot there, and a full Host tier refused each new conversation for good.
+    [[nodiscard]] double estimate_priority(std::uint32_t base_frontier, std::uint32_t frontier, bool tail,
+                                           std::span<const NodeRef> path) const noexcept;
     void release_device_slot(std::uint32_t slot);
     // Publishes a snapshot whose image is in staging slot `device_slot`. frontier must equal
     // 64 * (anchor depth + 1) + tail.size() (tail.size() for the root anchor). A tail requires
@@ -790,6 +806,8 @@ private:
         // was `passed_tick`: an unsupersede() of that supersession retains it again.
         std::uint32_t passed_by   = kNoId;
         std::uint64_t passed_tick = 0;
+        SnapshotRef behind;   // keep_behind's source, of the endpoint
+        SnapshotRef kept_for; // the endpoint, of a source that is one itself
         // Nearest snapshot above this one on its path (kNoId: none), whatever its state, and the
         // snapshots whose nearest one this is.
         std::uint32_t ancestor = kNoId;
@@ -851,6 +869,8 @@ private:
                (node_backed(node) || (node.pins == 0 && node.io_pins == 0));
     }
     [[nodiscard]] static bool held(const Snapshot& snapshot) noexcept { return snapshot.pins != 0 || snapshot.io_pins != 0; }
+    // Whether a snapshot stays whole without its SSD copy: its image and its tail are on the Host or the Device.
+    [[nodiscard]] static bool ssd_copy_is_backup(const Snapshot& snapshot) noexcept;
     // The Device LRU list of a node (0xff: none). A dead block (no snapshot at or below it, no holder)
     // can serve no request, so it has lists of its own that eviction empties first.
     [[nodiscard]] static std::uint8_t node_lru_list(const Node& node) noexcept {
@@ -932,6 +952,8 @@ private:
         return counters_.ssd_by_kind[static_cast<std::size_t>(snapshot.kind)];
     }
 
+    // estimate_priority; `deepest`: the deepest block of the snapshot's path in the tree, kNoId for none.
+    [[nodiscard]] double new_priority(std::uint32_t base_frontier, std::uint32_t frontier, bool tail, std::uint32_t deepest) const noexcept;
     [[nodiscard]] bool take_free_slabs(std::uint32_t count, std::vector<std::uint32_t>& out);
     // Restore: marks SSD slabs held by restored copies; false when one is out of range or held already.
     [[nodiscard]] bool claim_ssd_slabs(std::span<const std::uint32_t> slabs);
@@ -1031,8 +1053,13 @@ private:
     void set_device(Node& node, CopyState state) noexcept;
     void set_slot(std::uint32_t slot, SlotState state) noexcept;
     void update_priority(std::uint32_t snapshot);
+    // Whether the retained snapshot is an endpoint kept behind a retained one (keep_behind).
+    [[nodiscard]] bool kept_behind(const Snapshot& snapshot) const noexcept;
+    // The tokens of a snapshot's path from position `from` to its frontier.
+    [[nodiscard]] std::vector<TokenId> path_tokens(const Snapshot& snapshot, std::uint32_t from) const;
 
     PrefixIndexConfig config_;
+    bool ssd_rate_measured_      = false; // set_ssd_rate
     PrefixIndexBackend* backend_ = nullptr;
 
     std::vector<Node> nodes_;

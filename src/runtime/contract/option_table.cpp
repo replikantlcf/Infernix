@@ -25,7 +25,7 @@ constexpr OptionModels kOffload = kMoeOff | kFlash | kQwen4Moe | kMistral5;
 
 constexpr std::string_view kOffloadedExperts = "applies to models with offloaded experts";
 constexpr std::string_view kQwenPromptKernel = "selects a Qwen3.5 prompt-attention kernel";
-constexpr std::string_view kMediaPipeline    = "sizes the Qwen and Mistral 5 media pipeline";
+constexpr std::string_view kMediaPipeline    = "sizes the media pipeline of the Qwen models, Mistral 5 and Muse Glimmer 1.5";
 constexpr std::string_view kNgramVolume      = "configures the Qwen4 models' n-gram embedding volume";
 constexpr std::string_view kNgramArchive =
     "sizes the cross-request n-gram archive, which this model does not have (its copies come from the request's own "
@@ -118,24 +118,20 @@ constexpr std::array kRules = {
                "calibrates the Qwen3.5 prefix cache's measured cost model; this model weighs a prefix read against a "
                "re-prefill with a fixed fit of its own rates, which presets do not calibrate",
                [](const EngineOptions& o) { return !o.context_cost.preset_path.empty(); }},
-    // Only the Qwen3.5 cache has Device snapshot slots and rounded Host state. The Qwen4 family refuses these, and
-    // tool-call holds, in its own words.
+    // Only the Qwen3.5 cache has Device snapshot slots and rounded Host state. The Qwen4 family refuses these in its own
+    // words.
     OptionRule{"--cache-host-state", kQwen35Models, kInkling | kMistral5 | kMuse,
                "rounds the Qwen3.5 prefix cache's Host state; this model's keeps snapshot state exact (fp32)",
                [](const EngineOptions& o) { return o.context_cache.hybrid.host_state_precision != HybridHostStatePrecision::Fp32; }},
     OptionRule{"--device-snapshot-slots", kQwen35Models, kInkling | kMistral5 | kMuse,
                "sizes the Qwen3.5 prefix cache's Device snapshots; this model's cache has no Device snapshot slots",
                [](const EngineOptions& o) { return o.context_cache.hybrid.device_snapshot_slots.value_or(0U) != 0; }},
-    OptionRule{"--cache-tool-hold-secs", kQwen35Models | kMistral5, kInkling | kMuse, "is not built for this model: its prefix cache has no tool-call holds",
-               [](const EngineOptions& o) {
-                   return o.context_cache.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() != 0;
-               }},
     // The media pipeline (models/media_cache.h).
-    OptionRule{"--media-cache-mib", kQwenModels | kMistral5, kInkling | kMuse, kMediaPipeline,
+    OptionRule{"--media-cache-mib", kQwenModels | kMistral5 | kMuse, kInkling, kMediaPipeline,
                [](const EngineOptions& o) { return o.media_cache_bytes != kDefaultMediaCacheBytes; }},
     OptionRule{"--media-live-mib", kQwenModels | kMistral5 | kMuse, kInkling, kMediaPipeline,
                [](const EngineOptions& o) { return o.media_live_bytes != kDefaultMediaLiveBytes; }},
-    OptionRule{"--media-preprocess-threads", kQwenModels | kMistral5, kInkling | kMuse, kMediaPipeline,
+    OptionRule{"--media-preprocess-threads", kQwenModels | kMistral5 | kMuse, kInkling, kMediaPipeline,
                [](const EngineOptions& o) { return o.media_preprocess_threads != 0; }},
     // Qwen4's n-gram embedding volume.
     OptionRule{"--ngram-volume", kQwen4Models, kInkling | kMistral5 | kMuse, kNgramVolume,
@@ -168,9 +164,8 @@ constexpr std::array kRules = {
     OptionRule{"--kv-dtype", kAll, 0, "", nullptr},
     OptionRule{"--logits-dtype", kAll, 0, "", nullptr},
     OptionRule{"--lossless", kAll, 0, "", nullptr},
-    OptionRule{"--a8-activations", kAll & ~kMuse, kMuse,
-               "selects 8-bit activations, which this checkpoint's fixed arithmetic does not take",
-               [](const EngineOptions& o) { return o.a8_activations; }},
+    // Muse Glimmer: of an artifact with 8-bit weights (normalize_muse_glimmer_options).
+    OptionRule{"--a8-activations", kAll, 0, "", nullptr},
     OptionRule{"--chat-template", kAll, 0, "", nullptr},
     // The Qwen4 family runs its decode rounds as CUDA graphs (validate_engine_options).
     OptionRule{"--no-cuda-graph", kAll & ~kQwen4Models, 0, "", nullptr},
@@ -192,11 +187,11 @@ constexpr std::array kRules = {
                [](const EngineOptions& o) { return o.speculative.ngram_tree_nodes != 0; }},
     OptionRule{"--ablate", kAll, 0, "", nullptr},
     // infernix-serve's own (thinking and tools), which it checks (serve::refuse_unsupported_options): Inkling 2's and
-    // Muse Glimmer's templates have an effort instead of preserve_thinking, and their parsers no tolerant mode or
-    // parameter-name policy. Mistral 5's encoding always keeps the history's reasoning.
+    // Muse Glimmer's templates have an effort instead of preserve_thinking, and their parsers no parameter-name policy
+    // (Inkling 2's no tolerant mode either). Mistral 5's encoding always keeps the history's reasoning.
     OptionRule{"--preserve-thinking", kQwenModels, kInkling | kMuse, "is a Qwen chat template option", nullptr, kMistral5},
-    OptionRule{"--tolerant-tool-calls", kQwenModels | kMistral5, kInkling | kMuse,
-               "on recovers malformed Qwen tool calls; this model's tool-call parser has no tolerant mode", nullptr},
+    OptionRule{"--tolerant-tool-calls", kAll & ~kInkling, kInkling,
+               "on recovers malformed tool calls; this model's tool-call parser has no tolerant mode", nullptr},
     OptionRule{"--tool-parameter-names", kQwenModels | kMistral5, kInkling | kMuse,
                "declared limits the constrained tool route's parameter names; this model's has no such policy", nullptr},
     OptionRule{"--reasoning-loop", kAll & ~kInkling, kInkling, "stop and conclude: this model has no reasoning-loop guard (use off)", nullptr},
