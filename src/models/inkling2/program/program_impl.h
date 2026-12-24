@@ -687,7 +687,8 @@ public:
     // A binding from snapshot `quote` (its path pinned by the caller, `k` full blocks): the path's Device blocks mapped,
     // its Host-only blocks restored into new cache pages, the tail page (a frontier inside a block) restored into the
     // lane's first own page, and the image into the lane; the lane's first call waits for the restore.
-    void bind_snapshot(std::uint32_t idx, const QuoteImpl& quote, std::uint32_t k);
+    // `resumed`: a paused request's binding, whose hit was counted before (PrefixCacheIndex::note_hit).
+    void bind_snapshot(std::uint32_t idx, const QuoteImpl& quote, std::uint32_t k, bool resumed);
 
     // The lane's taps (tap_planner.h): past its base, outside its images, away from the snapshots on its path. The
     // prompt's tokens and keys: its admission's, or a Cut restart's (restart_cut).
@@ -2133,6 +2134,8 @@ private:
     } round_events_;
     std::optional<std::uint32_t> binding_;
     std::optional<ResumeState> pause_;   // a pause the Engine has not polled yet (start_pause)
+    GenerationTimings pause_timings_;    // its request's times and drafting so far
+    SpeculativeStats pause_speculative_;
     // The CUDA graphs instantiated so far and the device memory they took (instantiate_graph).
     std::atomic<std::uint64_t> graph_bytes_{0};
     std::atomic<std::uint32_t> graph_executables_{0};

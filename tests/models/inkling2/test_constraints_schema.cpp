@@ -1,7 +1,8 @@
 // Inkling 2's turn grammar validates a supplied JSON answer schema under every tool policy (RX-424), on a synthetic
 // vocabulary (CPU only, no artifact): a required (or named) tool choice never answers, yet an invalid schema is still the
 // request's error, the same one auto reports; a valid schema is accepted under each policy. The policy selection: open tool names
-// admit calls to any other name, and a JSON answer beside tools leaves the calls open in either constraint mode.
+// admit calls to any other name, and a JSON answer beside tools leaves the calls open in either constraint mode. A strict call's
+// arguments come in the order of their names, and its schema may refer to parts of itself.
 
 #include "models/inkling2/frontend/constraints.h"
 
@@ -111,6 +112,93 @@ void open_names(infernix::text::GrammarCompiler& compiler, const ink::OutputMark
           "a JSON answer took the calls away");
 }
 
+// The chat template writes a call's arguments sorted by name, so a strict call is generated that way: all that is required, what is
+// optional or not, and inside a value the schema's own order.
+void argument_order(infernix::text::GrammarCompiler& compiler, const ink::OutputMarkers& markers) {
+    ink::ToolPolicy policy;
+    policy.tools.push_back({.name = "search", .strict = true});
+    policy.tools.back().parameters =
+        R"({"type":"object","properties":{"q":{"type":"string"},"limit":{"type":"integer"},"Zone":{"type":"object","properties":{"to":{"type":"integer"},)"
+        R"("from":{"type":"integer"}},"required":["to","from"],"additionalProperties":false},"page":{"type":"integer"}},"required":["q","limit"],"additionalProperties":false})";
+    const auto called = [&](const std::string& args) {
+        return takes(compiler, markers, policy, {}, "\\m\\c{\"name\":\"search\",\"args\":" + args + "}\\e");
+    };
+    check(called(R"({"Zone":{"to":2,"from":1},"limit":5,"page":3,"q":"x"})") && called(R"({"limit":5,"page":3,"q":"x"})") && called(R"({"limit":5,"q":"x"})"),
+          "a strict call in the order of its arguments' names");
+    check(!called(R"({"q":"x","limit":5})") && !called(R"({"limit":5,"q":"x","Zone":{"to":2,"from":1}})"), "a strict call in another order");
+    check(!called(R"({"Zone":{"from":1,"to":2},"limit":5,"q":"x"})"), "a value's members out of the schema's order");
+    check(!called(R"({"q":"x"})") && !called(R"({"limit":5})") && !called(R"({"limit":5,"other":1,"q":"x"})"), "a strict call lost its schema");
+}
+
+// Whether a strict tool of these parameters may be called with `args`; a tool that is refused prints why.
+bool strict_call(infernix::text::GrammarCompiler& compiler, const ink::OutputMarkers& markers, const std::string& parameters, const std::string& args) {
+    ink::ToolPolicy policy;
+    policy.tools.push_back({.name = "set", .strict = true});
+    policy.tools.back().parameters = parameters;
+    try {
+        return takes(compiler, markers, policy, {}, "\\m\\c{\"name\":\"set\",\"args\":" + args + "}\\e");
+    } catch (const RequestError& error) {
+        std::cerr << error.what() << '\n';
+        return false;
+    }
+}
+
+// The schema lies inside the call's own, so its references are to be read from its place there: definitions, recursive ones too, and the
+// parameters themselves.
+void references(infernix::text::GrammarCompiler& compiler, const ink::OutputMarkers& markers) {
+    const std::string defined =
+        R"({"type":"object","properties":{"unit":{"$ref":"#/$defs/unit"},"at":{"anyOf":[{"$ref":"#/definitions/place"},{"type":"null"}]},)"
+        R"("all":{"type":"array","items":{"$ref":"#/$defs/unit"}}},"required":["unit"],"additionalProperties":false,)"
+        R"("$defs":{"unit":{"type":"string","enum":["c","f"]}},"definitions":{"place":{"type":"object","properties":{"x":{"type":"integer"},)"
+        R"("in":{"$ref":"#/definitions/place"}},"required":["x"],"additionalProperties":false}}})";
+    const auto by_name = [&](const std::string& args) { return strict_call(compiler, markers, defined, args); };
+    check(by_name(R"({"unit":"c"})") && by_name(R"({"all":["f","c"],"at":{"x":1,"in":{"x":2,"in":{"x":3}}},"unit":"f"})") && by_name(R"({"at":null,"unit":"c"})"),
+          "a strict call through definitions");
+    check(!by_name(R"({"unit":"k"})") && !by_name(R"({"all":["k"],"unit":"c"})") && !by_name(R"({"at":{"x":"1"},"unit":"c"})") &&
+              !by_name(R"({"at":{"x":1,"in":{"y":2}},"unit":"c"})") && !by_name(R"({"at":{"in":{"x":1}},"unit":"c"})"),
+          "a strict call outside its definitions");
+    const std::string itself =
+        R"({"type":"object","properties":{"n":{"type":"integer"},"next":{"$ref":"#"},"twin":{"$ref":"#/properties/n"}},"required":["n"],"additionalProperties":false})";
+    const auto nested = [&](const std::string& args) { return strict_call(compiler, markers, itself, args); };
+    check(nested(R"({"n":1,"next":{"n":2,"next":{"n":3}},"twin":4})"), "a strict call that holds its own parameters");
+    check(!nested(R"({"n":1,"next":{"name":"set","args":{"n":2}}})") && !nested(R"({"n":1,"next":{}})") && !nested(R"({"n":1,"twin":"set"})"),
+          "a reference to the parameters led to the call");
+}
+
+// A strict tool's whole schema is held, whatever its preparation has to reduce: numeric bounds, a oneOf, assertions that meet, references,
+// also where the parameters lie behind one, whose names are then sorted all the same. A schema that cannot be held is refused.
+void reduced_schemas(infernix::text::GrammarCompiler& compiler, const ink::OutputMarkers& markers) {
+    const std::string held =
+        R"({"type":"object","properties":{"size":{"type":"integer","minimum":1,"maximum":12},"mode":{"oneOf":[{"const":"fast"},{"type":"integer","minimum":100}]},)"
+        R"("name":{"allOf":[{"type":"string","minLength":2},{"type":"string","maxLength":3}]},"unit":{"$ref":"#/$defs/unit","enum":["c"]}},)"
+        R"("required":["size"],"additionalProperties":false,"$defs":{"unit":{"type":"string"}}})";
+    const auto takes_held = [&](const std::string& args) { return strict_call(compiler, markers, held, args); };
+    check(takes_held(R"({"mode":150,"name":"ab","size":12,"unit":"c"})") && takes_held(R"({"mode":"fast","size":1})"), "a strict call within its bounds");
+    for (const char* bad : {R"({"size":13})", R"({"size":0})", R"({"mode":99,"size":1})", R"({"mode":"slow","size":1})", R"({"name":"a","size":1})",
+                            R"({"name":"abcd","size":1})", R"({"size":1,"unit":"d"})", R"({"mode":"fast"})"}) {
+        check(!takes_held(bad), std::string("a strict call outside its schema: ") + bad);
+    }
+    const std::string behind =
+        R"({"$ref":"#/$defs/find","$defs":{"find":{"type":"object","properties":{"q":{"type":"string"},"limit":{"type":"integer","minimum":1},)"
+        R"("next":{"$ref":"#/$defs/find"}},"required":["q","limit"],"additionalProperties":false}}})";
+    const auto takes_behind = [&](const std::string& args) { return strict_call(compiler, markers, behind, args); };
+    check(takes_behind(R"({"limit":5,"q":"x"})") && takes_behind(R"({"limit":5,"next":{"q":"y","limit":6},"q":"x"})"), "a strict call behind a reference");
+    check(!takes_behind(R"({"q":"x","limit":5})") && !takes_behind(R"({"limit":0,"q":"x"})") && !takes_behind(R"({"limit":5,"next":{"q":"y","limit":0},"q":"x"})"),
+          "a strict call behind a reference lost its order or its bounds");
+    const auto refused = [&](const std::string& parameters, RequestErrorKind kind) {
+        ink::ToolPolicy policy;
+        policy.tools.push_back({.name = "set", .strict = true});
+        policy.tools.back().parameters = parameters;
+        try {
+            (void)ink::compile_turn_grammar(compiler, markers, {}, &policy, infernix::text::GrammarCompiler::Compile::Now);
+        } catch (const RequestError& error) { return error.kind() == kind; }
+        return false;
+    };
+    check(refused(R"({"anyOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"b":{"type":"string"}}}]})", RequestErrorKind::InvalidToolConstraint) &&
+              refused(R"({"type":"object","properties":{"a":{"type":"integer","multipleOf":2}}})", RequestErrorKind::UnsupportedJsonSchema),
+          "a strict schema that cannot be held");
+}
+
 } // namespace
 
 int main() {
@@ -151,6 +239,9 @@ int main() {
         check(after_valid.refused && after_valid.pointer == "/properties/a/type",
               "required: an invalid schema after a cached valid one is refused at its own location");
         open_names(compiler, markers);
+        argument_order(compiler, markers);
+        references(compiler, markers);
+        reduced_schemas(compiler, markers);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
         ++failures;

@@ -2006,6 +2006,25 @@ int test_calls_in_open_code_span() {
         const std::string stray = "Fix the ` first:";
         // A backtick in a value closes no quoted example: the call goes on, and the turn ends after it.
         expect(contract, tolerant, stray + tool_call("write", {{"path", "`date`.txt"}}), {stray, {"`date`.txt"}, "none"});
+        // A call that a value quotes is that value's text wherever its token stands, at a line's start too: the outer call
+        // runs with the document whole, never the quoted one. So is a quoted opener without its closer.
+        const std::string opener_alone = "grep -n '<tool_call>\n<function=write>' notes.txt";
+        for (const std::string& document : std::vector<std::string>{
+                 "Format:\n" + second + "\nEach call is its own region.", "Two calls:\n" + second + "\n" + call + "\nDone.", second,
+                 "Format:\n" + tool_call("remove", {{"path", b}}), "Run `ls`, then:\n<function=write>\n" + second + "\n", opener_alone}) {
+            const auto outer = tool_call("write", {{"path", document}});
+            expect(contract, tolerant, stray + outer, {stray, {document}, "none"});
+            expect(contract, tolerant, stray + outer + "\n" + second, {stray, {document, b}, "none"});
+            // Text after it: a quoted example, no call.
+            const std::string example = stray + outer + " Done.";
+            expect(contract, tolerant, example, {example, {}, document == opener_alone ? "trailing_content" : "none"});
+        }
+        // An example in an inline code span that stops short of its closer takes no later call for its text, and neither
+        // does a call that leaves out its `</tool_call>`.
+        const std::string shorthand = "Write `<tool_call><function=write><parameter=path>` before it.";
+        expect(contract, tolerant, shorthand + "\n" + second, {shorthand, {b}, "none"});
+        const std::string unclosed = stray + call.substr(0, call.find("\n</tool_call>"));
+        expect(contract, tolerant, unclosed + "\n" + second, {unclosed, {b}, "none"});
         // A quoted example, then the real call.
         const std::string example = "Use `" + call + "` like this. Now for real:";
         expect(contract, tolerant, example + second, {example, {b}, "none"});
@@ -2403,9 +2422,11 @@ int test_reference_and_value_type_hints() {
         {"type", "object"},
         {"$defs",
          {{"Status", {{"type", "string"}, {"enum", Json::array({"1", "2"})}}},
+          {"Id<string>", {{"type", "string"}}},
           {"Loop", {{"$ref", "#/$defs/Loop"}}}}},
         {"properties",
          {{"by_ref", {{"$ref", "#/$defs/Status"}}},
+          {"by_encoded_ref", {{"$ref", "#/$defs/Id%3Cstring%3E"}}},
           {"enum_text", {{"enum", Json::array({"1", "2"})}}},
           {"constant", {{"const", "x"}}},
           {"wrapped",
@@ -2422,7 +2443,7 @@ int test_reference_and_value_type_hints() {
     failures += check(constrained && constrained->constrained,
                       "default tool choice did not constrain the calls");
     if (!constrained) { return failures; }
-    const std::vector<std::string_view> hinted   = {"by_ref", "enum_text", "constant", "wrapped"};
+    const std::vector<std::string_view> hinted   = {"by_ref", "by_encoded_ref", "enum_text", "constant", "wrapped"};
     const std::vector<std::string_view> unhinted = {"unresolved", "cyclic"};
     // Each value, and its JSON as the unhinted parameters infer it from the text.
     const std::vector<std::pair<std::string_view, std::string_view>> values = {
@@ -2653,11 +2674,11 @@ int test_quoted_call_closers() {
 // after a quoted call), no quoted call runs: not as a later candidate once the value's call fails (H1), not
 // from open thinking, and the value's call is never read as complete with its value cut at a quoted call's
 // closers (H2). The value's call is complete with the document intact, or a truncation (tolerant, cut short)
-// of a prefix of it, flagged. Every prefix of the answer, strict and tolerant.
+// of a prefix of it, flagged. Every prefix of the answer, strict and tolerant. `before`: the answer's text before the call.
 int quoted_calls_never_run(const std::shared_ptr<const fi::ToolCallOutputContract>& contract,
-                           const std::string& document) {
-    const std::string label  = " [" + document.substr(0, document.find('\n')) + "]";
-    const std::string answer = "I'll write it.\n" + tool_call("write_file", {{"path", "docs/format.md"}, {"content", document}});
+                           const std::string& document, const std::string& before = "I'll write it.\n") {
+    const std::string label  = " [" + before.substr(0, before.find('\n')) + " " + document.substr(0, document.find('\n')) + "]";
+    const std::string answer = before + tool_call("write_file", {{"path", "docs/format.md"}, {"content", document}});
     int failures             = 0;
     for (const bool tolerant : {false, true}) {
         const auto whole = parse(answer, 64, *contract, tolerant);
@@ -2737,8 +2758,11 @@ std::shared_ptr<const fi::ToolCallOutputContract> weather_and_write_file() {
 
 int test_quoted_calls_in_a_value_never_run() {
     const auto quoted = [](std::string_view city) { return tool_call("get_weather", {{"city", city}}); };
-    return quoted_calls_never_run(weather_and_write_file(), "Two calls in one turn:\n" + quoted("Paris") + "\n" +
-                                                                quoted("Rome") + "\nEach call is its own region.");
+    const std::string document =
+        "Two calls in one turn:\n" + quoted("Paris") + "\n" + quoted("Rome") + "\nEach call is its own region.";
+    // Also where the call stands inside a code span that a stray backtick left open.
+    return quoted_calls_never_run(weather_and_write_file(), document) +
+           quoted_calls_never_run(weather_and_write_file(), document, "The stray ` is fixed:");
 }
 
 // A value quoting a call's closing lines and then a call: the later closer that shows the closing lines quoted lies
@@ -2876,7 +2900,8 @@ Turn turn_on(Route route, const std::shared_ptr<const fi::ToolCallOutputContract
         auto terminal = decoder.finish(reason);
         streamed.take(decoder);
         bool steps = true;
-        if (route == Route::Constrained) {
+        // Calls inside an open code span at the output's end come whole in the terminal, without steps.
+        if (route == Route::Constrained && !streamed.calls.empty()) {
             steps = streamed.ordered && streamed.calls.size() >= terminal.tool_calls.size();
             for (std::size_t i = 0; steps && i < terminal.tool_calls.size(); ++i) {
                 steps = streamed.complete[i] && streamed.calls[i].arguments_json == terminal.tool_calls[i].arguments_json;
@@ -3067,6 +3092,69 @@ int test_lone_arguments_parameter() {
     return failures;
 }
 
+// A `<param ...>` in a `<parameter=...>` value takes none of that value's closers, balanced or not: a C# file with
+// documentation comments, an HTML object, a log4j configuration. The call is whole on every route, and so is one inside
+// an open code span, which is read strictly on the constrained route too. The same holds the other way round.
+int test_openers_of_the_other_spelling_in_a_value() {
+    const auto declarations = output_contract_for(
+        "write_file", Json{{"path", Json{{"type", "string"}}}, {"content", Json{{"type", "string"}}}});
+    const std::vector<std::string> documents{
+        "/// <summary>Adds.</summary>\n/// <param name=\"a\">First.</param>\n/// <param name=\"b\">Second.</param>\nint Add(int a, int b);",
+        "<object data=\"a.swf\">\n  <param name=\"quality\" value=\"high\">\n</object>",
+        "<appender name=\"A\">\n  <param name=\"File\" value=\"a.log\"/>\n</appender>"};
+    int failures = 0;
+    for (const std::string& document : documents) {
+        const Json arguments{{"content", document}, {"path", "a.txt"}};
+        const std::string call = tool_call("write_file", {{"content", document}, {"path", "a.txt"}});
+        for (const Route route : {Route::Strict, Route::Tolerant, Route::Constrained}) {
+            for (const std::string& before : {std::string(), std::string("The stray ` first:")}) {
+                const Turn turn = turn_on(route, declarations, before + call);
+                failures += check(turn.consistent && turn.content == before && turn.arguments() == std::vector<Json>{arguments} &&
+                                      !turn.diagnostics.tolerant_recovered,
+                                  "a value with <param ...> in it was not read whole" + route_name(route) + ": " + before + document);
+            }
+        }
+    }
+    const std::string other = "use <parameter=NAME> here";
+    const Turn swapped      = turn_on(Route::Strict, declarations,
+                                      "<tool_call>\n<function=write_file>\n<param=content>\n" + other +
+                                          "\n</param>\n</function>\n</tool_call>");
+    failures += check(swapped.consistent && swapped.arguments() == std::vector<Json>{Json{{"content", other}}},
+                      "a <param=...> value with <parameter=...> in it was not read whole");
+    // Tolerant, where the value also quotes an unmatched opener: the `<param ...>` on the line of the value's own closer
+    // does not take that closer.
+    const std::string last = "echo '<parameter=x>'\n/// <param name=\"a\">First.</param>";
+    const Turn unmatched   = turn_on(Route::Tolerant, declarations,
+                                     "<tool_call>\n<function=write_file>\n<parameter=content>\n" + last +
+                                         "</parameter>\n</function>\n</tool_call>");
+    failures += check(unmatched.consistent && unmatched.arguments() == std::vector<Json>{Json{{"content", last}}},
+                      "a <param ...> took the closer of the value on its line (tolerant)");
+    return failures;
+}
+
+// A value of no declared type that is text keeps every byte between its framing line breaks, as a declared string does:
+// an edit's indentation, a file's last line break. So does one of a tool the client keeps undeclared, a parameter its
+// tool does not list and a property without a type, on every route. White space around a value that is JSON is not part
+// of it.
+int test_untyped_text_keeps_its_white_space() {
+    const std::vector<std::string> definitions = {
+        tool_definition("edit", Json{{"old_string", Json{{"description", "the text to replace"}}}, {"count", Json::object()}})};
+    const auto declarations = fi::build_tool_call_output_contract(definitions, {}, /*open_names=*/true);
+    const std::string code  = "    return x\n\n", deep = "  " + std::string(300, '[') + std::string(300, ']') + "\n";
+    const std::string text  = tool_call("edit", {{"old_string", code}, {"count", " 7\n"}, {"unlisted", "\tx "}}) + "\n" +
+                             tool_call("later_tool", {{"content", code}, {"nested", deep}, {"options", " {\"a\": 1}\n"}, {"blank", "  "}});
+    const std::vector<Json> expected{
+        Json{{"old_string", code}, {"count", 7}, {"unlisted", "\tx "}},
+        Json{{"content", code}, {"nested", deep}, {"options", Json{{"a", 1}}}, {"blank", "  "}}};
+    int failures = 0;
+    for (const Route route : {Route::Strict, Route::Tolerant, Route::Constrained}) {
+        const Turn turn = turn_on(route, declarations, text);
+        failures += check(turn.consistent && turn.arguments() == expected,
+                          "text of no declared type lost its white space" + route_name(route));
+    }
+    return failures;
+}
+
 // Python's `None` (any case, as booleans) is null where a non-string declared type admits null (ZH-06);
 // a string type keeps the text, and a type without null keeps it as a mismatched string.
 int test_python_none() {
@@ -3206,6 +3294,8 @@ int run_tests() {
     failures += test_unclosed_values();
     failures += test_value_cut_inside_closer();
     failures += test_lone_arguments_parameter();
+    failures += test_openers_of_the_other_spelling_in_a_value();
+    failures += test_untyped_text_keeps_its_white_space();
     failures += test_python_none();
     failures += test_inner_quote_repair();
     if (failures == 0) { std::cout << "ok\n"; }

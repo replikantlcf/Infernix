@@ -152,7 +152,11 @@ Several workload seeds (`--seeds`) show how much a result depends on the particu
    `python analyze.py <run_dir>` re-renders a report from whichever arms the run directory holds;
    every arm is compared with the control. `python analyze.py --aggregate <out> <run_dir>...`
    re-renders the combined report, with each run's validity warnings (from its `summary.json`; one written
-   before they were kept there is named, and re-rendering that run records them).
+   before they were kept there is named, and re-rendering that run records them). It pools only runs of one
+   comparison, and names what differs otherwise: the run's settings (the expert state policy among them) and, per arm,
+   the executable, its flags, the environment the run set, an external engine's configuration contents (from
+   `arm.json`) and the logged build. Log locations are not compared. What a run folder does not record is listed
+   in the report as not compared.
 
 | Variable | Default |
 |---|---|
@@ -162,7 +166,7 @@ Several workload seeds (`--seeds`) show how much a result depends on the particu
 | `AB_CONTROL_MODEL` | the control arm's model file, when its engine reads its own artifact of the same model (NInfer's Inkling 2 conversion); default `AB_MODEL` |
 | `AB_TREATMENT_EXE` | `build-windows\apps\Release\infernix-serve.exe` in this checkout |
 | `AB_CONTROL_EXE` | `bench\agentic_ab\control\build\apps\Release\ninfer-serve.exe` |
-| `AB_TREATMENT_EXTRA_FLAGS` | none; `--switch --name=value ...`, a value replacing the bat's |
+| `AB_TREATMENT_EXTRA_FLAGS` | none; `--switch --name=value ...`, a value replacing the bat's (`--fast-path` and `--no-fast-path`, which repeat, add to the ones already there) |
 | `AB_ALT_EXTRA_FLAGS` | none (added to the treatment's flags, the same form) |
 | `AB_CONTROL_EXTRA_FLAGS` | none (added to the control's flags, the same form; each must be in its `--help`) |
 | `AB_ALT_EXE` | the treatment executable; another build puts a second Infernix build in the alt arm |
@@ -225,10 +229,10 @@ prompt 24K tokens under `--max-context`.
 - **TTFT** is the first streamed token (content, thinking or a tool call) less the send, on the
   client's clock. It includes queueing behind other requests.
 - **Brackets on the TTFT and cache rows** are 95 % block-bootstrap intervals over stretches of
-  10 consecutive requests: how much the number moves with which stretches of the run it
-  contains. They cannot show how differently another run would interleave; the combined report
-  over several seeds shows that, as the mean with the min-max over seeds, and each arm's change
-  against the control computed per seed.
+  10 consecutive requests, each resample holding exactly as many requests as the run: how much
+  the number moves with which stretches of the run it contains. They cannot show how differently
+  another run would interleave; the combined report over several seeds shows that, as the mean
+  with the min-max over seeds, and each arm's change against the control computed per seed.
 - **Continuing-session turns** are tool-loop turns, retries, the post-idle turn, the
   post-history-edit turn and the abort retry; cache retention decides their TTFT. **New long
   prompts** are the resumes, compaction and side calls; prefill speed decides theirs.
@@ -237,7 +241,9 @@ prompt 24K tokens under `--max-context`.
 - **Prefill tok/s with no cache hit** is token-weighted (total prefilled tokens over total client
   TTFT) over the requests that, in every arm, had no cache hit, prefilled at least 4,096 tokens and
   were sent while no other request was in flight (so no queueing hides in their TTFT), with a
-  separate 32K+ row; the per-request table shows them by size.
+  separate row for those of them that prefilled 32K+ tokens in every arm (a prompt past the bound in
+  one arm only is in neither arm's 32K+ rate). The report gives the paired counts and each arm's own
+  32K+ count; the per-request table shows them by size.
 - **Output tok/s** is tokens after the first over the client's time from the first streamed token
   to the last. The *one request* row uses the requests that streamed with no other request in
   flight from their first token to their last, so batching and other requests' prefill cannot move

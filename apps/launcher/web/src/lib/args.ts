@@ -178,6 +178,30 @@ export function setFlag(
   return entriesToArgs(rest);
 }
 
+/** setFlag for an option the server refuses beside `excludes`: setting it removes them. */
+export function setExcluding(
+  args: readonly string[],
+  flag: string,
+  value: string | boolean | null,
+  excludes: readonly string[],
+  takesValue: TakesValue,
+): string[] {
+  const next = setFlag(args, flag, value, takesValue);
+  if (value === null || value === false || value === "") return next;
+  return excludes.reduce<string[]>((current, other) => setFlag(current, other, null, takesValue), next);
+}
+
+/** What the server would refuse in a number's `value` (null: nothing), by the limits its option has. */
+export function rangeProblem(value: string, min: number | undefined, max: number | undefined): string | null {
+  if (value === "" || value === "auto") return null;
+  const number = Number(value);
+  if (Number.isNaN(number)) return "The server takes a number here.";
+  if ((min === undefined || number >= min) && (max === undefined || number <= max)) return null;
+  const text = (limit: number) => limit.toLocaleString("en-US");
+  if (max === undefined) return `The server takes ${text(min ?? 0)} or more.`;
+  return min === undefined ? `The server takes at most ${text(max)}.` : `The server takes ${text(min)} to ${text(max)}.`;
+}
+
 /** The parameters with each change made (a LoadSuggestion's). */
 export function applyChanges(
   args: readonly string[],
@@ -185,15 +209,6 @@ export function applyChanges(
   takesValue: TakesValue,
 ): string[] {
   return changes.reduce<string[]>((current, { flag, value }) => setFlag(current, flag, value, takesValue), [...args]);
-}
-
-/** Names a drafter artifact (`path` null: none) and the --spec that reads it. `spine`: the named one is a DSpine or DSpine2
- * drafter, which only --spec dspine reads and which drafts from the full head, so a forced proposal head goes. Any other
- * artifact, or none, ends a --spec dspine: Auto then picks the named companion, or the model's own drafter. */
-export function setDrafter(args: readonly string[], path: string | null, spine: boolean, takesValue: TakesValue): string[] {
-  const named = setFlag(args, "--draft-model", path, takesValue);
-  if (path !== null && spine) return setFlag(setFlag(named, "--spec", "dspine", takesValue), "--lm-head-draft", null, takesValue);
-  return getFlagString(named, "--spec", takesValue) === "dspine" ? setFlag(named, "--spec", "auto", takesValue) : named;
 }
 
 /** Every value of a repeatable flag (`--no-fast-path A --no-fast-path B`), in order. */

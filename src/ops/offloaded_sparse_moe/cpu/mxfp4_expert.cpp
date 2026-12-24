@@ -1,5 +1,6 @@
 #include "ops/offloaded_sparse_moe/cpu/mxfp4_expert.h"
 
+#include "ops/expert_lora/cpu_expert_lora.h"
 #include "ops/mxfp4/mxfp4_exact.h"
 #include "ops/offloaded_sparse_moe/cpu/x86_mad.h"
 
@@ -792,16 +793,19 @@ void mxfp8_round(const std::uint16_t* v, int n, std::uint16_t* out) {
             std::copy_n(v + g, 32, out + g);
             continue;
         }
-        // 448 = 1.75 * 2^8: the scale's exponent word. Word zero flushes the group.
-        const int e = static_cast<int>(peak >> 7) - 8 + ((peak & 127U) > 96);
+        // 448 = 1.75 * 2^8: the scale's exponent word. Word zero flushes the group, and so do peaks that word one rounds to word zero's
+        // 448 (0x461 to 0x468): rounded values round to themselves.
+        const int e = peak <= 0x468U ? 0 : static_cast<int>(peak >> 7) - 8 + ((peak & 127U) > 96);
         for (int k = g; k < g + 32; ++k) {
             const unsigned sign = v[k] & 0x8000U, a = v[k] & 0x7FFFU;
             if (e <= 0) {
                 out[k] = static_cast<std::uint16_t>(sign);
                 continue;
             }
-            // E4M3 keeps 4 significant bits down to 2^-6 of the scale. Adding 1.5 * 2^52 quanta rounds to a quantum.
-            const int field = std::max({static_cast<int>(a >> 7), e - 6, 1});
+            // E4M3 keeps 4 significant bits down to 2^-6 of the scale. Adding 1.5 * 2^52 quanta rounds to a quantum. A subnormal's
+            // first bit lies below its exponent field, which matters under the least scales alone.
+            const int first = e < 7 && a < 128 ? std::bit_width(a) - 7 : static_cast<int>(a >> 7);
+            const int field = std::max(first, e - 6);
             const double step =
                 std::bit_cast<double>(static_cast<std::uint64_t>(field - 127 - 3 + 52 + 1023) << 52 | std::uint64_t{1} << 51);
             const double r = (static_cast<double>(std::bit_cast<float>(a << 16)) + step) - step;
@@ -816,10 +820,15 @@ void mxfp4_relu2_table(float clamp, std::uint16_t* table) {
 
 void mxfp4_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const A16CpuBlock* const* x,
               const std::uint8_t* const* x_flags, const int* x_emax, int ncols, int rg_begin, int rg_end,
-              const std::uint16_t* relu2, std::uint16_t* const* h, int prefetch_bytes) {
+              const std::uint16_t* relu2, std::uint16_t* const* h, int prefetch_bytes, const CpuExpertTerms* terms) {
     if (rg_end > shape.intermediate / 16) { throw std::invalid_argument("offloaded_moe: MXFP4 up rows beyond I"); }
     rows_bf16(isa, record, shape.hidden / 32, rg_begin, rg_end, x, x_flags, x_emax, ncols, prefetch_bytes,
               [&](int rg, int c, const std::uint16_t* u) {
+                  std::uint16_t up[16];
+                  if (terms != nullptr && terms->column[c] != nullptr) {
+                      expert_lora::cpu_adapt(isa != CpuIsa::kScalar, u, terms->column[c] + 16 * rg, 16, up);
+                      u = up;
+                  }
                   for (int row = 0; row < 16; ++row) { h[c][16 * rg + row] = relu2[u[row]]; }
               });
 }

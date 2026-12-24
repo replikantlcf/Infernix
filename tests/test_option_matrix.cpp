@@ -13,12 +13,15 @@
 #include "serve/generation_service.h"
 #include "serve/serve_options.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -113,7 +116,12 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--a8-activations"},
     {"--chat-template", "template.jinja"},
     {"--host-context-mib", "1024"},
+    {"--host-context-mib", "0"}, // the cache on the GPU alone, which only the Qwen3.5 family's can be
     {"--prefix-cache-file", "prefix.cache"},
+    // A scoring start names a generation server's options unused, and takes no automatic context.
+    {"--causal-scoring", "--prefix-cache-file", "prefix.cache"},
+    {"--causal-scoring", "--prefix-cache-save-mins", "30"},
+    {"--causal-scoring", "--max-context", "auto"},
     {"--prefix-cache-file", "prefix.cache", "--prefix-cache-save-mins", "5"},
     {"--cache-next-turn-ms", "100"},
     {"--cache-taps-per-request", "4"},
@@ -241,6 +249,12 @@ const EngineRow kEngineRows[] = {
          o.enable_vision    = true;
          o.media_live_bytes = 0;
      }},
+    // No cache, as the CLI and the benchmarks ask: its size of 0 is no question then.
+    {"no prefix cache, host_capacity_bytes 0",
+     [](EngineOptions& o) {
+         o.context_cache.enabled             = false;
+         o.context_cache.host_capacity_bytes = 0;
+     }},
 };
 
 std::string engine_outcome(const Kind& kind, const EngineRow& row) {
@@ -279,6 +293,202 @@ std::string matrix() {
         }
     }
     return out.str();
+}
+
+// The option checks of a start whose artifact holds the drafters `model` names, in their order.
+std::string drafted_outcome(const Kind& kind, const nlohmann::json& model, std::vector<std::string> arguments) {
+    const auto has = [&model](const char* fact) { return model.at(fact).get<bool>(); };
+    arguments.insert(arguments.begin(), {"infernix-serve", "model.infernix"});
+    std::vector<char*> argv;
+    for (std::string& argument : arguments) { argv.push_back(argument.data()); }
+    try {
+        static std::string architecture;
+        architecture = kind.hf_architecture;
+        const serve::ServeOptions options = serve::parse_serve_options(
+            static_cast<int>(argv.size()), argv.data(), [](const std::filesystem::path&) { return architecture; });
+        EngineOptions engine              = serve::make_engine_options(options, {}, {});
+        engine.diagnostic_observer.callback = [](const Diagnostic&) {};
+        if (kind.architecture == models::Architecture::Mistral5) {
+            (void)runtime::normalize_mistral5_options(std::move(engine), has("has_mtp"), true);
+        } else if (kind.architecture == models::Architecture::Inkling2Loop) {
+            (void)runtime::normalize_inkling2_options(std::move(engine), has("has_dspark"));
+        } else if (kind.architecture == models::Architecture::MuseGlimmer) {
+            (void)runtime::normalize_muse_glimmer_options(std::move(engine), has("has_dflash2"));
+        } else {
+            runtime::validate_engine_options(engine, kind.architecture, kind.offloaded);
+            runtime::resolve_auto_speculative_backend(
+                engine, kind.architecture, kind.offloaded,
+                {.mtp = has("has_mtp"), .dflash = has("has_dflash"), .dflash2 = has("has_dflash2")});
+            (void)runtime::normalize_engine_options(std::move(engine), kind.architecture, kind.offloaded);
+        }
+        serve::refuse_unsupported_options(options, kind.hf_architecture);
+        return "ok";
+    } catch (const std::exception& error) { return std::string("refused: ") + error.what(); }
+}
+
+// What the launcher's form makes of each family's default configuration when a drafter is chosen
+// (tests/fixtures/launcher_spec_choices.json, which the form's own test holds it to): a start takes every one.
+int launcher_choices() {
+    std::ifstream in(std::filesystem::path(INFERNIX_SOURCE_DIR) / "tests" / "fixtures" / "launcher_spec_choices.json",
+                     std::ios::binary);
+    const nlohmann::json fixture = nlohmann::json::parse(in);
+    int failures = 0;
+    for (const nlohmann::json& entry : fixture.at("models")) {
+        const std::string wanted = entry.at("kind").get<std::string>();
+        const Kind* const kind   = std::ranges::find_if(kKinds, [&](const Kind& one) { return wanted == one.name; });
+        if (kind == std::end(kKinds)) {
+            std::cerr << "FAIL: launcher_spec_choices.json names no model kind: " << wanted << '\n';
+            ++failures;
+            continue;
+        }
+        const auto takes = [&](const nlohmann::json& arguments) {
+            const auto list          = arguments.get<std::vector<std::string>>();
+            const std::string result = drafted_outcome(*kind, entry.at("model"), list);
+            if (result == "ok") { return; }
+            std::cerr << "FAIL: " << entry.at("name").get<std::string>() << " in the launcher's form: " << joined(list) << ": "
+                      << result << '\n';
+            ++failures;
+        };
+        takes(entry.at("defaults"));
+        for (const nlohmann::json& choice : entry.at("choices")) { takes(choice.at("args")); }
+    }
+    return failures;
+}
+
+// What a start without options settles on, for the defaults the launcher's form states: the parsed options and the Engine's
+// after the family's normalization.
+std::pair<serve::ServeOptions, EngineOptions> plain_start(const Kind& kind) {
+    static std::string architecture;
+    architecture = kind.hf_architecture;
+    std::string program = "infernix-serve", artifact = "model.infernix", spec = "--spec", off = "off";
+    char* argv[] = {program.data(), artifact.data(), spec.data(), off.data()};
+    const serve::ServeOptions options =
+        serve::parse_serve_options(static_cast<int>(std::size(argv)), argv, [](const std::filesystem::path&) { return architecture; });
+    EngineOptions engine = serve::make_engine_options(options, {}, {});
+    engine.diagnostic_observer.callback = [](const Diagnostic&) {};
+    if (kind.architecture == models::Architecture::Mistral5) { return {options, runtime::normalize_mistral5_options(std::move(engine))}; }
+    if (kind.architecture == models::Architecture::Inkling2Loop) {
+        return {options, runtime::normalize_inkling2_options(std::move(engine), true)};
+    }
+    if (kind.architecture == models::Architecture::MuseGlimmer) { return {options, runtime::normalize_muse_glimmer_options(std::move(engine))}; }
+    return {options, runtime::normalize_engine_options(std::move(engine), kind.architecture, kind.offloaded)};
+}
+
+// The defaults the form writes as numbers, where the server keeps them. --loop-passes' is read with the adapter.
+using DefaultOf = double (*)(const serve::ServeOptions&, const EngineOptions&);
+const std::map<std::string, DefaultOf> kDefaults = {
+    {"--ram-free-mib", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.ram_free_bytes >> 20U); }},
+    {"--prefill-chunk", [](const serve::ServeOptions&, const EngineOptions& e) { return static_cast<double>(e.prefill_chunk); }},
+    {"--prefill-split-workspace-mib", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.prefill_split_workspace_mib); }},
+    {"--rope-yarn-factor", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.rope_yarn_factor); }},
+    {"--device", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.device); }},
+    {"--ssd-context-gib-per-hour",
+     [](const serve::ServeOptions&, const EngineOptions&) { return static_cast<double>(ContextCacheOptions::kDefaultSsdWriteBytesPerHour >> 30U); }},
+    {"--cache-next-turn-ms",
+     [](const serve::ServeOptions&, const EngineOptions& e) {
+         return static_cast<double>(e.context_cache.hybrid.next_turn_prefill_quiet.value_or(std::chrono::milliseconds{0}).count());
+     }},
+    {"--cache-tool-hold-secs",
+     [](const serve::ServeOptions&, const EngineOptions& e) {
+         return static_cast<double>(e.context_cache.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count()) / 1000.0;
+     }},
+    // Nano's and Muse Glimmer's caches take the 8 themselves (lane_cache.cpp).
+    {"--cache-taps-per-request",
+     [](const serve::ServeOptions&, const EngineOptions& e) { return static_cast<double>(e.context_cache.hybrid.max_new_taps.value_or(8U)); }},
+    {"--draft-tree-paths", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.speculative.draft_tree_paths); }},
+    {"--ngram-session-mib",
+     [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.speculative.ngram_session_bytes >> 20U); }},
+    {"--default-max-tokens", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.default_max_tokens); }},
+    {"--pending-timeout-ms", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.pending_timeout_ms); }},
+    {"--max-pending-requests", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.max_pending_requests); }},
+    {"--decision-lanes", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.decision_lanes); }},
+    {"--max-request-mib", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.max_request_bytes >> 20U); }},
+    {"--keep-alive-timeout-sec", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.keep_alive_timeout_sec); }},
+    {"--max-http-clients", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.max_http_clients); }},
+    {"--response-store-max-records",
+     [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.response_store_max_records); }},
+    {"--response-store-max-mib", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.response_store_max_bytes >> 20U); }},
+    {"--vision-max-merged", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.vision_max_merged_tokens); }},
+    {"--media-cache-mib", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.media_cache_bytes >> 20U); }},
+    {"--media-live-mib", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.media_live_bytes >> 20U); }},
+    {"--request-log-keep", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.request_log_rotation.keep); }},
+    {"--log-stats-interval-ms", [](const serve::ServeOptions& s, const EngineOptions&) { return static_cast<double>(s.log_stats_interval_ms); }},
+};
+
+// The limits, list values and defaults of the launcher's form (tests/fixtures/launcher_option_limits.json, which
+// test_launcher_option_coverage.py holds the form to) against what the server does with them, on every model kind an
+// option applies to: it accepts both limits (a billion where the form has no upper one) and refuses the next number
+// outside, unless `narrower` says why the form stops earlier.
+int launcher_limits() {
+    std::ifstream in(std::filesystem::path(INFERNIX_SOURCE_DIR) / "tests" / "fixtures" / "launcher_option_limits.json",
+                     std::ios::binary);
+    const nlohmann::json fixture = nlohmann::json::parse(in);
+    int failures                 = 0;
+    const auto fail              = [&failures](const std::string& what) {
+        std::cerr << "FAIL: the launcher's form: " << what << '\n';
+        ++failures;
+    };
+    const auto beside = [&fixture](const std::string& flag, const std::string& value) {
+        auto arguments = fixture.at("with").value(flag, std::vector<std::string>{});
+        arguments.push_back(flag);
+        arguments.push_back(value);
+        return arguments;
+    };
+    for (std::size_t m = 0; m < std::size(kKinds); ++m) {
+        const Kind& kind = kKinds[m];
+        const std::string type(kModelKinds[m].model_type);
+        const nlohmann::json own   = fixture.at("models").value(type, nlohmann::json::object());
+        const auto [parsed, start] = plain_start(kind);
+        for (const auto& option : fixture.at("options").items()) {
+            const std::string flag = option.key();
+            if (!option_applies(flag, static_cast<OptionModel>(m))) { continue; }
+            nlohmann::json here = option.value();
+            if (own.contains(flag)) { here.update(own.at(flag)); }
+            const auto probe = [&](std::int64_t value, bool accepted) {
+                const std::string result = outcome(kind, beside(flag, std::to_string(value)));
+                if ((result == "ok") != accepted) {
+                    fail(flag + " " + std::to_string(value) + (accepted ? " is within" : " is outside") + " the limits on " + kind.name + ": " + result);
+                }
+            };
+            const auto stops_early = [&](const char* end) {
+                const nlohmann::json& narrower = fixture.at("narrower");
+                return narrower.contains(flag + " " + end) || narrower.contains(flag + " " + end + " " + type);
+            };
+            const std::int64_t step = flag == "--prefill-chunk" ? static_cast<std::int64_t>(kModelKinds[m].prefill_multiple) : 1;
+            if (here.contains("min")) {
+                const auto low = here.at("min").get<std::int64_t>();
+                probe(low, true);
+                if (!stops_early("min")) { probe(low - 1, false); }
+                const auto high = here.contains("max") ? here.at("max").get<std::int64_t>() : std::int64_t{1'000'000'000};
+                probe(high, true);
+                if (here.contains("max") && !stops_early("max")) { probe(high + step, false); }
+            }
+            if (!here.contains("default") || here.at("default").is_null() || flag == "--loop-passes") { continue; }
+            const auto known = kDefaults.find(flag);
+            if (known == kDefaults.end()) {
+                fail(flag + " states a default no test reads from the server (kDefaults)");
+            } else if (const double value = known->second(parsed, start); value != here.at("default").get<double>()) {
+                fail(flag + "'s default on " + kind.name + " is " + std::to_string(value) + ", not " + here.at("default").dump());
+            }
+        }
+    }
+    for (const auto& option : fixture.at("values").items()) {
+        for (const std::string& value : option.value().get<std::vector<std::string>>()) {
+            std::vector<std::string> arguments = beside(option.key(), value);
+            arguments.insert(arguments.begin(), {"infernix-serve", "model.infernix"});
+            std::vector<char*> argv;
+            for (std::string& argument : arguments) { argv.push_back(argument.data()); }
+            try {
+                (void)serve::parse_serve_options(static_cast<int>(argv.size()), argv.data());
+            } catch (const std::exception& error) { fail(option.key() + " " + value + ": " + error.what()); }
+        }
+    }
+    const auto stored = fixture.at("values").at("--kv-dtype").get<std::vector<std::string>>();
+    for (int format = 0; format <= static_cast<int>(KvCacheStorage::Fp8Blocked); ++format) {
+        const std::string name = kv_cache_cli_name(static_cast<KvCacheStorage>(format));
+        if (std::find(stored.begin(), stored.end(), name) == stored.end()) { fail("--kv-dtype does not offer " + name); }
+    }
+    return failures;
 }
 
 // Rows without a probe, and why: each family's fast paths have names of their own (test_inkling2_options, each family's
@@ -346,10 +556,52 @@ int table_consistency() {
     return failures;
 }
 
+// What a refusal tells the user to change is an option they can give: every --name in it is one of infernix-serve's.
+int refusals_name_server_options() {
+    // Combinations beyond the table's options, and Mistral 5 Nano's answer to each.
+    const std::vector<std::pair<std::vector<std::string>, std::string>> combined = {
+        {{"--lossless", "--kv-dtype", "int8"}, "refused: Mistral 5 --lossless requires bf16 KV, no --a16-activations and no speculation"},
+        {{"--lossless", "--vision"}, "refused: Mistral 5 --lossless takes text only (no --vision)"},
+        {{"--ngram-draft-tokens", "1", "--ngram-tree-nodes", "8"},
+         "refused: Mistral 5 --ngram-tree-nodes is 4-32 with --ngram-draft-tokens 2-15"},
+        {{"--spec", "mtp", "--draft-tokens", "3", "--spec-min-p", "0.3", "--draft-tree-nodes", "8"},
+         "refused: Mistral 5 trees take no --lossless, --dynamic-ablation or packed KV, and MTP trees no --spec-min-p or "
+         "sampled-mtp-drafts"},
+    };
+    std::vector<std::vector<std::string>> rows = kRows;
+    int failures                               = 0;
+    for (const auto& [arguments, nano] : combined) {
+        rows.push_back(arguments);
+        for (const Kind& kind : kKinds) {
+            if (kind.architecture != models::Architecture::Mistral5) { continue; }
+            if (const std::string result = outcome(kind, arguments); result != nano) {
+                std::cerr << "FAIL: " << kind.name << ' ' << joined(arguments) << ": " << result << '\n';
+                ++failures;
+            }
+        }
+    }
+    const auto options = serve::serve_option_arities();
+    for (const auto& row : rows) {
+        for (const Kind& kind : kKinds) {
+            const std::string result = outcome(kind, row);
+            for (std::size_t at = result.find("--"); at != std::string::npos; at = result.find("--", at + 2)) {
+                const std::size_t end  = result.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-", at);
+                const std::string name = result.substr(at, end == std::string::npos ? end : end - at);
+                if (std::ranges::none_of(options, [&](const product::ConfigOption& option) { return option.name == name; })) {
+                    std::cerr << "FAIL: infernix-serve has no " << name << ", which " << kind.name << " names: " << result << '\n';
+                    ++failures;
+                }
+            }
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
-    if (table_consistency() != 0) { return 1; }
+    if (table_consistency() != 0 || refusals_name_server_options() != 0) { return 1; }
+    if (launcher_choices() + launcher_limits() != 0) { return 1; }
     {
         // A saved prefix cache is another start's when the split workspace, which decides how a prompt's attention rounds,
         // is another; a file of the default's keeps its name.

@@ -136,6 +136,7 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
     refuse(o.kv_window_cache && *o.kv_window_cache != KvCacheStorage::BFloat16,
            "--kv-dtype stores the global layers; the sliding windows stay bf16");
     refuse(o.max_context > kTargetMaxContext, "--max-context must be in [1,1048576]");
+    refuse(scoring && o.max_context_auto, kMaxContextAutoScoring);
     if (o.lossless) {
         refuse(o.enable_vision, "--lossless takes text (no --vision)");
         refuse(o.kv_cache != KvCacheStorage::BFloat16, "--lossless keeps K and V exactly (--kv-dtype bf16; V stored as BF16 on this route)");
@@ -177,7 +178,7 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
                spec.proposal_head == ProposalHead::Optimized,
            "the drafter is DFlash2 (--spec dflash2)");
     const SpeculativeOptions defaults;
-    refuse(spec.ngram_batch_draft_tokens != 0, "a round of several requests copies as one of one does (no --ngram-batch-draft-tokens)");
+    refuse(spec.ngram_batch_draft_tokens != 0, "a round of several requests copies as one of one does (ngram_batch_draft_tokens must be 0)");
     const std::size_t archive_bytes = spec.ngram_archive_bytes, session_bytes = spec.ngram_session_bytes;
     // --spec auto copies repeated text as well, unless --ngram-draft-tokens says otherwise (0: none), on one to four lanes: an edit of
     // a file the request holds decodes 1.2 to 4.7 times as fast and other text alike (2026-12-22), but with eight requests other text
@@ -219,9 +220,27 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
     if (o.vision_offload == VisionOffload::Auto) { o.vision_offload = eight_bit && o.enable_vision ? VisionOffload::On : VisionOffload::Off; }
     if (o.prefill_chunk == 0) { o.prefill_chunk = o.lossless ? kLosslessChunk : kDefaultChunk; }
     auto& cache = o.context_cache;
-    if (scoring || !cache.enabled || cache.host_capacity_bytes == 0) {
-        refuse(cache.ssd_capacity_bytes != 0 || !cache.hybrid.persistent_file.empty(),
-               "the SSD tier and the prefix cache file need the prefix cache and its Host tier");
+    refuse(!scoring && cache.enabled && cache.host_capacity_bytes == 0, kPrefixCacheNeedsHostTier);
+    refuse(!scoring && !cache.enabled && (cache.ssd_capacity_bytes != 0 || !cache.hybrid.persistent_file.empty()),
+           "the SSD tier and the prefix cache file need the prefix cache and its Host tier");
+    if (scoring) {
+        // As the other families: a scoring start with a generation server's options names the ones it leaves unused.
+        std::string unused;
+        const auto note = [&unused](bool given, const char* what) {
+            if (given) { unused += (unused.empty() ? "" : ", ") + std::string(what); }
+        };
+        note(o.max_concurrency > 1, "--max-concurrency");
+        note(drafter || copies != 0, "speculative decoding (--spec, --draft-model, --ngram-draft-tokens)");
+        note(!cache.hybrid.persistent_file.empty(), "--prefix-cache-file");
+        note(cache.host_capacity_bytes.value_or(0) != 0, "--host-context-mib");
+        note(cache.ssd_capacity_bytes != 0, "--ssd-context-gib");
+        if (!unused.empty()) {
+            publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                               "Muse Glimmer 1.5: causal scoring runs one request at a time without speculation or the prefix cache: %s unused",
+                               unused.c_str());
+        }
+    }
+    if (scoring || !cache.enabled) {
         cache                     = {};
         cache.enabled             = false;
         cache.host_capacity_bytes = 0;
@@ -293,7 +312,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     const auto embedding = options.embedding_host ? artifact::Residency::HostPinned : artifact::Residency::Device;
     const TextBindings bindings = bind_text(binder, embedding);
     std::optional<LoraBinding> lora;
-    if (!options.lora_path.empty()) { lora.emplace(bind_lora(options.lora_path)); }
+    if (!options.lora_path.empty()) { lora.emplace(bind_lora(options.lora_path, options.lossless)); }
     const std::size_t lora_bytes = !lora ? 0 : options.lossless ? lora->lossless_device_bytes() : lora->device_bytes();
     std::optional<models::AblateSidecarBinding> ablate;
     if (!options.ablate_sidecar_path.empty()) {

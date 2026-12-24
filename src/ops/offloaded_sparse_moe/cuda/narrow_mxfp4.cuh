@@ -276,7 +276,7 @@ struct Mxfp4UpShared {
 };
 
 // One CTA per (kMxfp4UpGroups up row groups, job): warp w takes row group kMxfp4UpGroups blockIdx.x + w whole.
-template <bool Notify>
+template <bool Notify, bool kLora>
 __global__ void __launch_bounds__(kThreads) mxfp4_up_kernel(Mxfp4Args a) {
     __shared__ Mxfp4UpShared sm;
     // The down pass (a programmatic dependent in captured graphs) may launch and load its weights now: it reads h only
@@ -329,8 +329,9 @@ __global__ void __launch_bounds__(kThreads) mxfp4_up_kernel(Mxfp4Args a) {
         if (s == 0) {
             const int emax   = a.x_emax[token];
             std::uint16_t* h = a.h_rows + static_cast<std::size_t>(first + c) * Mxfp4Geometry::kHRowElements + 16 * g;
-            h[i]     = __ldg(relu2 + mxfp4::output_bf16(r0, e0, emax));
-            h[8 + i] = __ldg(relu2 + mxfp4::output_bf16(r1, e1, emax));
+            const int entry = kLora ? dispatch.entries[first + c] : 0;
+            h[i]     = expert_lora::table_activation<kLora>(a.source.lora, entry, 16 * g + i, mxfp4::output_bf16(r0, e0, emax), relu2);
+            h[8 + i] = expert_lora::table_activation<kLora>(a.source.lora, entry, 16 * g + 8 + i, mxfp4::output_bf16(r1, e1, emax), relu2);
             if constexpr (Notify) {
                 asm volatile("red.release.gpu.global.add.u32 [%0], 2;" ::"l"(a.job_counts + job) : "memory");
             }
@@ -490,6 +491,20 @@ __global__ void __launch_bounds__(kThreads) mxfp4_down_kernel(Mxfp4Args a) {
     }
 }
 
+// MoeGgmlBank::mxfp8_inputs: the h of a pass's jobs rounded to MXFP8's values, between its up and its down matrix. CTA (b, j): groups
+// 16 b .. 16 b + 15 of every entry of job j.
+__global__ void __launch_bounds__(kThreads) mxfp4_round_h_kernel(Mxfp4Args a) {
+    const int job = a.job_base + static_cast<int>(blockIdx.y);
+    if (job >= *a.dispatch.job_count) { return; }
+    const Mxfp4Job mine = mxfp4_listed_job<false>(a, static_cast<int>(blockIdx.y));
+    if (mine.record == nullptr) { return; }
+    for (int c = 0; c < mine.count; ++c) {
+        auto* h = reinterpret_cast<uint2*>(a.h_rows + static_cast<std::size_t>(mine.first + c) * Mxfp4Geometry::kHRowElements) +
+                  static_cast<std::size_t>(blockIdx.x) * kThreads + threadIdx.x;
+        *h = mxfp8_group::rounded(*h);
+    }
+}
+
 #include "ops/offloaded_sparse_moe/cuda/narrow_mxfp4_tall.cuh"
 #include "ops/offloaded_sparse_moe/cuda/narrow_mxfp4_stream.cuh"
 
@@ -537,17 +552,25 @@ void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& sourc
     // At 16 columns and up the counter traffic costs more than
     // overlapping the two grids saves (§9.8). A split down pass
     // already follows its up pass through a stream event.
-    args.job_wait = part != PassPart::Down && columns < 16;
+    const bool rounded = source.ggml.mxfp8_inputs; // a kernel of its own between the two grids
+    args.job_wait      = part != PassPart::Down && columns < 16 && !rounded;
     if (part != PassPart::Down && columns <= nano_stream::kColumns) {
         nano_stream::launch(args, jobs, columns, stream);
     } else if (part != PassPart::Down) {
-        const auto up = args.job_wait ? mxfp4_up_kernel<true> : mxfp4_up_kernel<false>;
-        CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
-                                    {dim3(Mxfp4Geometry::kUpRowGroups / kMxfp4UpGroups, jobs), dim3(kThreads), 0, stream},
-                                    up, args));
+        with_expert_lora(source, [&]<bool kLora>() {
+            const auto up = args.job_wait ? mxfp4_up_kernel<true, kLora> : mxfp4_up_kernel<false, kLora>;
+            CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
+                                        {dim3(Mxfp4Geometry::kUpRowGroups / kMxfp4UpGroups, jobs), dim3(kThreads), 0, stream},
+                                        up, args));
+        });
         check_launch("MXFP4 up");
     }
     if (part == PassPart::GateUp) { return; }
+    if (rounded) {
+        static_assert(Mxfp4Geometry::kIntermediate % (4 * kThreads) == 0);
+        mxfp4_round_h_kernel<<<dim3(Mxfp4Geometry::kIntermediate / (4 * kThreads), jobs), kThreads, 0, stream>>>(args);
+        check_launch("MXFP4 h rounding");
+    }
     const auto down = tall ? mxfp4_tall_down_kernel : mxfp4_down_kernel;
     CUDA_CHECK(pdl::launch_with(args.job_wait ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized,
                                 {dim3(tall ? kTallCtas : Mxfp4Geometry::kDownRowGroups, jobs), dim3(kThreads), 0, stream},

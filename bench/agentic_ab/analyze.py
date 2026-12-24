@@ -78,14 +78,82 @@ def load_jsonl(path):
     return rows
 
 
+def arm_meta(run_dir, arm):
+    """The arm's arm.json as the runner wrote it, or {} when it was not kept."""
+    path = os.path.join(run_dir, arm, "arm.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def logged_build(run_dir, arm):
+    """The build identity the arm's serve logged, or None."""
+    path = os.path.join(run_dir, arm, "serve.log")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                # The whole build identity as the serve logs it (release tag, hash, `-dirty`), not a hash alone.
+                m = re.search(r"\bbuild (?=\S*\d)(\S+)(?: \(CUDA [^)]*\))?\s*$", ln)
+                if m:
+                    return m.group(1)
+    return None
+
+
+# Where an engine writes its logs: it differs from run to run and does not change what is measured. Matched against a
+# flag's or a configuration key's name (`--log-file`, `engine.log_dir`, `log`, `--route-trace`).
+LOG_LOCATION = re.compile(r"(?:^|[._-])(?:log(?:[._-](?:file|dir|path|jsonl))?|route[_-]trace)$")
+
+
+def without_log_locations(flags):
+    """A list of [name, value] flags less the log locations. An external engine's command line is recorded as single
+    words with no values, so there a location is the word after its flag."""
+    out, is_location = [], False
+    for name, value in flags:
+        if is_location and value is None and not name.startswith("-"):
+            is_location = False
+            continue
+        flag, joined, _ = name.partition("=")
+        is_location = (flag.startswith("-") or value is not None) and bool(LOG_LOCATION.search(flag))
+        if is_location:
+            is_location = value is None and not joined
+            continue
+        out.append([name, value])
+    return out
+
+
+def without_log_keys(config):
+    """An engine configuration less its log locations, those among an `args` list's words too."""
+    if isinstance(config, list):
+        return [without_log_keys(v) for v in config]
+    if not isinstance(config, dict):
+        return config
+    out = {k: without_log_keys(v) for k, v in config.items() if not LOG_LOCATION.search(k)}
+    if isinstance(out.get("args"), list):
+        out["args"] = [w for w, _ in without_log_locations([(str(w), None) for w in out["args"]])]
+    return out
+
+
+def arm_identity(run_dir, arm):
+    """What the arm ran, as far as the run directory records it: executable, effective flags, the environment the run
+    set for it, an external engine's configuration contents and the build its serve logged."""
+    meta = arm_meta(run_dir, arm)
+    identity = {k: meta[k] for k in ("exe", "env", "engine_config") if k in meta}
+    if "flags" in meta:
+        identity["flags"] = without_log_locations(meta["flags"])
+    if "engine_config" in identity:
+        identity["engine_config"] = without_log_keys(identity["engine_config"])
+    build = logged_build(run_dir, arm)
+    if build:
+        identity["build"] = build
+    return identity
+
+
 def load_arm(run_dir, arm):
     d = os.path.join(run_dir, arm)
     client = load_jsonl(os.path.join(d, "client.jsonl"))
     server = load_jsonl(os.path.join(d, "request_log.jsonl"))
-    meta = {}
-    if os.path.exists(os.path.join(d, "arm.json")):
-        with open(os.path.join(d, "arm.json"), encoding="utf-8") as f:
-            meta = json.load(f)
+    meta = arm_meta(run_dir, arm)
     done, errs, start, thr = {}, {}, None, []
     for o in server:
         ev = o.get("event")
@@ -150,18 +218,8 @@ def load_arm(run_dir, arm):
                 "rounds": spec.get("rounds"),
             })
         reqs.append(r)
-    build = "?"
-    serve_log = os.path.join(d, "serve.log")
-    if os.path.exists(serve_log):
-        with open(serve_log, encoding="utf-8", errors="replace") as f:
-            for ln in f:
-                # The whole build identity as the serve logs it (release tag, hash, `-dirty`), not a hash alone.
-                m = re.search(r"\bbuild (?=\S*\d)(\S+)(?: \(CUDA [^)]*\))?\s*$", ln)
-                if m:
-                    build = m.group(1)
-                    break
     return {"arm": arm, "requests": reqs, "events": events, "start": start,
-            "throughput": thr, "meta": meta, "errors": errs, "build": build}
+            "throughput": thr, "meta": meta, "errors": errs, "build": logged_build(run_dir, arm) or "?"}
 
 
 def mean(v):
@@ -269,9 +327,13 @@ def request_intervals(rows):
     a metric moves with which stretches of the run it happened to contain; it cannot show how
     differently another run would interleave, which is what repeated seeds are for."""
     rows = sorted(rows, key=lambda r: r.get("t_send") or 0)
-    blocks = [rows[i:i + REQUEST_BLOCK] for i in range(0, len(rows), REQUEST_BLOCK)]
-    if len(blocks) < BOOTSTRAP_MIN_BLOCKS:
+    draws = -(-len(rows) // REQUEST_BLOCK)
+    if draws < BOOTSTRAP_MIN_BLOCKS:
         return {}
+    # Moving blocks: each resample holds exactly as many requests as the run, so a total over it compares with the
+    # run's. A block starts anywhere a whole one fits and the last draw is cut to the requests still missing; the
+    # ends do not wrap round, so the first and last few requests are drawn less often than the others.
+    starts = len(rows) - REQUEST_BLOCK + 1
     stats = {
         "ttft_mean": lambda rs: mean([r["ttft"] for r in rs]),
         "ttft_median": lambda rs: median([r["ttft"] for r in rs]),
@@ -287,7 +349,8 @@ def request_intervals(rows):
     samples = {k: [] for k in stats}
     rng = random.Random(1)
     for _ in range(BOOTSTRAP_RESAMPLES):
-        drawn = [r for _ in blocks for r in blocks[rng.randrange(len(blocks))]]
+        drawn = [r for start in [rng.randrange(starts) for _ in range(draws)]
+                 for r in rows[start:start + REQUEST_BLOCK]][:len(rows)]
         for k, f in stats.items():
             v = f(drawn)
             if v is not None:
@@ -297,13 +360,25 @@ def request_intervals(rows):
 
 def matched_cold_seeds(A, arms):
     """Seeds of the requests with no cache hit and a real prefill in EVERY arm, with no other request in
-    flight in every arm from their send to their first token (their client TTFT is then prefill)."""
-    served = [{r["seed"]: r for r in A[a]["requests"] if r.get("server")} for a in arms]
+    flight in every arm from their send to their first token (their client TTFT is then prefill). Planned
+    aborts are left out, as they are from every metric."""
+    served = [{r["seed"]: r for r in A[a]["requests"] if r.get("server") and r["cls"] != "aborted"} for a in arms]
     spans = {a: in_flight(A[a]) for a in arms}
     return {s for s in served[0]
             if all(s in d and d[s]["hit"] == 0 and d[s]["computed"] >= 4096 and d[s]["ttft"]
                    and alone_while(spans[a], s, d[s]["t_send"], d[s]["t_first"])
                    for a, d in zip(arms, served))}
+
+
+BIG_PREFILL_TOKENS = 32768
+
+
+def big_cold_seeds(A, arms, cold_seeds):
+    """The matched requests that prefilled at least BIG_PREFILL_TOKENS in EVERY arm. One set for all arms: arms
+    tokenize or sample differently enough for a prompt to be just past the bound in one and short of it in another,
+    and each arm's rate over its own set would then compare different requests."""
+    sizes = [{r["seed"]: r["computed"] for r in A[a]["requests"] if r.get("server")} for a in arms]
+    return {s for s in cold_seeds if all(d[s] >= BIG_PREFILL_TOKENS for d in sizes)}
 
 
 def planned_seeds(run_dir):
@@ -334,14 +409,14 @@ def request_identity_problems(A, arms, run_dir):
     return problems
 
 
-def metrics(A, cold_seeds):
+def metrics(A, cold_seeds, big_seeds):
     rows = [r for r in A["requests"] if r.get("server") and r["cls"] != "aborted"]
     cont = [r for r in rows if r["cls"] in CONTINUING]
     newl = [r for r in rows if r["cls"] in NEW_LONG]
     cold = [r for r in rows if r["seed"] in cold_seeds]
     dec = [r for r in rows if r.get("stream_s") and r["stream_s"] > 0 and r["completion"] > 1]
     copy = [r for r in dec if r["copy"]]
-    big = [r for r in cold if r["computed"] >= 32768]
+    big = [r for r in cold if r["seed"] in big_seeds]
     budget = ((A["start"] or {}).get("server") or {}).get("default_thinking_budget")
     tp = sum(r["prompt"] for r in rows)
     th = sum(r["hit"] for r in rows)
@@ -515,7 +590,7 @@ def headline_specs(c):
          ("cont_full_prefill_sub",), f0, "abs", None),
         ("Prefill tok/s, requests with no cache hit (all sizes)", ("cold_prefill_aggregate",),
          ntok, "rel", None),
-        ("Prefill tok/s, requests with no cache hit, 32K+ tokens", ("cold_prefill_big",), ntok,
+        ("Prefill tok/s, requests with no cache hit, 32K+ tokens in every arm", ("cold_prefill_big",), ntok,
          "rel", None),
         ("Output tok/s, one request decoding", ("decode", "one", "tps"), ntok, "rel", None),
         ("Output tok/s, all decoding at the run's own batching", ("decode", "all", "tps"), ntok,
@@ -736,12 +811,29 @@ def flag_str(flags):
 POOLING_KEYS = ("model", "control_model", "max_context", "scale", "corpus_commit", "control_kind",
                 "treatment_exe", "control_exe", "alt_exe", "treatment_flags", "control_flags",
                 "alt_flags", "alt_extra_flags", "sampling", "agent_max_tokens",
-                "control_label", "treatment_label", "alt_label")
+                "control_label", "treatment_label", "alt_label", "expert_state_reset", "basalt_exe", "strata_python")
+# The same for what each arm ran (arm_identity): the config above carries the flags the runner derived, not an external
+# engine's own settings, an arm's environment or which build an executable path held.
+IDENTITY_FIELDS = (("exe", "executable"), ("flags", "flags"), ("env", "environment"),
+                   ("engine_config", "engine configuration"), ("build", "build"))
 
 
 def pooling_differences(configs):
     """The POOLING_KEYS whose values differ between the runs' configs."""
     return [k for k in POOLING_KEYS if len({json.dumps(c.get(k), sort_keys=True) for c in configs}) > 1]
+
+
+def identity_differences(identities, arms):
+    """The arms' settings that differ between the runs ({arm: identity} each), among the runs that record them."""
+    return ["%s %s" % (arm, label) for arm in arms for field, label in IDENTITY_FIELDS
+            if len({json.dumps(i[arm][field], sort_keys=True) for i in identities if field in i[arm]}) > 1]
+
+
+def identity_gaps(identity, arm, config):
+    """The IDENTITY_FIELDS the run does not record for the arm, among those it should."""
+    has_config = arm == "control" and config.get("control_kind") in ("basalt", "strata")
+    return [label for field, label in IDENTITY_FIELDS
+            if field not in identity and (field != "engine_config" or has_config)]
 
 
 def aggregate(out_dir, run_dirs):
@@ -763,7 +855,9 @@ def aggregate(out_dir, run_dirs):
     if len(set(seeds)) != len(seeds):
         raise SystemExit("aggregate needs distinct workload seeds (a copy of one run is not another "
                          "observation); got %s" % seeds)
-    differing = pooling_differences([s["config"] for _, s in runs])
+    # A summary written before it carried the identity: read from its run directory.
+    identities = [s.get("identity") or {a: arm_identity(d, a) for a in arms} for d, s in runs]
+    differing = pooling_differences([s["config"] for _, s in runs]) + identity_differences(identities, arms)
     if differing:
         raise SystemExit("aggregate pools only runs of one comparison; these settings differ between "
                          "the runs: %s" % ", ".join(differing))
@@ -776,6 +870,9 @@ def aggregate(out_dir, run_dirs):
                 ntok(first["config"].get("max_context")), first["control"]["n"]))
     problems = []
     for seed, (d, s) in zip(seeds, runs):
+        if "cold_big_seeds" not in s:
+            problems.append("seed %d: `%s` takes the 32K+ prefill rate over each arm's own requests; run analyze.py on "
+                            "it again" % (seed, os.path.join(d, "summary.json")))
         if "validity_warnings" in s:
             problems += ["seed %d %s" % (seed, problem) for problem in s["validity_warnings"]]
             continue
@@ -787,6 +884,14 @@ def aggregate(out_dir, run_dirs):
                         "again" % (seed, os.path.join(d, "summary.json")))
     if problems:
         L.append("**Validity warnings:** " + "; ".join(problems) + "\n")
+    gaps = []
+    for seed, (_, s), identity in zip(seeds, runs, identities):
+        for a in arms:
+            missing = identity_gaps(identity[a], a, s["config"])
+            if missing:
+                gaps.append("seed %d %s: %s" % (seed, a, ", ".join(missing)))
+    if gaps:
+        L.append("**Not recorded, so not compared between the seeds:** " + "; ".join(gaps) + "\n")
     L.append("## Headline (mean over seeds, min-max in brackets)\n")
     L += table_header(arms, "%s vs %s, per seed")
     for label, path, fmt, kind, divisor in headline_specs(first["control"]):
@@ -815,6 +920,8 @@ def aggregate(out_dir, run_dirs):
             ("Decode rounds/s, one request", ("decode", "one", "rounds_per_s"), f1, None),
             ("Output tok/s, run's own batching", ("decode", "all", "tps"), ntok, None),
             ("Completion tokens", ("completion_tokens",), ntok, None),
+            ("Paired no-hit requests", ("n_cold",), ntok, None),
+            ("32K+ of them", ("n_cold_big",), ntok, None),
             ("Wall time (min)", ("wall_seconds",), f1, 60.0)]
     L.append("| Seed | Arm | %s |" % " | ".join(k[0] for k in keys))
     L.append("|---|---|" + "---|" * len(keys))
@@ -848,8 +955,9 @@ def main(argv):
     # request in flight in every arm from their send to their first token, so their client TTFT is
     # prefill (no queueing behind others and no other request's work inside the interval).
     cold = matched_cold_seeds(A, arms)
+    big = big_cold_seeds(A, arms, cold)
     mismatched = request_identity_problems(A, arms, run_dir)
-    ms = {a: metrics(A[a], cold) for a in arms}
+    ms = {a: metrics(A[a], cold, big) for a in arms}
     problems = []
     for a in arms:
         if ms[a]["n_failed"]:
@@ -864,7 +972,8 @@ def main(argv):
                             "as failed, not measured)" % (a, client_failed))
     problems += mismatched
     # Kept with the figures: the report over several seeds reads only this file, and must warn too.
-    summary = dict({"config": cfg, "cold_seeds": sorted(cold), "validity_warnings": problems}, **ms)
+    summary = dict({"config": cfg, "cold_seeds": sorted(cold), "cold_big_seeds": sorted(big),
+                    "validity_warnings": problems, "identity": {a: arm_identity(run_dir, a) for a in arms}}, **ms)
     with open(os.path.join(run_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=1)
 
@@ -919,9 +1028,12 @@ def main(argv):
              % (c["n_cont"], c["n_new"]))
     L.append("- \"No cache hit\" prefill rates are token-weighted (total prefilled tokens / total client "
              "TTFT) over the %d requests that had no cache hit, prefilled at least 4,096 tokens and were sent "
-             "while no other request was in flight, in *every* arm (%d of them 32K+; per-request table "
-             "below). Per-request median (tok/s): %s."
-             % (c["n_cold"], c["n_cold_big"], per_arm(lambda m: m["cold_prefill_median"], ntok)))
+             "while no other request was in flight, in *every* arm (%d of them 32K+ in every arm, the requests of "
+             "the 32K+ row; 32K+ in each arm by itself: %s; per-request table below). Per-request median (tok/s): %s."
+             % (c["n_cold"], c["n_cold_big"],
+                each(arms, lambda a: sum(1 for r in A[a]["requests"]
+                                         if r["seed"] in cold and r["computed"] >= BIG_PREFILL_TOKENS)),
+                per_arm(lambda m: m["cold_prefill_median"], ntok)))
     L.append("- Output tok/s is tokens after the first over the client's time from the first streamed token "
              "to the last. The one-request row uses the requests that streamed with no other request in "
              "flight (requests / seconds: %s); the *all* row is every streamed token over the time at least "
@@ -982,6 +1094,8 @@ def main(argv):
     with open(os.path.join(run_dir, "report.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(L))
     print(headline(arms, ms))
+    print("requests with no cache hit: %d paired requests, %d of them 32K+ in every arm"
+          % (c["n_cold"], c["n_cold_big"]))
     print("report: %s" % os.path.join(run_dir, "report.md"))
 
 

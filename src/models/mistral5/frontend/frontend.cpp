@@ -243,6 +243,8 @@ struct Frontend::Impl {
         const auto start = Clock::now();
         std::vector<ImageCacheTraits::Key> keys;
         keys.reserve(spans.size());
+        std::vector<std::size_t> first; // the first image that is the same: itself, unless it comes again
+        first.reserve(spans.size());
         std::uint64_t needed = 0;
         for (const ImageSpan& span : spans) {
             check_control(&control, "image preparation");
@@ -251,8 +253,9 @@ struct Frontend::Impl {
                                                        [&] { check_control(&control, "image preparation"); }),
                                       .rows   = grid.rows,
                                       .cols   = grid.cols};
-            // A repeated image is held once.
-            if (std::find(keys.begin(), keys.end(), key) == keys.end()) { needed += ProcessedImage::pixel_bytes(grid); }
+            // A repeated image is held once, whether the cache keeps it or not: the request never waits for bytes it holds itself.
+            first.push_back(static_cast<std::size_t>(std::find(keys.begin(), keys.end(), key) - keys.begin()));
+            if (first.back() == keys.size()) { needed += ProcessedImage::pixel_bytes(grid); }
             keys.push_back(key);
         }
         if (needed > image_cache->live_capacity_bytes()) {
@@ -292,13 +295,18 @@ struct Frontend::Impl {
             };
         };
         for (std::size_t i = 0; i < spans.size(); ++i) {
-            pending.push_back(image_cache->begin_prepare(keys[i], worker, builder(i)));
+            pending.push_back(first[i] == i ? image_cache->begin_prepare(keys[i], worker, builder(i)) : ImageCache::Pending{});
         }
         MediaCacheRequestStats cached;
         std::vector<PromptImage> out;
         out.reserve(spans.size());
         for (std::size_t i = 0; i < spans.size(); ++i) {
             std::shared_ptr<const ProcessedImage> image;
+            if (first[i] != i) {
+                image = out[first[i]].image;
+                ++cached.hits;
+                cached.reused_patch_bytes += ProcessedImage::pixel_bytes(image->grid);
+            }
             while (!image) {
                 try {
                     image = image_cache->await(pending[i], control, cached);
@@ -335,10 +343,19 @@ struct Frontend::Impl {
     // kind alone (the encoding reads the image's grid).
     //   - Tools a message loads (MessagePartKind::LoadedTools) become text: [AVAILABLE_TOOLS] stands once, before the first
     //     user message, so later declarations are written where they arrive, in that block's JSON.
-    //   - The native encoding (the reference's validation) takes no system message after a reply or a tool result: such a
-    //     one keeps its text and place under the user role (docs/serving.md, mid-conversation system messages).
-    [[nodiscard]] std::vector<ChatMessage> adapted(const std::vector<ChatMessage>& messages) const {
+    // The native encoding (the reference's validation) refuses histories that the APIs accept (docs/serving.md):
+    //   - A system message after a reply or a tool result, and the tool results a conversation begins with (a trimmed one),
+    //     keep their text and place under the user role.
+    //   - A reply without text, reasoning or calls (one that was only thinking, which its client did not keep) is left out.
+    //   - Calls and results without an id (the legacy function calls) are paired in their order. The encoding writes no id.
+    //   - A call without a result gets an empty one. When a new reply is to follow a reply, an empty user message stands
+    //     between them. The last message is left alone where it is itself what the caller asks about.
+    [[nodiscard]] std::vector<ChatMessage> adapted(const PromptInput& input, bool whole_chat) const {
+        const std::vector<ChatMessage>& messages = input.messages;
+        const bool new_turn = !whole_chat && input.options.continuation == PromptContinuationMode::NewAssistantTurn;
         std::vector<ChatMessage> out;
+        std::vector<std::size_t> dropped;
+        std::vector<std::pair<std::size_t, ChatMessage>> added; // each before the message of that index
         const auto copy = [&](std::size_t i) -> ChatMessage& {
             if (out.empty()) {
                 out.reserve(messages.size());
@@ -358,6 +375,28 @@ struct Frontend::Impl {
             }
             return out[i];
         };
+        struct Call {
+            std::string id;
+            bool named = true;
+        };
+        std::vector<Call> open; // the last reply's calls without a result so far
+        std::size_t unnamed   = 0;
+        const auto close_calls = [&](std::size_t at) {
+            // A whole chat may end with calls nobody answered: only a later reply asks for their results.
+            if (open.empty() ||
+                (whole_chat && std::none_of(messages.begin() + static_cast<std::ptrdiff_t>(at), messages.end(),
+                                            [](const ChatMessage& later) { return later.role == ChatRole::Assistant; }))) {
+                return;
+            }
+            for (Call& call : open) {
+                added.emplace_back(at, ChatMessage{.role         = ChatRole::Tool,
+                                                   .parts        = {MessagePart{.text = {}}},
+                                                   .tool_call_id = std::move(call.id)});
+            }
+            open.clear();
+        };
+        bool begun = false;               // a user message or a reply came
+        std::optional<ChatRole> previous; // as encoded
         for (std::size_t i = 0; i < messages.size(); ++i) {
             const ChatMessage& message = messages[i];
             for (std::size_t p = 0; p < message.parts.size(); ++p) {
@@ -371,12 +410,75 @@ struct Frontend::Impl {
                 part.text = (apart ? "\n\n" : "") + std::string("These tools are now also available:\n") +
                             available_tools_json(message.parts[p].tool_jsons);
             }
-            const bool instruction = message.role == ChatRole::System || message.role == ChatRole::Developer;
-            if (tmpl || !instruction || i == 0) { continue; }
-            const ChatRole previous = out.empty() ? messages[i - 1].role : out[i - 1].role;
-            if (previous == ChatRole::Assistant || previous == ChatRole::Tool) { copy(i).role = ChatRole::User; }
+            if (tmpl) { continue; }
+            if (empty_reply(message) && (new_turn || i + 1 != messages.size())) {
+                dropped.push_back(i);
+                continue;
+            }
+            switch (message.role) {
+            case ChatRole::System:
+            case ChatRole::Developer:
+                close_calls(i);
+                if (previous == ChatRole::Assistant || previous == ChatRole::Tool) { copy(i).role = ChatRole::User; }
+                break;
+            case ChatRole::User:
+                close_calls(i);
+                begun = true;
+                break;
+            case ChatRole::Assistant:
+                if (previous == ChatRole::Tool) { close_calls(i); } // after a reply it is the same turn's
+                for (std::size_t c = 0; c < message.tool_calls.size(); ++c) {
+                    Call call{.id = message.tool_calls[c].id};
+                    if (call.id.empty()) {
+                        call = {.id = "call without an id " + std::to_string(++unnamed), .named = false};
+                        copy(i).tool_calls[c].id = call.id;
+                    }
+                    open.push_back(std::move(call));
+                }
+                begun = true;
+                break;
+            case ChatRole::Tool: {
+                if (!begun) {
+                    copy(i).role = ChatRole::User;
+                    break;
+                }
+                const auto call = std::find_if(open.begin(), open.end(), [&](const Call& c) {
+                    return message.tool_call_id.empty() ? !c.named : c.id == message.tool_call_id;
+                });
+                if (call == open.end()) { break; } // refused by the validation
+                if (!call->named) { copy(i).tool_call_id = call->id; }
+                open.erase(call);
+                break;
+            }
+            }
+            previous = out.empty() ? message.role : out[i].role;
         }
-        return out;
+        if (new_turn && !open.empty()) {
+            close_calls(messages.size());
+        } else if (new_turn && previous == ChatRole::Assistant) {
+            added.emplace_back(messages.size(), ChatMessage{.role = ChatRole::User, .parts = {MessagePart{.text = {}}}});
+        }
+        if (dropped.empty() && added.empty()) { return out; }
+        (void)copy(0);
+        std::vector<ChatMessage> kept;
+        auto drop = dropped.begin();
+        auto add  = added.begin();
+        for (std::size_t i = 0; i <= out.size(); ++i) {
+            for (; add != added.end() && add->first == i; ++add) { kept.push_back(std::move(add->second)); }
+            if (drop != dropped.end() && *drop == i) {
+                ++drop;
+            } else if (i < out.size()) {
+                kept.push_back(std::move(out[i]));
+            }
+        }
+        return kept;
+    }
+
+    [[nodiscard]] static bool empty_reply(const ChatMessage& message) {
+        return message.role == ChatRole::Assistant && message.reasoning_content.empty() && message.tool_calls.empty() &&
+               std::all_of(message.parts.begin(), message.parts.end(), [](const MessagePart& part) {
+                   return part.kind == MessagePartKind::Text && part.text.empty();
+               });
     }
 
     // The request's ids and generated flags. Next-turn history (the Engine's idle prefill of a finished turn): the
@@ -404,7 +506,7 @@ struct Frontend::Impl {
                 found.media.push_back(&part.media);
             }
         }
-        const std::vector<ChatMessage> changed    = adapted(input.messages);
+        const std::vector<ChatMessage> changed    = adapted(input, whole_chat);
         const std::vector<ChatMessage>& messages  = changed.empty() ? input.messages : changed;
         ChatRequest request{.messages   = messages,
                             .tool_jsons = options.tool_jsons,
@@ -818,6 +920,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     // tool_choice none: the turn makes no call (its grammar has none, or, free, a call is text).
     rules->calls            = tools != nullptr && tool_choice.mode != ToolChoiceMode::None && !output.raw;
     rules->any_name         = tools != nullptr && tools->open;
+    rules->name_max_length  = output.tool_name_max_length;
     rules->tolerant         = output.tolerant_tool_calls;
     rules->reasoning_opened = prompt.data().reasoning_opened;
     if (tools != nullptr) { rules->names = tools->names; }

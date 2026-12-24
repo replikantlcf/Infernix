@@ -97,6 +97,19 @@ std::optional<std::uint64_t> cgroup_bytes(const std::filesystem::path& path) {
     } catch (const std::exception&) { return std::nullopt; }
 }
 
+// The file cache a cgroup's memory.stat says the kernel can drop at once: the pages of its two file lists (what
+// MemAvailable counts as free for the machine) less those not yet written to their files. The lists hold no page that has
+// to stay: tmpfs and shared memory are on the anonymous lists, mlocked pages on the unevictable one. 0 without the file.
+std::uint64_t cgroup_droppable_cache(const std::filesystem::path& path) {
+    std::ifstream file(path);
+    std::uint64_t cached = 0, unwritten = 0, bytes = 0;
+    for (std::string name; file >> name >> bytes;) {
+        if (name == "inactive_file" || name == "active_file") { cached += bytes; }
+        if (name == "file_dirty" || name == "file_writeback") { unwritten += bytes; }
+    }
+    return cached > unwritten ? cached - unwritten : 0;
+}
+
 } // namespace
 
 std::optional<std::string> cgroup_v2_path(std::string_view proc_self_cgroup) {
@@ -112,6 +125,13 @@ std::optional<std::string> cgroup_v2_path(std::string_view proc_self_cgroup) {
     return std::nullopt;
 }
 
+std::string process_cgroup_v2_path() {
+    std::ifstream file("/proc/self/cgroup");
+    std::string text, line;
+    while (std::getline(file, line)) { text += line + '\n'; }
+    return cgroup_v2_path(text).value_or("/");
+}
+
 std::optional<std::uint64_t> cgroup_memory_headroom(const std::string& mount, std::string_view cgroup) {
     std::optional<std::uint64_t> headroom;
     const std::filesystem::path root(mount);
@@ -119,9 +139,11 @@ std::optional<std::uint64_t> cgroup_memory_headroom(const std::string& mount, st
          level = level.parent_path()) {
         const std::filesystem::path directory = level.empty() ? root : root / level;
         if (const auto limit = cgroup_bytes(directory / "memory.max")) {
-            const std::uint64_t used = cgroup_bytes(directory / "memory.current").value_or(0);
-            const std::uint64_t room = *limit > used ? *limit - used : 0;
-            headroom                 = headroom ? std::min(*headroom, room) : room;
+            // memory.current counts the files read or written in the cgroup until the limit makes the kernel drop them.
+            const std::uint64_t charged = cgroup_bytes(directory / "memory.current").value_or(0);
+            const std::uint64_t used    = charged - std::min(charged, cgroup_droppable_cache(directory / "memory.stat"));
+            const std::uint64_t room    = *limit > used ? *limit - used : 0;
+            headroom                    = headroom ? std::min(*headroom, room) : room;
         }
         if (level.empty()) { break; }
     }
@@ -162,14 +184,7 @@ HostMemorySnapshot host_memory_snapshot() {
     out.total_physical     = proc_kib_field("/proc/meminfo", "MemTotal:").value_or(0);
     out.available_physical = available_host_memory_bytes();
     // The process's own cgroup and its ancestors (RX-498): the root's limit alone missed a nested service's.
-    std::string own;
-    {
-        std::ifstream file("/proc/self/cgroup");
-        std::stringstream text;
-        text << file.rdbuf();
-        own = cgroup_v2_path(text.str()).value_or("/");
-    }
-    if (const auto headroom = cgroup_memory_headroom("/sys/fs/cgroup", own)) {
+    if (const auto headroom = cgroup_memory_headroom("/sys/fs/cgroup", process_cgroup_v2_path())) {
         out.available_physical = std::min(out.available_physical, *headroom);
     }
     out.available_commit = out.available_physical + proc_kib_field("/proc/meminfo", "SwapFree:").value_or(0);

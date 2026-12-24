@@ -135,6 +135,7 @@ BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t
     if (selection) {
         lane.prefix.reuse          = b.reuse;
         lane.prefix.publish_endpoint = b.summary.publish_endpoint;
+        lane.prefix.background       = b.summary.background;
         lane.prefix.hashes         = ledger.block_hashes;
         lane.prefix.extras         = prompt.block_extras;
         lane.prefix.trailing_extra = ablation_trailing_extra(prompt, r.ablation.cut());
@@ -276,6 +277,8 @@ bool ProgramImpl::start_pause(SequenceHandle sequence) {
     // nothing past the span's start (its taps did), and the walk is abandoned with the lane.
     const bool walking = walk_.active && walk_.lane == index;
     device_.synchronize();
+    pause_timings_     = final_timings(lane);
+    pause_speculative_ = lane.speculative;
     auto saved           = std::make_unique<ResumeStateImpl>();
     saved->generated     = lane.replay || lane.phase == Phase::Decode;
     saved->target        = lane.replay ? lane.prefill_end : lane.state_tokens;
@@ -285,12 +288,17 @@ bool ProgramImpl::start_pause(SequenceHandle sequence) {
     saved->counted       = lane.counted_tokens;
     save_request(lane, *saved);
     // A replaying lane short of its frontier publishes what it has rebuilt so far.
-    if (!walking) { prefix_finish(lane, index, true); }
+    // Rows with no packed form may lie in what the request published: the resume computes them again, and its next
+    // sampled round fails it if they still have none.
+    withdraw_unpackable(index);
+    if (!walking && !lane.prefix.withdraw) { prefix_finish(lane, index, true); }
     saved->capture = lane.prefix.capture;
     if (prefix_ && !lane.prefix.withdraw) {
         // Its captures stay known for a withdrawal after its resume. The slot goes on naming the latest: its copy-out has to
         // land before the slot is written again.
-        saved->published = std::move(static_cast<PrefixPublished&>(lane.prefix));
+        lane.prefix.first_reuse    = lane.prefix.first_reuse.value_or(lane.prefix.reused);
+        lane.prefix.deepest_paused = std::max(lane.prefix.deepest_paused, lane.prefix.deepest);
+        saved->published           = std::move(static_cast<PrefixPublished&>(lane.prefix));
         if (std::exchange(lane.prefix.captured, false)) {
             saved->published.captures.push_back(lane.prefix.capture);
             lane.prefix.capture_lent = true;
@@ -380,6 +388,9 @@ runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const Executio
         auto reservation = pool_->reserve(missing);
         if (!reservation) {
             out.shortage.main_kv_pages += std::max(1U, missing - std::min(missing, pool_->available_pages()));
+            // Another lane's layer walk holds the frames the pool would grow from; its span ends within a few calls.
+            out.passing = walk_.active && walk_.lane != index && kv_elastic_ != nullptr &&
+                          pool_->capacity_pages() - pool_->backed_pages() >= missing - std::min(missing, pool_->available_pages());
             return out;
         }
         std::vector<DeviceKVPageLease> grown;
@@ -400,6 +411,8 @@ ContextProgress ProgramImpl::poll_context(runtime::CancellationFlagView cancella
         out.advanced  = true;
         out.complete  = true;
         out.published = true;
+        out.request_timings     = pause_timings_;
+        out.request_speculative = std::move(pause_speculative_);
         out.paused.emplace(std::move(*pause_));
         pause_.reset();
         return out;

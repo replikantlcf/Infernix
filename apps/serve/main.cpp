@@ -8,6 +8,7 @@
 #include "serve/generation_service.h"
 #include "serve/http_server.h"
 #include "serve/http_transport.h"
+#include "serve/launcher_handoff.h"
 #include "serve/plan_report.h"
 #include "serve/serve_options.h"
 #include "infernix/option_table.h"
@@ -186,6 +187,9 @@ void install_stop_handlers() {
             sigaddset(&only, signal);
             pthread_sigmask(SIG_UNBLOCK, &only, nullptr);
             std::raise(signal);
+            // Only process 1 of a container comes back from that: the kernel gives it no default action. It ends with
+            // the status a shell reports for the signal.
+            std::_Exit(128 + signal);
         }
     }).detach();
 }
@@ -424,12 +428,27 @@ int main(int argc, char** argv) {
             std::chrono::duration<double>(Clock::now() - warmup_started).count());
         server.attach(service);
         const ServingScope serving_scope(stop_control, server);
+        infernix::serve::LauncherHandoff handoff;
+        if (options.api_key.empty() &&
+            !handoff.offer(server.instance_id(), options.port, argc, argv, options.artifact_path, options.log_file,
+                           [] { StopEvents::dispatch(StopEvent::Terminate); })) {
+            logger->warn("local launcher takeover is unavailable for this server");
+        }
 
         serving = true;
         operational_log.server_ready(options.host, options.port, server.public_model_id(),
                                      !options.api_key.empty());
 
         const bool ok = server.listen();
+#ifdef _WIN32
+        // No requests remain. Under CPU saturation the repeated handoffs between the teardown
+        // thread and CUDA driver threads can take longer than the launcher's stop deadline.
+        // Give both sides a turn ahead of normal background work for the rest of this process.
+        // Respect non-default priority classes and keep cleanup best-effort if Windows refuses.
+        if (GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS) {
+            (void)SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+        }
+#endif
         if (!ok) {
             operational_log.listen_failure(options.host, options.port);
             return 1;

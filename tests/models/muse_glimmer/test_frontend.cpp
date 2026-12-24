@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -194,7 +195,7 @@ void constrained_turns(const muse::Frontend& f) {
     auto two = session({.mode = ToolChoiceMode::Required});
     got      = walk(f, two, turn(call("weather", city + days) + "<|eom|><|start|>assistant" +
                                  call("note", "<atem:parameter name=\"any\">[1, 2]</atem:parameter>\n")));
-    require(got.legal && got.calls.size() == 2 && got.calls[1].arguments_json == R"({"any":[1,2]})", "parallel calls");
+    require(got.legal && got.calls.size() == 2 && got.calls[1].arguments_json == R"({"any":[1, 2]})", "parallel calls");
     auto single = session({.mode = ToolChoiceMode::Required, .parallel = false});
     require(!walk(f, single, turn(call("weather", city + days) + "<|eom|><|start|>assistant" + call("note", ""))).legal,
             "parallel false took two calls");
@@ -784,8 +785,8 @@ void media_prompts(const Path& root, const Json& golden) {
     twice.messages.back().parts[3]     = twice.messages.back().parts[1];
     require(counts(fresh.prepare(twice)) == std::array<std::size_t, 3>{0, 2, 0}, "an image twice in a prompt");
     const auto summary_of = fresh.media_cache_summary();
-    require(summary_of.entries == 3 && summary_of.misses == 3 && summary_of.hits == 5 && summary_of.inflight == 0 && summary_of.preprocess_threads == 2,
-            "the cache's summary");
+    require(summary_of.entries == 3 && summary_of.misses == 3 && summary_of.hits == 4 && summary_of.inflight == 0 && summary_of.preprocess_threads == 2,
+            "the cache's summary: a prompt asks it once for an image it holds twice");
     // Several requests at once build each of them once, and each gets the prompt it gets alone.
     const auto shared = assets({.max_context = 4096, .vision = true});
     std::atomic<int> right{0};
@@ -818,6 +819,27 @@ void media_prompts(const Path& root, const Json& golden) {
     alone.messages.back().parts.resize(3); // before the video
     require(!refusal(tight, alone) && refusal(tight, visual) == RequestErrorKind::MediaBudgetExceeded && !refusal(tight, alone),
             "a cached image beside a video over the limit");
+    // The same media again and again take their bytes once, with a cache that keeps nothing as well: the prompt never waits for itself.
+    auto again = visual;
+    for (int i = 0; i < 6; ++i) {
+        for (const std::size_t part : {std::size_t{3}, std::size_t{1}}) { // the video, then the image
+            auto copy = visual.messages.back().parts[part];
+            again.messages.back().parts.push_back(std::move(copy));
+        }
+    }
+    const auto within = [&](std::size_t cache, std::size_t live) {
+        PreparationControl soon;
+        soon.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        return assets({.max_context = 4096, .vision = true, .media_cache_bytes = cache, .media_live_bytes = live, .media_preprocess_threads = 1}).prepare(again, soon);
+    };
+    const auto roomy = within(std::size_t{64} << 20, std::size_t{64} << 20), bare = within(0, bytes);
+    require(bare.data().media->size() == 14 && same(roomy, bare) && counts(bare) == std::array<std::size_t, 3>{2, 12, 0} &&
+                bare.data().stats.built_patch_bytes == bytes && bare.data().stats.reused_patch_bytes == 6 * bytes &&
+                bare.data().media->at(1).patches == bare.data().media->at(12).patches,
+            "media that come again in a prompt");
+    // A still image takes the bytes it is kept in, one frame's.
+    require(!refusal(assets({.max_context = 4096, .vision = true, .media_cache_bytes = 0, .media_live_bytes = image.patches->size()}), alone),
+            "an image that fills the limit");
 }
 
 std::string atem(std::string_view name, std::string_view lines) {
@@ -839,14 +861,16 @@ void argument_types(const muse::Frontend& f) {
     const auto prepared = f.prepare(asked("Go", {
         R"({"type":"function","function":{"name":"set","parameters":{"type":"object","$defs":{"id":{"type":"string"}},"properties":{)"
         R"("plain":{"type":"string"},"nullable":{"type":["string","null"]},"unit":{"enum":["1","2"]},"either":{"anyOf":[{"type":"string"},{"type":"null"}]},)"
-        R"("named":{"$ref":"#/$defs/id"},"count":{"type":"integer"},"flag":{"type":"boolean"},"loose":{}}}}})"}));
-    const auto value = [&](std::string_view name, std::string_view body) {
+        R"("named":{"$ref":"#/$defs/id"},"count":{"type":"integer"},"flag":{"type":"boolean"},"loose":{},)"
+        R"("zip":{"type":["string","integer"],"maxLength":5},"code":{"type":["string","integer"],"pattern":"^[0-9]+$"}}}}})"}));
+    const auto text = [&](std::string_view name, std::string_view body) {
         auto session   = f.make_output_session(prepared, {}, {}, {}, {}, kFree);
         const auto got = walk(f, session, atem("set", "<atem:parameter name=\"" + std::string(name) + "\">" + std::string(body) +
                                                           "</atem:parameter>\n") + "<|eot|>");
         require(got.calls.size() == 1, "the call was not read");
-        return Json::parse(got.calls[0].arguments_json).at(std::string(name));
+        return got.calls[0].arguments_json;
     };
+    const auto value = [&](std::string_view name, std::string_view body) { return Json::parse(text(name, body)).at(std::string(name)); };
     for (const char* name : {"plain", "nullable", "either", "named"}) {
         for (const char* body : {"007", "true", R"({"a": 1})", "[1]"}) {
             require(value(name, body) == Json(body), std::string(name) + ": a string that looks like JSON changed its type");
@@ -856,6 +880,158 @@ void argument_types(const muse::Frontend& f) {
     require(value("plain", "null") == Json("null") && value("nullable", "null").is_null() && value("either", "null").is_null(), "null");
     require(value("count", "3") == Json(3) && value("flag", "true") == Json(true), "a number or a boolean became text");
     require(value("loose", "3") == Json(3) && value("other", "[1]") == Json::array({1}), "an untyped argument takes JSON");
+    require(value("zip", "12345") == Json("12345") && value("code", "7") == Json("7"), "a string that its limits allow became a number");
+    require(value("zip", "123456") == Json(123456), "a number too long for the strings beside it stayed text");
+    // JSON is published as it was written: a parser would round these numbers.
+    for (const char* body : {"18446744073709551617", "3.14159265358979323846", "1.50", "[123456789012345678901, {\"a\": 1e300}]"}) {
+        for (const char* name : {"count", "loose", "other"}) {
+            const std::string got = text(name, " " + std::string(body) + "\n");
+            require(got == "{\"" + std::string(name) + "\":" + body + "}", "a number lost its digits: " + got);
+        }
+    }
+    // Nor is a number no double holds, a short commit hash among them: a client would read infinity, and the history could not be read.
+    for (const char* body : {"1,\"b\":2", "1}", "01", "\"1\"", "[1", "1 2", "", " ", "12e4567", "[1e400]"}) {
+        require(text("loose", body) == "{\"loose\":" + Json(body).dump() + "}", std::string("text that is no JSON value: ") + body);
+    }
+}
+
+// A tool whose root is a union of object variants (a zod or Pydantic discriminated union) declares its parameters there.
+void variant_types(const muse::Frontend& f) {
+    const auto prepared = f.prepare(asked("Go", {
+        R"({"type":"function","function":{"name":"set","parameters":{"type":"object","$defs":{"b":{"properties":{"kind":{"const":"b"},)"
+        R"("name":{"type":["string","null"]},"size":{"type":"integer"}}}},"properties":{"id":{"type":"string"}},)"
+        R"("anyOf":[{"properties":{"kind":{"const":"a"},"name":{"type":"string"},"free":{}}},{"$ref":"#/$defs/b"}]}}})",
+        R"({"type":"function","function":{"name":"odd","parameters":{"type":"object","oneOf":[{"properties":{"name":{"type":"string"}}},{"$ref":"https://x/y"}]}}})"}));
+    const auto text = [&](std::string_view tool, std::string_view name, std::string_view body) {
+        auto session   = f.make_output_session(prepared, {}, {}, {}, {}, kFree);
+        const auto got = walk(f, session, atem(tool, "<atem:parameter name=\"" + std::string(name) + "\">" + std::string(body) + "</atem:parameter>\n") + "<|eot|>");
+        require(got.calls.size() == 1, "the call was not read");
+        return got.calls[0].arguments_json;
+    };
+    require(text("set", "name", "2026") == R"({"name":"2026"})" && text("set", "name", "true") == R"({"name":"true"})" && text("set", "kind", "1") == R"({"kind":"1"})" &&
+                text("set", "id", "7") == R"({"id":"7"})", "a string that only a union's variants declare changed its type");
+    require(text("set", "name", "null") == R"({"name":null})" && text("set", "size", "3") == R"({"size":3})", "a variant's null or number became text");
+    require(text("set", "free", "3") == R"({"free":3})" && text("odd", "name", "3") == R"({"name":3})", "a variant that leaves a type open takes JSON");
+}
+
+// A constrained call names each parameter once: the reader takes one that repeats a name for text, so no mask may let the model write it.
+void repeated_names(const muse::Frontend& f) {
+    const auto prepared = f.prepare(asked("Go", {R"({"type":"function","function":{"name":"set","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}})"}));
+    const auto line = [](std::string_view name, std::string_view value) {
+        return "<atem:parameter name=\"" + std::string(name) + "\">" + std::string(value) + "</atem:parameter>\n";
+    };
+    const auto taken = [&](const std::string& turn) {
+        auto session = f.make_output_session(prepared, {}, {});
+        return walk(f, session, turn + "<|eot|>");
+    };
+    for (const std::string& lines : {line("city", "a") + line("city", "b"), line("x", "1") + line("city", "a") + line("y", "") + line("x", "2"),
+                                    line("city", "<atem:parameter name=\"day\">") + line("day", "1") + line("city", "b")}) {
+        require(!taken(atem("set", lines)).legal, "a second value for a name was legal: " + lines);
+    }
+    // Other names stay legal, also one that a given name begins or that begins it; so do a name in another call, and a tag in a text.
+    const auto others = taken(atem("set", line("city", "a") + line("cit", "b") + line("city_id", "c") + line("City", "d")));
+    require(others.legal && others.calls.size() == 1 && others.calls[0].arguments_json == R"({"city":"a","cit":"b","city_id":"c","City":"d"})", "names like a given one");
+    const auto twice = taken(atem("set", line("city", "a")) + "<|eom|><|start|>assistant" + atem("set", line("city", "b")));
+    require(twice.legal && twice.calls.size() == 2, "a name in a second call");
+    const auto quoted = taken(" to=self<|message|>" + line("city", "a") + line("city", "b") + "<|eom|><|start|>assistant" +
+                              atem("set", line("text", "<atem:parameter name=\"city\">") + line("city", "a")));
+    require(quoted.legal && quoted.calls.size() == 1, "tags in a reasoning and in a value");
+
+    // A round's masks read ahead over its drafts and leave the call where it was.
+    auto session   = f.make_output_session(prepared, {}, {});
+    const auto ids = generated(f, atem("set", line("city", "a") + line("city", "b")));
+    const auto n   = std::min<std::size_t>(ids.size() - 1, 63), words = std::size_t{(202048 + 31) / 32};
+    std::vector<std::uint32_t> masks(words * (n + 1));
+    const auto refused = [&] { // the first token that its position's mask leaves out
+        (void)session.grammar_masks(std::span(ids).first(n), masks, {});
+        std::size_t at = 0;
+        while (at <= n && (masks[at * words + static_cast<std::size_t>(ids[at]) / 32] >> (ids[at] % 32) & 1U) != 0) { ++at; }
+        return at;
+    };
+    const std::size_t at = refused();
+    require(at <= n && refused() == at, "the masks of a round's drafts");
+    const auto names = [&](std::size_t tokens) { // how many whole names the first tokens hold
+        const std::string text = f.detokenize_bytes(std::span(ids).first(tokens));
+        const std::size_t one  = text.find("city\"");
+        return one == text.npos ? 0 : text.find("city\"", one + 1) == text.npos ? 1 : 2;
+    };
+    require(names(at) == 1 && names(at + 1) == 2, "the masks refuse another token than the one that repeats the name");
+}
+
+// What a strict tool returns is what its schema admits, also where a parameter mixes strings with another type.
+void strict_unions(const muse::Frontend& f) {
+    const auto tool = [](const std::string& properties) {
+        return R"({"type":"function","function":{"name":"set","strict":true,"parameters":{"type":"object","properties":{)" + properties +
+               R"(},"additionalProperties":false}}})";
+    };
+    const auto prepared = f.prepare(asked("Go", {tool(
+        R"("width":{"anyOf":[{"type":"string","enum":["auto","7"]},{"type":"integer"}]},"level":{"enum":["off",5,null]},"any":{"type":["string","integer"]},)"
+        R"("short":{"anyOf":[{"type":"string","minLength":1},{"type":"boolean"}]})")}));
+    const auto text = [&](std::string_view name, std::string_view body) {
+        auto session   = f.make_output_session(prepared, {}, {});
+        const auto got = walk(f, session, atem("set", "<atem:parameter name=\"" + std::string(name) + "\">" + std::string(body) + "</atem:parameter>\n") + "<|eot|>");
+        require(got.legal && got.calls.size() == 1, std::string(name) + ": the strict call was not taken");
+        return got.calls[0].arguments_json;
+    };
+    require(text("width", "5") == R"({"width":5})" && text("level", "5") == R"({"level":5})" && text("level", "null") == R"({"level":null})",
+            "a strict value came back as a string that its enum does not have");
+    require(text("width", "auto") == R"({"width":"auto"})" && text("width", "7") == R"({"width":"7"})" && text("level", "off") == R"({"level":"off"})",
+            "a listed string changed its type");
+    require(text("any", "5") == R"({"any":"5"})" && text("short", "true") == R"({"short":"true"})", "text that the string's schema takes is a string");
+    // Where a pattern or a length limits the strings, text that is a value of the other type is one.
+    const auto limited = f.prepare(asked("Go", {tool(
+        R"("id":{"anyOf":[{"type":"string","pattern":"^a[0-9]*$"},{"type":"integer"}]},"tags":{"anyOf":[{"type":"string","maxLength":5},{"type":"array","items":{"type":"integer"}}]},)"
+        R"("month":{"anyOf":[{"type":"string","maxLength":3},{"type":"integer","minimum":1,"maximum":12}]},)"
+        R"("code":{"$ref":"#/properties/a%3Cb%3E"},"a<b>":{"type":"string"})")}));
+    const auto one = [&](std::string_view name, std::string_view body) {
+        auto session   = f.make_output_session(limited, {}, {});
+        const auto got = walk(f, session, atem("set", "<atem:parameter name=\"" + std::string(name) + "\">" + std::string(body) + "</atem:parameter>\n") + "<|eot|>");
+        require(got.legal && got.calls.size() == 1, std::string(name) + ": the strict call was not taken");
+        return got.calls[0].arguments_json;
+    };
+    require(one("id", "a7") == R"({"id":"a7"})" && one("id", "7") == R"({"id":7})" && one("tags", "[1, 2]") == R"({"tags":[1, 2]})" &&
+                one("tags", "true") == R"({"tags":"true"})" && one("month", "40") == R"({"month":"40"})",
+            "a value beside limited strings came back as another type");
+    require(one("code", "7") == R"({"code":"7"})", "a string behind an encoded reference became a number");
+}
+
+// A strict tool's whole schema is held, whatever its preparation has to reduce: numeric bounds, a oneOf, assertions that meet, references,
+// also where the parameters themselves lie behind one. A schema that cannot be held is refused.
+void strict_schemas(const muse::Frontend& f) {
+    const std::string held =
+        R"({"type":"object","properties":{"size":{"type":"integer","minimum":1,"maximum":12},"mode":{"oneOf":[{"const":"fast"},{"type":"integer","minimum":100}]},)"
+        R"("name":{"allOf":[{"type":"string","minLength":2},{"type":"string","maxLength":3}]},"unit":{"$ref":"#/$defs/unit","enum":["c"]}},)"
+        R"("required":["size"],"additionalProperties":false,"$defs":{"unit":{"type":"string"}}})";
+    const std::string behind =
+        R"({"$ref":"#/$defs/set","$defs":{"set":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}}})";
+    const auto line = [](std::string_view name, std::string_view value) {
+        return "<atem:parameter name=\"" + std::string(name) + "\">" + std::string(value) + "</atem:parameter>\n";
+    };
+    const auto called = [&](const std::string& parameters, const std::string& lines) { // the call's arguments, or what became of it
+        const auto prepared = f.prepare(asked("Go", {R"({"type":"function","function":{"name":"set","strict":true,"parameters":)" + parameters + "}}"}));
+        try {
+            auto session   = f.make_output_session(prepared, {}, {});
+            const auto got = walk(f, session, atem("set", lines) + "<|eot|>");
+            return !got.legal ? std::string("illegal") : got.calls.size() == 1 ? got.calls[0].arguments_json : std::string("no call");
+        } catch (const RequestError& error) {
+            return std::string(error.kind() == RequestErrorKind::UnsupportedJsonSchema ? "unsupported: " : "refused: ") + error.what();
+        }
+    };
+    const auto is = [&](const std::string& parameters, const std::string& lines, std::string_view expected) {
+        const std::string got = called(parameters, lines);
+        require(got.starts_with(expected), lines + "gave " + got);
+    };
+    is(held, line("size", "12") + line("mode", "150") + line("name", "ab") + line("unit", "c"), R"({"size":12,"mode":150,"name":"ab","unit":"c"})");
+    is(held, line("size", "1") + line("mode", "fast"), R"({"size":1,"mode":"fast"})");
+    for (const std::string& bad : {line("size", "13"), line("size", "0"), line("size", "1") + line("mode", "99"), line("size", "1") + line("mode", "slow"),
+                                   line("size", "1") + line("name", "a"), line("size", "1") + line("name", "abcd"), line("size", "1") + line("unit", "d"),
+                                   line("mode", "fast")}) {
+        is(held, bad, "illegal");
+    }
+    is(behind, line("id", "7"), R"({"id":"7"})"); // a string, though it looks like a number
+    is(behind, "", "illegal");
+    is(R"({"anyOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"b":{"type":"string"}}}]})", line("a", "x"), "refused");
+    is(R"({"type":"object","properties":{"a":{"type":"integer","multipleOf":2}}})", line("a", "2"), "unsupported");
 }
 
 // --tolerant-tool-calls: what a badly framed call means, and what stays text all the same. Strict, each of them is text.
@@ -870,6 +1046,7 @@ void tolerant_calls(const muse::Frontend& f) {
     const std::string open = "<atem:function_calls>\n<atem:invoke name=\"set\">\n", close = "</atem:invoke>\n</atem:function_calls>";
     const std::string city = "<atem:parameter name=\"city\">Paris</atem:parameter>\n", days = "<atem:parameter name=\"days\">3</atem:parameter>\n";
     const std::string both = R"(set{"city":"Paris","days":3};)";
+    const std::string noted = "<atem:invoke name=\"note\">\n<atem:parameter name=\"text\">x</atem:parameter>\n</atem:invoke>";
     struct Case {
         std::string_view name;
         std::string body, calls; // no calls: text
@@ -888,6 +1065,9 @@ void tolerant_calls(const muse::Frontend& f) {
         {"the tag names the tool", "<atem:function_calls><atem:invoke name=\"note\">" + close, "note{};", Reason::None, "nota"},
         {"the header names the tool", "<atem:function_calls><atem:invoke name=\"sett\">" + city + close, R"(set{"city":"Paris"};)"},
         {"an undeclared tool", "<atem:function_calls><atem:invoke name=\"other\">" + close, "other{};", Reason::None, "other"},
+        {"a namespace before a declared tool", open + city + days + close, both, Reason::None, "functions.set"},
+        {"a namespace in the tag too", "<atem:function_calls>\n<atem:invoke name=\"functions.set\">\n" + city + days + close, both, Reason::None, "functions.set"},
+        {"a namespace of no declared tool", "<atem:function_calls><atem:invoke name=\"functions.other\">" + close, "", Reason::InvalidToolName, "functions.other"},
         {"every closing tag skipped", open + "<atem:parameter name=\"city\">Paris\n<atem:parameter name=\"days\">3\n" + close, both},
         {"the last closing tag skipped", open + days + "<atem:parameter name=\"city\">Paris\n" + close, R"(set{"days":3,"city":"Paris"};)"},
         {"text after it", open + city + close + "\nDone.", R"(set{"city":"Paris"};)", Reason::TruncatedTail},
@@ -895,6 +1075,10 @@ void tolerant_calls(const muse::Frontend& f) {
         // A whole call is read as it stands, also where a value quotes the format.
         {"a quoted parameter", open + "<atem:parameter name=\"city\">see\n<atem:parameter name=\"days\">3</atem:parameter>\n" + close,
          R"(set{"city":"see\n<atem:parameter name=\"days\">3"};)"},
+        // A value that quotes a whole call and goes on: neither the call nor half the value may run.
+        {"a quoted call", open + "<atem:parameter name=\"city\">see\n<atem:function_calls>\n" + noted + "\n</atem:function_calls>\nand more</atem:parameter>\n" + close,
+         "", Reason::TruncatedTail},
+        {"a quoted invocation", open + "<atem:parameter name=\"city\">see " + noted + " and more</atem:parameter>\n" + close, "", Reason::TruncatedTail},
         {"ended inside a value", open + "<atem:parameter name=\"city\">Par", "", Reason::TruncatedTail},
         {"ended after a value", open + city, "", Reason::TruncatedTail},
         {"a repeated parameter", open + city + city + close, "", Reason::MalformedStructure},
@@ -1082,6 +1266,31 @@ void loaded_tools(const muse::Frontend& f) {
     require(got.legal && got.calls.size() == 1, "a loaded tool cannot be called");
 }
 
+// preserve_thinking false leaves out the reasoning of the turns that are over, not that of a turn still in its tool loop.
+void closed_reasoning(const muse::Frontend& f) {
+    auto input = asked("Find it", {R"({"type":"function","function":{"name":"search","parameters":{"type":"object"}}})"});
+    const auto step = [&](const std::string& id, const std::string& reasoning) {
+        input.messages.push_back({.role = ChatRole::Assistant, .reasoning_content = reasoning, .tool_calls = {{id, "search", "{}"}}});
+        input.messages.push_back({.role = ChatRole::Tool, .parts = {{.text = "Found."}}, .tool_call_id = id});
+    };
+    const auto shown = [&](std::optional<bool> preserve) { // which of the reasonings the prompt holds
+        input.options.preserve_thinking = preserve;
+        const std::string text          = f.render(input).text;
+        std::string out;
+        for (const char* one : {"alpha", "beta", "gamma"}) { out += text.find(one) != text.npos ? one[0] : '-'; }
+        return out;
+    };
+    step("c1", "alpha");
+    step("c2", "beta");
+    require(shown(false) == "ab-" && shown(true) == "ab-" && shown({}) == "ab-", "the running turn lost its reasoning");
+    input.messages.push_back({.role = ChatRole::Developer, .parts = {{.text = "Be quick."}}});
+    require(shown(false) == "ab-", "an instruction ended the turn");
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "And then?"}}});
+    require(shown(false) == "---" && shown(true) == "ab-" && shown({}) == "ab-", "the reasoning of a turn that is over");
+    step("c3", "gamma");
+    require(shown(false) == "--g" && shown(true) == "abg", "the next turn's reasoning");
+}
+
 // The idle prefill's history (PromptContinuationMode::NextTurnHistory) is the beginning of the next request's prompt, up to that
 // turn's opener. What the model wrote begins that prompt too when the client sends all of it back.
 void next_turns(const muse::Frontend& f) {
@@ -1096,8 +1305,11 @@ void next_turns(const muse::Frontend& f) {
         {"a reasoned answer", "6 times 7", "Forty-two.", {}, " to=self<|message|>6 times 7<|eom|><|start|>assistant to=user<|message|>Forty-two.<|eot|>"},
         {"a call", "Look first", "", {{"c1", "search", R"({"q":"x"})"}}, " to=self<|message|>Look first<|eom|><|start|>assistant" + atem("search", one) + "<|eot|>"},
         {"two calls after a remark", "", "Looking.", {{"c1", "search", R"({"q":"x"})"}, {"c2", "search", R"({"q":"y"})"}}, ""}};
-    for (const Turn& turn : turns) {
+    for (std::size_t at = 0; at < 2 * turns.size(); ++at) {
+        const Turn& turn = turns[at % turns.size()];
+        const bool drops = at >= turns.size(); // the reasoning of the turns that are over
         auto input       = asked("What is it?", {R"({"type":"function","function":{"name":"search","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}})"});
+        if (drops) { input.options.preserve_thinking = false; }
         const auto first = f.prepare(input);
         ChatMessage reply{.role = ChatRole::Assistant};
         if (!turn.text.empty()) { reply.parts.push_back({.text = turn.text}); }
@@ -1114,11 +1326,73 @@ void next_turns(const muse::Frontend& f) {
         require(ids.size() < all.size() && std::equal(ids.begin(), ids.end(), all.begin()), turn.name + ": the history is not where the next prompt begins");
         require(ids.size() > first.token_ids().size() && ids.back() == muse::kEndTurn && all[ids.size()] == muse::kMessageStart,
                 turn.name + ": the history does not end where the next turn begins");
-        if (turn.written.empty()) { continue; }
+        if (turn.written.empty() || (drops && turn.calls.empty() && !turn.reasoning.empty())) { continue; }
         std::vector<TokenId> decoded(first.token_ids().begin(), first.token_ids().end());
         for (const TokenId id : generated(f, turn.written)) { decoded.push_back(id); }
         require(std::ranges::equal(decoded, ids), turn.name + ": the next prompt does not repeat what the model wrote");
     }
+}
+
+// Histories the APIs accept whose calls and results do not pair one to one: each prompt is the one of its paired form.
+void unpaired_histories(const muse::Frontend& f) {
+    const auto say = [](ChatRole role, std::string text) { return ChatMessage{.role = role, .parts = {{.text = std::move(text)}}}; };
+    const auto calls = [](std::vector<ToolCall> list) { return ChatMessage{.role = ChatRole::Assistant, .tool_calls = std::move(list)}; };
+    const auto result = [&](std::string id, std::string text) {
+        ChatMessage out  = say(ChatRole::Tool, std::move(text));
+        out.tool_call_id = std::move(id);
+        return out;
+    };
+    std::string wrong;
+    const auto expect = [&](bool good, std::string_view what) { wrong += good ? "" : (wrong.empty() ? "" : ", ") + std::string(what); };
+    const auto shown  = [&](std::vector<ChatMessage> messages) {
+        PromptInput input;
+        input.messages = std::move(messages);
+        try {
+            const std::string text = f.render(input).text;
+            require(!f.prepare(input).token_ids().empty(), "a rendered history was not prepared");
+            return text.substr(text.find("<|eot|>") + std::string_view("<|eot|>").size()); // without the template's system turn
+        } catch (const std::invalid_argument& error) {
+            std::cerr << error.what() << '\n';
+            return std::string("refused");
+        }
+    };
+    const auto same = [&](std::vector<ChatMessage> given, std::vector<ChatMessage> paired, std::string_view what) {
+        const std::string text = shown(std::move(given));
+        expect(text != "refused" && text == shown(std::move(paired)), what);
+    };
+    const ChatMessage ask = say(ChatRole::User, "q"), next = say(ChatRole::User, "again"), answer = say(ChatRole::Assistant, "A.");
+    const std::string turn = "<|start|>user<|message|>again<|eot|><|start|>assistant";
+    const auto frame = [](std::string name, std::string text) {
+        return "<|start|>tool " + name + "<|message|><tool_output name=\"" + name + "\">\n" + text + "\n</tool_output><|eot|>";
+    };
+
+    // A trimmed conversation: the template names a result whose call is gone by its id.
+    expect(shown({result("c7", "sunny"), next}) == frame("c7", "sunny") + turn, "begins with a result");
+    expect(shown({say(ChatRole::System, "Be brief."), result("c7", "sunny"), result("", "rain"), next}) ==
+               frame("c7", "sunny") + frame("tool", "rain") + turn, "begins with a system message and results");
+
+    // The legacy function calls have no id.
+    same({ask, calls({{"", "look", R"({"q":"x"})"}}), result("", "one"), calls({{"", "find", R"({"q":"y"})"}}), result("", "two"), answer, next},
+         {ask, calls({{"a", "look", R"({"q":"x"})"}}), result("a", "one"), calls({{"b", "find", R"({"q":"y"})"}}), result("b", "two"), answer, next},
+         "legacy function calls");
+    same({ask, calls({{"", "look", "{}"}, {"b", "find", "{}"}}), result("b", "two"), result("", "one"), next},
+         {ask, calls({{"a", "look", "{}"}, {"b", "find", "{}"}}), result("a", "one"), result("b", "two"), next}, "a call without an id beside one with");
+
+    same({ask, calls({{"a", "look", ""}}), result("a", "one")}, {ask, calls({{"a", "look", "{}"}}), result("a", "one")}, "empty arguments");
+    same({ask, calls({{"a", "look", "{}"}}), result("a", "one"), calls({{"a", "find", "{}"}}), result("a", "two"), next},
+         {ask, calls({{"a", "look", "{}"}}), result("a", "one"), calls({{"b", "find", "{}"}}), result("b", "two"), next}, "an id used again in a later turn");
+
+    // The template needs no result for a call, and a new reply may follow a finished one.
+    const ChatMessage both = calls({{"a", "look", "{}"}, {"b", "find", "{}"}});
+    const std::string head = shown({ask, both}).substr(0, shown({ask, both}).rfind("<|start|>assistant"));
+    expect(shown({ask, both, result("a", "one"), next}) == head + frame("look", "one") + turn, "two calls and one result");
+    expect(shown({ask, both, next}) == head + turn, "calls without a result");
+    expect(shown({ask, answer}).ends_with("<|start|>assistant to=user<|message|>A.<|eot|><|start|>assistant"), "ends with a reply");
+
+    // What names no call of its turn is refused.
+    expect(shown({ask, result("a", "one")}) == "refused" && shown({ask, both, result("c", "one")}) == "refused" &&
+               shown({ask, both, result("a", "one"), result("a", "two")}) == "refused", "a result of no call was accepted");
+    require(wrong.empty(), "a history: " + wrong);
 }
 
 // The efforts the model lacks run as the nearest it has, and null members of a tool are absent ones.
@@ -1161,6 +1435,8 @@ void open_names(const muse::Frontend& f) {
     require(legal(open, {.mode = ToolChoiceMode::Required}, turn("Bash", any)), "a required call to an undeclared tool");
     require(!legal(open, {.allowed_names = std::vector<std::string>{"mcp__a__b"}}, turn("Bash", any)), "a named choice called another tool");
     require(!legal(open, {.mode = ToolChoiceMode::None}, turn("Bash", any)), "tool choice none called");
+    // A name the API does not take back would end the conversation.
+    require(legal(open, kFree, turn("other", any)) && !legal(open, kFree, turn("functions.other", any)), "a call that cannot be sent back");
     const auto json = OutputConstraint::json_object();
     require(legal(closed, kFree, turn("mcp__a__b", good), json) && legal(open, kFree, turn("Bash", any), json), "a JSON answer took the calls away");
 }
@@ -1201,12 +1477,15 @@ int main() {
         replaced_template_and_archive(root);
         shared_beginnings(root);
         const std::pair<const char*, std::function<void()>> behaviours[] = {
-            {"argument types", [&] { argument_types(f); }}, {"broken UTF-8", [&] { broken_utf8(f); }},
+            {"argument types", [&] { argument_types(f); }}, {"variant types", [&] { variant_types(f); }}, {"broken UTF-8", [&] { broken_utf8(f); }},
+            {"strict unions", [&] { strict_unions(f); }},   {"strict schemas", [&] { strict_schemas(f); }}, {"repeated names", [&] { repeated_names(f); }},
             {"tolerant calls", [&] { tolerant_calls(f); }},
             {"ignored end", [&] { ignored_end(f); }},       {"budget rounds", [&] { budget_rounds(root); }},
             {"loaded tools", [&] { loaded_tools(f); }},     {"lenient options", [&] { lenient_options(f); }},
             {"open names", [&] { open_names(f); }},         {"preparation control", [&] { preparation_control(f); }},
-            {"withdrawn tools", [&] { withdrawn_tools(f); }}, {"next turns", [&] { next_turns(f); }}};
+            {"withdrawn tools", [&] { withdrawn_tools(f); }}, {"next turns", [&] { next_turns(f); }},
+            {"closed reasoning", [&] { closed_reasoning(f); }},
+            {"unpaired histories", [&] { unpaired_histories(f); }}};
         std::string failed; // each on its own, so one failure does not hide the rest
         for (const auto& [name, run] : behaviours) {
             try {

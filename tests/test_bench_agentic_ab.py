@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -109,7 +110,7 @@ def test_a_stream_the_client_lost_is_not_a_measured_request(tmp_path):  # DR-993
     make_arm(tmp_path, "treatment", [client_row(1), client_row(2, status="error")],
              [done_event(1), done_event(2)])
     arm = analyze.load_arm(str(tmp_path), "treatment")
-    m = analyze.metrics(arm, set())
+    m = analyze.metrics(arm, set(), set())
     assert m["n"] == 1 and m["n_failed"] == 1
 
 
@@ -156,6 +157,87 @@ def test_cold_prefill_must_be_alone_until_its_first_token():  # DR-588
     contaminated = {"requests": [request(1, 10.0, 13.0, 14.0), request(2, 10.5, 16.0, 17.0)]}
     assert analyze.matched_cold_seeds({"a": alone}, ["a"]) == {1}
     assert analyze.matched_cold_seeds({"a": contaminated}, ["a"]) == set()
+
+
+def interval_rows(n, hit=lambda i: 0):
+    return [{"t_send": i + 1.0, "cls": "loop", "ttft": 1.0, "hit": hit(i), "computed": 1000, "prompt": 1000}
+            for i in range(n)]
+
+
+@pytest.mark.parametrize("n", [41, 50, 51, 101])
+def test_identical_requests_give_intervals_of_zero_width(n):
+    intervals = analyze.request_intervals(interval_rows(n))
+    assert intervals["computed_tokens"] == (1000 * n, 1000 * n)
+    assert intervals["cont_full_prefill_main"] == (n, n)
+    assert intervals["ttft_mean"] == (1.0, 1.0) and intervals["hit_rate"] == (0.0, 0.0)
+
+
+@pytest.mark.parametrize("n", [49, 50, 51])
+def test_clustered_requests_are_resampled_at_the_observed_count(n):
+    # Cached requests in one stretch: the counts move with the draws but stay within the requests there are.
+    intervals = analyze.request_intervals(interval_rows(n, hit=lambda i: 1000 if i < 20 else 0))
+    lo, hi = intervals["cont_full_prefill_main"]
+    assert 0 <= lo < n - 20 < hi <= n
+    assert intervals["computed_tokens"] == (1000 * n, 1000 * n)    # a fixed total over exactly n requests
+
+
+def test_too_few_blocks_of_requests_give_no_interval():
+    assert analyze.request_intervals(interval_rows(40)) == {}
+    assert analyze.request_intervals(interval_rows(41))
+
+
+def cold_run(run_dir: Path, sizes):
+    """A run of one isolated no-hit request per column of `sizes` (arm -> prompt sizes), TTFT 8 s then 1 s."""
+    cfg = {"model": "m.infernix", "max_context": 100000, "bat_max_context": 100000, "scale": 1.0, "corpus_commit": "c",
+           "seed": 1, "agent_max_tokens": 100, "control_exe": "old.exe", "treatment_exe": "new.exe"}
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    for arm, arm_sizes in sizes.items():
+        clients = [client_row(11 + i, arm=arm, cls="cold_resume", t_send=100.0 * i + 10, t_first=100.0 * i + 10 + ttft,
+                              t_done=100.0 * i + 30) for i, ttft in enumerate((8.0, 1.0))]
+        make_arm(run_dir, arm, clients, [done_event(11 + i, prompt_tokens=n, computed_prefill_tokens=n)
+                                         for i, n in enumerate(arm_sizes)])
+    analyze.main([str(run_dir)])
+    return json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("short", ["control", "treatment", "alt"])
+def test_the_32k_prefill_rate_covers_the_same_requests_in_every_arm(tmp_path, capsys, short):
+    sizes = {arm: (32767 if arm == short else 32768, 40000) for arm in ("control", "treatment", "alt")}
+    summary = cold_run(tmp_path / "run", sizes)
+    assert summary["cold_seeds"] == [11, 12] and summary["cold_big_seeds"] == [12]
+    for arm in sizes:
+        assert summary[arm]["n_cold_big"] == 1 and summary[arm]["cold_prefill_big"] == pytest.approx(40000.0)
+        assert summary[arm]["n_cold"] == 2                          # the broader row keeps both
+    assert "2 paired requests, 1 of them 32K+" in capsys.readouterr().out
+    report = (tmp_path / "run" / "report.md").read_text(encoding="utf-8")
+    assert "1 of them 32K+ in every arm" in report
+
+
+def test_no_common_32k_request_gives_no_rate(tmp_path):
+    summary = cold_run(tmp_path / "run", {"control": (40000, 8000), "treatment": (8000, 40000)})
+    for arm in ("control", "treatment"):
+        assert summary[arm]["n_cold_big"] == 0 and summary[arm]["cold_prefill_big"] is None
+
+
+def test_the_combined_report_counts_the_paired_requests(tmp_path, capsys):
+    sizes = {"control": (32768, 40000), "treatment": (32767, 40000)}
+    cold_run(tmp_path / "run", sizes)
+    analyze.main(["--aggregate", str(tmp_path), str(tmp_path / "run")])
+    report = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "| Paired no-hit requests | 32K+ of them |" in report and "Validity warnings" not in report
+    # A summary from before the arms shared one 32K+ set is named.
+    path = tmp_path / "run" / "summary.json"
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    del summary["cold_big_seeds"]
+    path.write_text(json.dumps(summary), encoding="utf-8")
+    analyze.main(["--aggregate", str(tmp_path), str(tmp_path / "run")])
+    assert "over each arm's own requests" in (tmp_path / "report.md").read_text(encoding="utf-8")
+
+
+def test_a_planned_abort_is_not_a_paired_prefill_request():
+    arm = {"requests": [request(1, 10.0, 13.0, 14.0, cls="aborted"), request(2, 20.0, 23.0, 24.0)]}
+    assert analyze.matched_cold_seeds({"a": arm}, ["a"]) == {2}
 
 
 def test_arms_that_sent_different_requests_are_flagged(tmp_path):  # DR-210
@@ -216,9 +298,102 @@ def test_the_combined_report_keeps_each_runs_validity_warnings(tmp_path, capsys)
     assert "does not record whether its arms sent the same requests" in (tmp_path / "report.md").read_text(encoding="utf-8")
 
 
+def arm_settings(**over):
+    """An arm.json as the runner writes it."""
+    meta = {"exe": "llama C:\\llama\\llama-server.exe", "flags": [["--ctx-size", None], ["1000", None]], "env": {},
+            "engine_config": None, "wall_seconds": 60.0}
+    meta.update(over)
+    return meta
+
+
+def seed_run(run_dir: Path, seed, control=None, treatment=None, config=(), build="b1"):
+    cfg = {"model": "m.infernix", "max_context": 100000, "bat_max_context": 100000, "scale": 1.0, "corpus_commit": "c",
+           "seed": seed, "agent_max_tokens": 100, "control_exe": "old.exe", "treatment_exe": "new.exe",
+           "expert_state_reset": "auto", **dict(config)}
+    run_dir.mkdir()
+    (run_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    for arm, meta in (("control", control or arm_settings()), ("treatment", treatment or arm_settings())):
+        make_arm(run_dir, arm, [client_row(seed, arm=arm)], [done_event(seed)],
+                 serve_log="build %s\n" % build if build else "ready\n")
+        (run_dir / arm / "arm.json").write_text(json.dumps(meta), encoding="utf-8")
+    analyze.main([str(run_dir)])
+    return str(run_dir)
+
+
+def combined(tmp_path, first=(), second=()):
+    dirs = [seed_run(tmp_path / "a", 1, **dict(first)), seed_run(tmp_path / "b", 2, **dict(second))]
+    analyze.main(["--aggregate", str(tmp_path), *dirs])
+    return (tmp_path / "report.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("changed, named", [
+    ({"control": arm_settings(flags=[["--ctx-size", None], ["2000", None]])}, "control flags"),
+    ({"treatment": arm_settings(env={"INFERNIX_TMP_X": "1"})}, "treatment environment"),
+    ({"control": arm_settings(engine_config={"engine": {"threads": 8}})}, "control engine configuration"),
+    ({"control": arm_settings(exe="llama D:\\other\\llama-server.exe")}, "control executable"),
+    ({"build": "b2"}, "treatment build"),
+    ({"config": {"expert_state_reset": "off"}}, "expert_state_reset"),
+])
+def test_runs_with_other_engine_settings_are_not_pooled(tmp_path, changed, named):
+    with pytest.raises(SystemExit, match=named):
+        combined(tmp_path, second=changed)
+
+
+def test_log_locations_do_not_make_two_comparisons(tmp_path):
+    def settings(run):
+        return arm_settings(
+            flags=[["--log-file", None], ["C:\\%s\\llama.txt" % run, None], ["--route-trace", "C:\\%s\\t" % run],
+                   ["--log=C:\\%s\\x" % run, None], ["--ctx-size", None], ["1000", None], ["engine.log_dir", run]],
+            engine_config={"log": "C:\\%s\\engine.log" % run, "args": ["--log-file", "C:\\%s\\y" % run, "--fast"]})
+
+    report = combined(tmp_path, {"control": settings("a")}, {"control": settings("b")})
+    assert "Validity warnings" not in report and "not recorded" not in report
+    assert analyze.arm_identity(str(tmp_path / "a"), "control")["flags"] == [["--ctx-size", None], ["1000", None]]
+    assert analyze.arm_identity(str(tmp_path / "a"), "control")["engine_config"] == {"args": ["--fast"]}
+
+
+def test_missing_identity_is_noted_and_older_runs_still_pool(tmp_path):
+    old = arm_settings()
+    del old["engine_config"]
+    dirs = [seed_run(tmp_path / "a", 1, config={"control_kind": "basalt"}, control=old, build=None),
+            seed_run(tmp_path / "b", 2, config={"control_kind": "basalt"})]
+    (tmp_path / "b" / "treatment" / "arm.json").unlink()
+    for run in ("a", "b"):                                     # summaries from before they carried the identity
+        path = tmp_path / run / "summary.json"
+        summary = json.loads(path.read_text(encoding="utf-8"))
+        del summary["identity"]
+        path.write_text(json.dumps(summary), encoding="utf-8")
+    analyze.main(["--aggregate", str(tmp_path), *dirs])
+    report = (tmp_path / "report.md").read_text(encoding="utf-8")
+    note = next(line for line in report.splitlines() if line.startswith("**Not recorded"))
+    assert "seed 1 control: engine configuration, build" in note
+    assert "seed 2 treatment: executable, flags, environment" in note
+    assert "Validity warnings" not in report
+
+
 # ---------------------------------------------------------------------------------------
 # runner.py: parsing and bookkeeping
 # ---------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("kind, name, content", [
+    ("basalt", "BASALT_CONFIG", {"server": {"host": "h", "port": 1}, "engine": {"threads": 4}, "cache": {"gib": 8}}),
+    ("strata", "STRATA_CONFIG", {"args": ["--threads", "4"], "model": "m.gguf"}),
+])
+def test_an_external_arm_records_its_configuration_contents(tmp_path, monkeypatch, kind, name, content):
+    config = tmp_path / "engine.json"
+    config.write_text(json.dumps(content), encoding="utf-8")
+    monkeypatch.setattr(runner, "CONTROL_KIND", kind)
+    monkeypatch.setattr(runner, name, str(config))
+    monkeypatch.setattr(runner, "STRATA_EXTRA_ARGS", [])
+    monkeypatch.setattr(runner, "STRATA_DIR", str(tmp_path))
+    monkeypatch.setattr(runner, "STRATA_PYTHON", "python.exe")
+    monkeypatch.setattr(runner, "BASALT_EXE", str(tmp_path / "bin" / "basalt.exe"))
+    serve = runner.ExternalServe(str(tmp_path))
+    serve.command()
+    recorded = serve.engine_config
+    for key in content:
+        if key != "server":                                    # the runner sets its own host and port there
+            assert recorded[key] == content[key]
 
 def test_split_args_keeps_quoted_paths_whole():  # DR-254
     assert runner.split_args('--a --model "D:\\Model Library\\x.infernix" --name="a b" --n=3') == [
@@ -228,6 +403,20 @@ def test_split_args_keeps_quoted_paths_whole():  # DR-254
 def test_extra_flags_keep_quoted_values_whole(monkeypatch):  # DR-254
     monkeypatch.setenv("AB_X", '--lora="C:\\Model Library\\adapter" --switch --n=3')
     assert runner._extra_flags("AB_X") == [("--lora", "C:\\Model Library\\adapter"), ("--switch", None), ("--n", "3")]
+
+
+def test_extra_flags_that_repeat_add_up_and_the_others_replace():
+    treatment = runner.apply_extras([("--no-fast-path", "A"), ("--draft-tokens", "3")],
+                                    [("--no-fast-path", "B"), ("--no-fast-path", "C"), ("--fast-path", "D"),
+                                     ("--draft-tokens", "7"), ("--vision", None)])
+    assert treatment == [("--no-fast-path", "A"), ("--no-fast-path", "B"), ("--no-fast-path", "C"), ("--fast-path", "D"),
+                         ("--draft-tokens", "7"), ("--vision", None)]
+    # The alternative arm adds to the treatment's; a value already there is not given twice (some models refuse that).
+    alt = runner.apply_extras(treatment, [("--fast-path", "E"), ("--no-fast-path", "B"), ("--vision", None)])
+    assert alt == treatment + [("--fast-path", "E")]
+    # The server's own table of the options that repeat.
+    table = (ROOT / "src" / "serve" / "serve_options.cpp").read_text(encoding="utf-8")
+    assert set(re.findall(r'ServeOptionArity\{"([^"]+)", true, true\}', table)) == set(runner.REPEATABLE_FLAGS)
 
 
 def test_launch_script_with_caret_continuations(tmp_path):  # DR-992

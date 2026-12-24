@@ -2,7 +2,8 @@
 // quote is an error and not a silent swallow of the lines after it (RX-569, RX-570), and a flag the server knows to take
 // a value takes the next argument whatever it looks like (DR-386). Run by `npm test` (scripts/test.mjs).
 import {
-  applyChanges, argsToText, dynamicLoraPair, getFlagString, makeTakesValue, quoteArg, setConditionalAdapter, setDrafter, setFlag, tokenize,
+  applyChanges, argsToText, dynamicLoraPair, getFlagString, makeTakesValue, quoteArg, rangeProblem, setConditionalAdapter, setExcluding, setFlag,
+  tokenize,
 } from "@/lib/args";
 
 export function run(): string[] {
@@ -24,16 +25,6 @@ export function run(): string[] {
   ]);
   const takesValue = makeTakesValue(optionArgs);
   {
-    // Another kind of drafter artifact takes another --spec (RX-1444).
-    const spine = setDrafter(["--lm-head-draft", "--draft-model", "d.infernix"], "s.infernix", true, takesValue);
-    check(same(spine, ["--draft-model", "s.infernix", "--spec", "dspine"]), `a DSpine2 drafter runs under --spec dspine: ${spine.join(" ")}`);
-    const flash = setDrafter(spine, "d.infernix", false, takesValue);
-    check(same(flash, ["--draft-model", "d.infernix", "--spec", "auto"]), `a DFlash2 companion ends --spec dspine: ${flash.join(" ")}`);
-    check(same(setDrafter(flash, "s.infernix", true, takesValue), spine), "and back");
-    check(same(setDrafter(spine, null, false, takesValue), ["--spec", "auto"]), "clearing it returns to Auto");
-    check(same(setDrafter(["--spec", "mtp"], null, false, takesValue), ["--spec", "mtp"]), "another --spec stays");
-  }
-  {
     const exact = { path: "exact", gated: true, fitted_models: ["id"] };
     const other = { path: "other", gated: true, fitted_models: ["other-id"] };
     const choose = (args: string[], matches: typeof exact[]) =>
@@ -51,6 +42,27 @@ export function run(): string[] {
     check(!ready.missing && ready.adapter === "my adapter" && ready.gate === "my gate", "a complete pair can be sized");
     check(!pair("--chat-template", "--dynamic-lora").missing, "a flag-like filename is not a conditional adapter");
   }
+
+  // Two options the server refuses together: setting one clears the other, unsetting it leaves the other alone.
+  {
+    const effort = setExcluding(["--no-thinking", "--vision"], "--reasoning-effort", "low", ["--no-thinking"], takesValue);
+    check(same(effort, ["--vision", "--reasoning-effort", "low"]), `an effort turns "thinking off" off: ${effort.join(" ")}`);
+    const off = setExcluding(effort, "--no-thinking", true, ["--reasoning-effort"], takesValue);
+    check(same(off, ["--vision", "--no-thinking"]), `and the other way round: ${off.join(" ")}`);
+    check(same(setExcluding(effort, "--no-thinking", false, ["--reasoning-effort"], takesValue), effort), "turning a switch off clears nothing");
+    check(same(setExcluding(off, "--reasoning-effort", null, ["--no-thinking"], takesValue), off), "nor does unsetting a value");
+  }
+
+  // A number outside its option's limits is said to be, whether typed or saved.
+  check(
+    rangeProblem("0", 1, 1024) === "The server takes 1 to 1,024." && rangeProblem("2.5", 0, 2) !== null && rangeProblem("63", 64, undefined) === "The server takes 64 or more." &&
+      rangeProblem("x", undefined, undefined) !== null,
+    "a value the server refuses is named",
+  );
+  check(
+    [rangeProblem("1", 1, 1024), rangeProblem("1024", 1, 1024), rangeProblem("", 1, 2), rangeProblem("auto", 1, 2), rangeProblem("7", undefined, undefined)].every((one) => one === null),
+    "a value within the limits, none and auto are not",
+  );
 
   // IC-D20: a suggestion is its changes: applied one after the other they all hold, and what was edited since stays.
   {

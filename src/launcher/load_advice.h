@@ -10,6 +10,7 @@
 
 #include "launcher/args.h"
 #include "launcher/artifact_scan.h"
+#include "launcher/log_buffer.h"
 
 #include <cstdint>
 #include <optional>
@@ -52,10 +53,18 @@ struct ResourceFacts {
 // "vram" or "ram" when `error` says the model did not fit, "port" when infernix-serve could not
 // bind its port; nullopt for other failures.
 [[nodiscard]] std::optional<std::string> classify_load_failure(std::string_view error);
+// What that is read from: the failed server's `error` and, of its last warnings and errors (`records`), the errors. A
+// warning is not why it ended: every start under WSL2 warns about the VM's RAM, and one that retries with more headroom
+// says what it met.
+[[nodiscard]] std::string load_failure_text(std::string error, const std::vector<LogRecord>& records);
 
 // What to do when infernix-serve could not bind `port` (`fixed`: the launcher's Server port
 // setting chose it). Advice only: the launcher, not the launch parameters, sets the port.
 [[nodiscard]] std::vector<LoadSuggestion> suggest_port_fixes(int port, bool fixed);
+
+// The changes that lower a configuration's context to `context`: a KV capacity given in tokens holds as many contexts
+// after it as before, since on its own it would keep the pool's size (and Mistral 5 Nano refuses one past its lanes').
+[[nodiscard]] std::vector<FlagChange> lower_context(const Args& args, std::uint64_t context);
 
 [[nodiscard]] std::vector<LoadSuggestion> suggest_load_fixes(const std::string& kind, const ScannedModel& model,
                                                              const Args& args, const PlanFigures& figures,

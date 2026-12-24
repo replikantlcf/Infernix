@@ -9,6 +9,7 @@
 #include "launcher/process.h"
 #include "launcher/route_support.h"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace infernix::launcher {
@@ -20,8 +21,15 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
     for (ScriptCommand& command :
          parse_launch_script(text, script_shell(text, file_name), takes, path_utf8(serve_executable().filename()))) {
         std::vector<std::string> warnings;
+        split_equals_forms(command.args, takes);
         const std::optional<std::string> alias = flag_value(command.args, "--model-id");
-        const std::vector<std::string> removed = strip_managed_flags(command.args, takes);
+        std::vector<std::string> removed = strip_managed_flags(command.args, takes);
+        // A script the launcher exported names the file it keeps for that configuration (completed_args). Another one gets its own.
+        if (const auto kept = flag_value(command.args, "--prefix-cache-file");
+            kept && utf8_path(*kept).parent_path().filename() == kPrefixCacheFolder) {
+            remove_flag(command.args, "--prefix-cache-file", takes);
+            removed.emplace_back("--prefix-cache-file");
+        }
         complete_former_switches(command.args); // NInfer's and earlier releases' bare --tolerant-tool-calls meant on
         if (!removed.empty()) {
             std::string list;
@@ -93,7 +101,8 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
     const TakesValue takes = [&serve](std::string_view flag) { return serve.takes_value(flag); };
     Args own               = args;
     strip_managed_flags(own, takes);
-    strip_unsupported_options(serve.option_table, own, model, takes); // the plan of what a load would run
+    strip_unsupported_options(serve.option_table, own, model, takes);
+    own = completed_args(config_id, std::move(own)); // the plan of what a load would run
     // From the data directory, as the load runs, so relative options mean the same.
     const PlanCapture captured =
         capture_serve_plan(serve_executable(), model.path, own, options_.data_dir, timeout, env);
@@ -205,13 +214,16 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
             const std::uint64_t fit_tokens = out["max_context"].get<std::uint64_t>();
             Json kept = Json::array();
             for (const Json& suggestion : suggestions) {
-                if (!suggestion.value("title", "").starts_with("Lower the context")) { kept.push_back(suggestion); }
+                const Json& changes = suggestion.at("changes");
+                if (std::none_of(changes.begin(), changes.end(), [](const Json& change) { return change.value("flag", "") == "--max-context"; })) {
+                    kept.push_back(suggestion);
+                }
             }
             std::string tokens = std::to_string(fit_tokens);
             for (int at = static_cast<int>(tokens.size()) - 3; at > 0; at -= 3) { tokens.insert(static_cast<std::size_t>(at), ","); }
-            const LoadSuggestion fit{"Lower the context to " + tokens + " tokens",
-                                     "The largest --max-context that fits with these settings, by the server's own sizing.",
-                                     {{"--max-context", std::to_string(fit_tokens)}}};
+            const std::vector<FlagChange> lowered = lower_context(args, fit_tokens);
+            const LoadSuggestion fit{"Lower the context to " + tokens + " tokens" + (lowered.size() > 1 ? " and the KV capacity with it" : ""),
+                                     "The largest --max-context that fits with these settings, by the server's own sizing.", lowered};
             kept.insert(kept.begin(), to_json(fit));
             suggestions = std::move(kept);
         }
@@ -225,6 +237,7 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     const ServeOptions serve = serve_options();
     const TakesValue takes   = [&serve](std::string_view flag) { return serve.takes_value(flag); };
     std::vector<std::string> warnings;
+    split_equals_forms(args, takes); // as Save writes them
     const std::vector<std::string> removed = strip_managed_flags(args, takes);
     if (!removed.empty()) {
         std::string list;
@@ -251,7 +264,11 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
         for (const std::string& arg : args) {
             if (!arg.starts_with("--")) { continue; }
             const std::string flag = arg.substr(0, arg.find('='));
-            if (!serve.known(flag)) { warnings.push_back(flag + " is not an option of this infernix-serve"); }
+            if (!serve.known(flag)) {
+                warnings.push_back(flag + " is not an option of this infernix-serve");
+            } else if (arg.size() > flag.size() && serve.takes_value(flag) == false) {
+                warnings.push_back(flag + " takes no value, so infernix-serve refuses " + arg);
+            }
         }
     } else if (serve.error) {
         warnings.push_back(*serve.error);
@@ -299,7 +316,16 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     }
     needs("--prefix-cache-save-mins",
           "a prefix cache file (Settings, Keep each model's prefix cache, or --prefix-cache-file)",
-          has_flag(args, "--prefix-cache-file") || prefix_cache_file(config_id, args).has_value());
+          has_flag(args, "--prefix-cache-file") || has_flag(args, "--causal-scoring") || // which leaves both unused
+              prefix_cache_file(config_id, args).has_value());
+    if (refuses_zero_host_tier(model, args)) {
+        warnings.push_back("--host-context-mib 0 is refused: " + model.family_label +
+                           " keeps its prefix cache's snapshots in RAM. Give it a size (or auto), or turn the cache off with "
+                           "--no-prefix-reuse");
+    }
+    if (has_flag(args, "--no-thinking") && flag_value(args, "--reasoning-effort").value_or("none") != "none") {
+        warnings.push_back("--reasoning-effort conflicts with --no-thinking");
+    }
     needs("--ngram-native-sessions", "--ngram-archive-mib", set("--ngram-archive-mib"));
     needs("--request-log-max-mib", "--request-log-jsonl", set("--request-log-jsonl"));
     needs("--request-log-keep", "--request-log-max-mib", set("--request-log-max-mib"));
@@ -353,11 +379,8 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
                                               "--model-id", alias,
                                               "--any-model-name", "--log-stats-panel", "off", "--log-colours", "off"};
     std::vector<std::string> argv = {path_utf8(serve_executable()), path_utf8(model.path)};
-    argv.insert(argv.end(), args.begin(), args.end());
-    if (const std::optional<std::filesystem::path> cache = prefix_cache_file(config_id, args)) {
-        argv.push_back("--prefix-cache-file");
-        argv.push_back(path_utf8(*cache));
-    }
+    const Args own                = completed_args(config_id, std::move(args));
+    argv.insert(argv.end(), own.begin(), own.end());
     argv.insert(argv.end(), managed.begin(), managed.end());
     const std::string command_line = runnable_command_line(env, argv);
     return {{"executable", path_utf8(serve_executable())},

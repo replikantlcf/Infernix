@@ -954,9 +954,10 @@ int test_namespace_tools() {
                       }) == "invalid_tool_history",
                       "tool output identity must agree with its call_id");
 
+    ChatTurn stored_call                        = call_turn({{"call_stored_clock", "mcp__clock__now"}});
+    stored_call.tool_calls.front().wire_namespace = "mcp__clock"; // as a stored call keeps it
     store.put(stored_parent(append_openai_response_context(
-        {}, {text_turn(infernix::ChatRole::User, "time"),
-             call_turn({{"call_stored_clock", "mcp__clock__now"}})})));
+        {}, {text_turn(infernix::ChatRole::User, "time"), std::move(stored_call)})));
     const OpenAIResponsesCreateRequest stored_replay = parse_openai_responses_create_request(
         Json{{"model", "m"},
              {"previous_response_id", "resp_parent"},
@@ -1206,12 +1207,13 @@ int test_input_file_documents() {
     const auto big = parse_openai_responses_create_request(large, limits());
     OpenAIResponsesStore small(8, 4ULL << 20);
     const ApiError refused = api_error(
-        [&] { small.check_input_capacity({}, big.prompt.input_turns, big.prompt.input_items); });
+        [&] { small.check_input_capacity({}, big.prompt.input_turns, big.prompt.input_items, big.tool_identities); });
     failures += check(refused.status == 400 && refused.code == "response_store_capacity_exceeded" &&
                           refused.param == "store",
                       "a stored request past the store's budget was not refused before it ran");
     failures += check(api_error([&] {
-                          small.check_input_capacity({}, initial.prompt.input_turns, initial.prompt.input_items);
+                          small.check_input_capacity({}, initial.prompt.input_turns, initial.prompt.input_items,
+                                                     initial.tool_identities);
                       }).status == 0,
                       "a stored request within the store's budget was refused");
     return failures;
@@ -2469,6 +2471,189 @@ int test_input_tokens_validates_tool_choice() {
     return failures;
 }
 
+// A request whose echoed members alone exceed the store is refused before it runs; one that only its output takes past
+// the limit fails at commit.
+int test_response_store_capacity_preflight() {
+    int failures      = 0;
+    const auto parsed = [](const Json& extra) {
+        Json body{{"model", "m"}, {"input", "hi"}};
+        body.update(extra);
+        return parse_openai_responses_create_request(body, limits());
+    };
+    const auto preflight = [](const OpenAIResponsesCreateRequest& request, std::size_t limit) {
+        const OpenAIResponsesStore store(4, limit);
+        return api_error([&] { check_openai_response_capacity(store, request, {}); });
+    };
+    const auto refused = [](const ApiError& error) {
+        return error.status == 400 && error.code == "response_store_capacity_exceeded" && error.param == "store";
+    };
+    const std::string large(1U << 20, ' ');
+    const Json schema{{"type", "object"}, {"description", large}};
+    const Json tool{{"type", "function"}, {"name", "f"}, {"description", large}};
+    for (const Json& extra :
+         {Json{{"instructions", large}}, Json{{"tools", Json::array({tool})}},
+          Json{{"text", Json{{"format", Json{{"type", "json_schema"}, {"name", "s"}, {"schema", schema}}}}}}}) {
+        Json unstored     = extra;
+        unstored["store"] = false;
+        failures += check(refused(preflight(parsed(extra), 1U << 20)), "an echo past the store's limit was not refused");
+        failures += check(preflight(parsed(unstored), 1U << 20).status == 0, "a store:false request was refused");
+    }
+    Json metadata = Json::object();
+    for (int index = 0; index < 16; ++index) { metadata["key" + std::to_string(index)] = std::string(512, 'm'); }
+    failures += check(refused(preflight(parsed(Json{{"metadata", metadata}}), 6000)) &&
+                          preflight(parsed(Json::object()), 6000).status == 0,
+                      "the echoed metadata was not counted");
+    // The escapes count: 1,000 control characters are 6,000 serialized bytes.
+    failures += check(refused(preflight(parsed(Json{{"instructions", std::string(1000, '\x01')}}), 5000)),
+                      "escaped instructions were counted at their raw length");
+
+    // What the store accepts, the preflight does not refuse: the limit is exactly the stored record's cost.
+    const auto record = [](const OpenAIResponsesCreateRequest& request, std::string text) {
+        GenerationOutcome outcome;
+        outcome.finish_reason     = infernix::FinishReason::StopToken;
+        outcome.text              = std::move(text);
+        BuiltOpenAIResponse built = make_openai_response_object("resp_echo", 1, request, {}, outcome);
+        StoredOpenAIResponse stored;
+        stored.id              = "resp_echo";
+        stored.response        = std::move(built.body);
+        stored.input_items     = request.prompt.input_items;
+        stored.context         = append_openai_response_context(
+            append_openai_response_context({}, request.prompt.input_turns), std::move(built.output_history));
+        stored.tool_identities = request.tool_identities;
+        return stored;
+    };
+    const auto escaped = parsed(Json{{"instructions", std::string(1000, '\x01') + std::string(1000, '"')}});
+    const StoredOpenAIResponse fitting = record(escaped, "x");
+    OpenAIResponsesStore measure(4, 1ULL << 20);
+    measure.put(fitting);
+    OpenAIResponsesStore exact(4, measure.bytes());
+    failures += check(api_error([&] { check_openai_response_capacity(exact, escaped, {}); }).status == 0 &&
+                          api_error([&] { exact.put(fitting); }).status == 0,
+                      "a response that just fits the store was refused");
+
+    const auto ordinary = parsed(Json::object());
+    OpenAIResponsesStore small(4, 1U << 20);
+    failures += check(api_error([&] { check_openai_response_capacity(small, ordinary, {}); }).status == 0,
+                      "an ordinary request was refused");
+    const ApiError overflow = api_error([&] { small.put(record(ordinary, large)); });
+    failures += check(overflow.status == 500 && overflow.code == "response_store_capacity_exceeded",
+                      "an overflow only the output causes did not fail at commit");
+    return failures;
+}
+
+// A named tool result is judged against its call's wire identity, the same in one request and split over two.
+int test_result_identity_across_requests() {
+    int failures = 0;
+    OpenAIResponsesStore store(64, 1ULL << 20);
+    const Json user{{"type", "message"}, {"role", "user"}, {"content", "go"}};
+    // `space` empty: a top-level name.
+    const auto identified = [](Json object, const std::string& space, const std::string& name) {
+        object["name"] = name;
+        if (!space.empty()) { object["namespace"] = space; }
+        return object;
+    };
+    const auto declaration = [](const std::string& space, const std::string& name) {
+        const Json function{{"type", "function"}, {"name", name}, {"parameters", Json{{"type", "object"}}}};
+        if (space.empty()) { return function; }
+        return Json{{"type", "namespace"}, {"name", space}, {"tools", Json::array({function})}};
+    };
+    const auto result = [](const std::string& call_id) {
+        return Json{{"type", "function_call_output"}, {"call_id", call_id}, {"output", "ok"}};
+    };
+    const auto code = [&](const Json& body) {
+        return api_code([&] {
+            const OpenAIResponsesCreateRequest request = parse_openai_responses_create_request(body, limits());
+            (void)resolve_openai_responses_prompt(request.prompt, store);
+        });
+    };
+    const auto counted = [&](const Json& body) {
+        return api_code([&] {
+            (void)resolve_openai_responses_prompt(parse_openai_responses_input_tokens_request(body, limits()), store);
+        });
+    };
+    // Stores the Response a generation gives `body`; returns its call's id, when its last Item is a call.
+    const auto respond = [&](const std::string& id, const Json& body, const std::string& called) {
+        OpenAIResponsesCreateRequest request         = parse_openai_responses_create_request(body, limits());
+        const OpenAIResponsesResolvedPrompt resolved = resolve_openai_responses_prompt(request.prompt, store);
+        inherit_tool_identities(request, resolved);
+        GenerationOutcome outcome;
+        outcome.finish_reason = infernix::FinishReason::StopToken;
+        if (called.empty()) {
+            outcome.text = "done";
+        } else {
+            outcome.tool_calls.push_back(infernix::GeneratedToolCall{.name = called, .arguments_json = "{}"});
+        }
+        BuiltOpenAIResponse built = make_openai_response_object(id, 1, request, {}, outcome);
+        const std::string call_id = built.body.at("output").back().value("call_id", std::string());
+        StoredOpenAIResponse stored;
+        stored.id          = id;
+        stored.response    = std::move(built.body);
+        stored.input_items = request.prompt.input_items;
+        stored.context     = append_openai_response_context(
+            append_openai_response_context(resolved.parent, request.prompt.input_turns), std::move(built.output_history));
+        stored.tool_identities = request.tool_identities;
+        store.put(std::move(stored));
+        return call_id;
+    };
+
+    struct Case {
+        const char* call_space;
+        const char* call_name;
+        const char* result_space;
+        const char* result_name; // empty: the result names nothing
+        const char* expected;
+    };
+    int index = 0;
+    for (const Case& c : {Case{"crm", "lookup", "crm", "lookup", ""},
+                          Case{"crm", "lookup", "", "", ""},
+                          Case{"crm", "lookup", "", "crm__lookup", "duplicate_tool_name"},
+                          Case{"", "crm__lookup", "crm", "lookup", "duplicate_tool_name"},
+                          Case{"a__b", "c", "a", "b__c", "duplicate_tool_name"},
+                          Case{"crm", "lookup", "crm", "other", "invalid_tool_history"}}) {
+        const std::string label = std::string(c.call_space) + "/" + c.call_name + " answered as " + c.result_space + "/" +
+                                  c.result_name;
+        const Json call = identified(Json{{"type", "function_call"}, {"call_id", "c"}, {"arguments", "{}"}},
+                                     c.call_space, c.call_name);
+        const auto named = [&](const std::string& call_id) {
+            const Json item = result(call_id);
+            return *c.result_name == '\0' ? item : identified(item, c.result_space, c.result_name);
+        };
+        failures += check(code(Json{{"model", "m"}, {"input", Json::array({user, call, named("c")})}}) == c.expected,
+                          "one request: " + label);
+
+        const std::string parent = "resp_" + std::to_string(index++);
+        const std::string flat   = *c.call_space == '\0' ? c.call_name : std::string(c.call_space) + "__" + c.call_name;
+        const std::string call_id = respond(
+            parent,
+            Json{{"model", "m"}, {"input", "go"}, {"tools", Json::array({declaration(c.call_space, c.call_name)})}}, flat);
+        const Json child{{"model", "m"}, {"previous_response_id", parent}, {"input", Json::array({named(call_id)})}};
+        failures += check(code(child) == c.expected, "two requests: " + label);
+        failures += check(counted(child) == c.expected, "input_tokens: " + label);
+    }
+
+    // Once a call is closed, a later declaration may give its flattened name another identity.
+    const std::string first = respond(
+        "resp_open", Json{{"model", "m"}, {"input", "go"}, {"tools", Json::array({declaration("crm", "lookup")})}},
+        "crm__lookup");
+    (void)respond("resp_closed",
+                  Json{{"model", "m"}, {"previous_response_id", "resp_open"}, {"input", Json::array({result(first)})}},
+                  "");
+    const std::string second = respond("resp_again",
+                                       Json{{"model", "m"},
+                                            {"previous_response_id", "resp_closed"},
+                                            {"input", "again"},
+                                            {"tools", Json::array({declaration("", "crm__lookup")})}},
+                                       "crm__lookup");
+    const auto answer = [&](const std::string& space, const std::string& name) {
+        return code(Json{{"model", "m"},
+                         {"previous_response_id", "resp_again"},
+                         {"input", Json::array({identified(result(second), space, name)})}});
+    };
+    failures += check(answer("", "crm__lookup").empty(), "a redeclared name's result was refused");
+    failures += check(answer("crm", "lookup") == "duplicate_tool_name", "a result took the closed call's identity");
+    return failures;
+}
+
 int test_input_tokens_uses_shared_state_path() {
     OpenAIResponsesStore store(8, 1ULL << 20);
     store.put(stored_parent(
@@ -2558,6 +2743,10 @@ int test_constrained_decoding() {
     failures += check(response.body["text"]["format"] == schema_request.text_format &&
                           schema_request.prompt.generation.constraint_param == "text.format.schema",
                       "Responses format echo or source path lost");
+    Json described                             = body;
+    described["text"]["format"]["description"] = nullptr; // an unset optional member, serialized
+    const ApiError refused = api_error([&] { (void)parse_openai_responses_create_request(described, limits()); });
+    failures += check(refused.message == "no exception", "a null format description was refused: " + refused.message);
     body["tools"]       = Json::array({Json{{"type", "function"}, {"name", "lookup"}}});
     const auto combined = parse_openai_responses_create_request(body, limits()).prompt.generation;
     failures += check(combined.constraint && combined.uses_tools() &&
@@ -2637,6 +2826,28 @@ int test_loaded_tool_redefinition_and_pdf_result_breakpoint() {
                       "a declared tool that differs from the one the input loaded was accepted");
     const auto agreeing = resolve_openai_responses_prompt(declaring("string", "string").prompt, store);
     failures += check(agreeing.generation.tools.size() == 1, "a declared tool equal to its loaded one was refused");
+
+    // Schemas that differ only in an integer the signed and unsigned forms or a double would confuse are different.
+    const auto enumerated = [](Json value) {
+        Json tool = typed_function("f", "integer");
+        tool["parameters"]["properties"]["v"]["enum"] = Json::array({std::move(value)});
+        return tool;
+    };
+    const auto judged = [&](const Json& declared, const Json& loaded) {
+        const auto request = parse_openai_responses_create_request(
+            Json{{"model", "m"},
+                 {"input", Json::array({user, Json{{"type", "additional_tools"}, {"role", "developer"},
+                                                   {"tools", Json::array({enumerated(loaded)})}}})},
+                 {"tools", Json::array({enumerated(declared)})}},
+            limits());
+        return api_code([&] { (void)resolve_openai_responses_prompt(request.prompt, store); });
+    };
+    const std::uint64_t all_ones = 18446744073709551615ULL;
+    failures += check(judged(-1, all_ones) == "invalid_tool_history", "an enum of -1 equalled one of 2^64-1");
+    failures += check(judged(std::int64_t{9007199254740993}, 9007199254740992.0) == "invalid_tool_history",
+                      "an integer enum equalled its rounded double");
+    failures += check(judged(all_ones, all_ones).empty() && judged(-1, -1).empty() && judged(5, 5.0).empty(),
+                      "equal enum numbers were refused");
 
     // RX-764: a continuation refused during resolution does not refresh its parent's recency, so a newer valid
     // response is not the one evicted by the next store.
@@ -2751,6 +2962,8 @@ int main() try {
     failures += test_hosted_web_search_declaration();
     failures += test_explicit_rejections();
     failures += test_input_file_documents();
+    failures += test_response_store_capacity_preflight();
+    failures += test_result_identity_across_requests();
     failures += test_deferred_tools_and_hosted_search();
     failures += test_cancelled_stream_after_hosted_search_call();
     failures += test_client_tool_search_and_additional_tools();

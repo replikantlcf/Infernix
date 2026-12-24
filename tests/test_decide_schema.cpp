@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <string>
 #include <string_view>
@@ -107,8 +109,15 @@ void test_validation() {
     off["enable_thinking"] = false;
     off["reasoning_effort"] = "none";
     check(api_code(off).empty(), "thinking explicitly off is accepted");
+    Json nested = choice_body(2);
+    nested["chat_template_kwargs"]["reasoning_effort"] = "high";
+    check(api_code(nested) == "thinking_unsupported", "a reasoning effort in kwargs is refused");
+    for (const char* none : {"none", "default", "auto"}) {
+        nested["chat_template_kwargs"]["reasoning_effort"] = none;
+        check(api_code(nested).empty(), std::string("kwargs reasoning_effort ") + none + " is accepted");
+    }
 
-    Json locate                      = choice_body(2);
+    Json locate                     = choice_body(2);
     locate["questions"]["q"]["type"] = "locate";
     check(api_code(locate) == "question_type_unsupported", "attention-read primitives are refused");
     Json within                        = choice_body(2);
@@ -124,6 +133,8 @@ void test_validation() {
     mixed["questions"]["bad"]["instructions"] = "Rate it";
     mixed["questions"]["bad"]["criteria"]     = Json::array({"only one level"});
     check(api_code(mixed) == "too_few_levels", "one malformed question refuses every question");
+    mixed["chat_template_kwargs"]["reasoning_effort"] = "low";
+    check(api_code(mixed) == "thinking_unsupported", "a batch that asks to think is refused before its questions");
 
     Json none;
     none["state"]     = "x";
@@ -428,6 +439,29 @@ void test_criteria_and_aliases() {
     Json choice                        = choice_body(2);
     choice["questions"]["q"]["options"] = Json::object({{"other", nullptr}, {"second", nullptr}});
     check(api_code(choice) == "conflicting_fields", "criteria and a different options alias were both accepted");
+
+    // Numbers agree by value: neither the integer form nor a double's rounding makes two of them one.
+    const auto aliases = [&](const Json& instructions, const Json& question) {
+        body["questions"]["q"]["instructions"] = Json::object({{"id", instructions}});
+        body["questions"]["q"]["question"]     = Json::object({{"id", question}});
+        return api_code(body);
+    };
+    check(aliases(-1, std::uint64_t{18446744073709551615ULL}) == "conflicting_fields", "-1 equalled 2^64-1");
+    check(aliases(std::int64_t{9007199254740993}, 9007199254740992.0) == "conflicting_fields",
+          "an integer equalled its rounded double");
+    check(aliases(std::uint64_t{18446744073709551615ULL}, 18446744073709551616.0) == "conflicting_fields",
+          "2^64-1 equalled 2^64");
+    check(aliases(std::int64_t{9007199254740992}, 9007199254740992.0).empty(), "an integer and its double differ");
+    check(aliases(5, std::uint64_t{5}).empty(), "a signed and an unsigned 5 differ");
+    const std::int64_t lowest = std::numeric_limits<std::int64_t>::min();
+    check(aliases(lowest, lowest).empty(), "the lowest integer differs from itself");
+
+    // The prompt shows the members in the order they were written: another order is another value.
+    body["questions"]["q"]["instructions"] = Json::object({{"a", 1}, {"b", 2}});
+    body["questions"]["q"]["question"]     = Json::object({{"b", 2}, {"a", 1}});
+    check(api_code(body) == "conflicting_fields", "an alias with its members in another order was dropped in silence");
+    body["questions"]["q"]["question"] = Json::object({{"a", 1}, {"b", 2}});
+    check(api_code(body).empty(), "an alias equal to its field was refused");
 }
 
 void test_generated_prompts() {

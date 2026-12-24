@@ -105,6 +105,17 @@ void test_args() {
     complete_former_switches(valued);
     check((valued == Args{"--tolerant-tool-calls", "off", "--tolerant-tool-calls=on"}),
           "a former switch given a value keeps it");
+    // infernix-serve takes no `--flag=value`: it is split, except where it is a value itself or the flag takes none.
+    const auto takes = [](std::string_view flag) -> std::optional<bool> {
+        if (flag == "--vision") { return false; }
+        if (flag == "--max-context" || flag == "--log-file" || flag == "--chat-template") { return true; }
+        return std::nullopt;
+    };
+    Args equals = {"--max-context=65536", "--log-file", "--a=b", "--vision=on", "--chat-template=C:/a=b.jinja", "--unknown=", "plain=1", "--vision"};
+    split_equals_forms(equals, takes);
+    check((equals == Args{"--max-context", "65536", "--log-file", "--a=b", "--vision=on", "--chat-template", "C:/a=b.jinja", "--unknown", "",
+                          "plain=1", "--vision"}),
+          "the = form becomes two arguments");
     remove_flag(args, "--kv-dtype");
     check(!has_flag(args, "--kv-dtype") && std::find(args.begin(), args.end(), "int8") == args.end(),
           "remove_flag removes a flag with its value");
@@ -497,6 +508,13 @@ void test_library() {
             Args routes{"--a16-activations", "--no-fast-path", "bf16-prompt-mma", "--reasoning-loop", "conclude"};
             check(strip_unsupported_options(serve_table(), routes, nano).empty() && routes.size() == 5,
                   "Nano route exclusions, 16-bit route and reasoning-loop guard reach its launch");
+            // It always reasons: the server refuses --no-thinking, so the form does not offer it and a saved one goes.
+            const Json refused = option_support_json(serve_table(), nano).at("unsupported");
+            Args quiet{"--no-thinking", "--reasoning-effort", "low"};
+            check(std::find(refused.begin(), refused.end(), "--no-thinking") != refused.end() &&
+                      strip_unsupported_options(serve_table(), quiet, nano) == std::vector<std::string>{"--no-thinking"} &&
+                      quiet == Args{"--reasoning-effort", "low"},
+                  "Nano cannot turn thinking off");
             Args cut{"--ablate", "cut.safetensors", "--dynamic-ablation", "on"};
             check(strip_unsupported_options(serve_table(), cut, nano).empty() && cut.size() == 4 &&
                   supports_option(serve_table(), nano, "--lora"), "Nano steering controls");
@@ -1122,6 +1140,53 @@ void test_option_support() {
     check(library_row["context_auto"].get<bool>() && library_row["unsupported"].is_array(), "the form's view");
 }
 
+// tests/fixtures/launcher_spec_choices.json holds what the Configure form's drafter controls make of each family's default
+// configuration (the web test checks the form against it, test_option_matrix infernix-serve's parser): its defaults are
+// default_args', and every --spec value a model is offered has its choice there.
+void test_spec_choices_fixture() {
+    const std::filesystem::path path =
+        std::filesystem::path(INFERNIX_SOURCE_DIR) / "tests" / "fixtures" / "launcher_spec_choices.json";
+    std::ifstream in(path, std::ios::binary);
+    const Json fixture = Json::parse(in, nullptr, false);
+    check(fixture.is_object() && fixture.contains("models") && fixture.at("models").size() >= 8,
+          "the drafter choices' fixture is read");
+    if (!fixture.is_object() || !fixture.contains("models")) { return; }
+    for (const Json& entry : fixture.at("models")) {
+        const std::string name = entry.at("name").get<std::string>();
+        const Json& facts      = entry.at("model");
+        const auto has         = [&facts](const char* fact) { return facts.at(fact).get<bool>(); };
+        ScannedModel model;
+        model.key                 = "m";
+        model.model_type          = facts.at("model_type").get<std::string>();
+        model.family              = facts.at("family").get<std::string>();
+        model.native_context      = facts.at("native_context").get<std::uint64_t>();
+        model.offloaded_experts   = has("offloaded_experts");
+        model.has_mtp             = has("has_mtp");
+        model.has_dflash          = has("has_dflash");
+        model.has_dflash2         = has("has_dflash2");
+        model.has_dspark          = has("has_dspark");
+        model.accepts_draft_model = has("accepts_draft_model");
+        LibraryScan scan;
+        for (const Json& listed : entry.at("drafters")) {
+            ScannedDrafter drafter;
+            drafter.path              = listed.at("path").get<std::string>();
+            drafter.kind              = listed.at("kind").get<std::string>();
+            drafter.modified          = listed.at("modified").get<std::int64_t>();
+            drafter.compatible_models = {model.key};
+            scan.drafters.push_back(std::move(drafter));
+        }
+        const Args defaults = default_args(serve_table(), scan, model);
+        check(defaults == entry.at("defaults").get<Args>(),
+              (name + ": the fixture's defaults are the launcher's, " + command_line_for_display(defaults)).c_str());
+        for (const std::string& value : spec_values(model)) {
+            const Json step  = Json::array({Json{{"spec", value}}});
+            const Json& list = entry.at("choices");
+            check(value == "auto" || std::any_of(list.begin(), list.end(), [&](const Json& choice) { return choice.at("steps") == step; }),
+                  (name + ": the fixture holds the choice of --spec " + value).c_str());
+        }
+    }
+}
+
 // A v3 entry file holding `directory`, its artifact id 01 02 .. 10 and 1,000 payload bytes.
 void write_test_entry(const std::filesystem::path& path, const Json& directory) {
     const std::string text = directory.dump();
@@ -1501,6 +1566,54 @@ void test_load_advice() {
     check(classify_load_failure("SSD tier: the OS let Infernix page-lock only 512 MiB") == "ram", "pinning is RAM");
     check(classify_load_failure("the SSD expert tier needs RAM for at least 4096 experts") == "ram", "the SSD tier is RAM");
     check(!classify_load_failure("startup failed | cannot open the artifact"), "other failures are not resource ones");
+    // The memory failures' own words, of each family's start.
+    for (const char* error : {"requested Engine runtime reservation requires 9000000000 bytes, but only 8000000000 bytes are available after weights",
+                              "Qwen3.8-Flash-Next does not fit in device memory: 9000 MiB free; weights 9500 MiB",
+                              "the model's dense weights (21000 MiB) do not fit in the free device memory (20000 MiB) beside the 1024 MiB VRAM headroom",
+                              "--max-context auto: no context fits beside the weights in the free VRAM",
+                              "Inkling 2: the KV pool (262144 tokens, 9000 MiB), the lanes' state and the workspaces need 12000 MiB with the display "
+                              "headroom beside the weights, and 9000 MiB of VRAM is free: lower --max-context or --kv-capacity",
+                              "Mistral 5 execution exceeds available VRAM", "Mistral 5 SSD expert tables exceed available VRAM",
+                              "Muse Glimmer 1.5: no context fits the free device memory", "CUDA Graph instantiation: out of device memory",
+                              "cudaMalloc of 1048576 bytes failed: cudaErrorMemoryAllocation: out of memory",
+                              "512 MiB of the model's dense weights were placed in shared system memory by the driver's sysmem fallback: free VRAM "
+                              "and start again"}) {
+        check(classify_load_failure(error) == "vram", (std::string("a VRAM failure: ") + error).c_str());
+    }
+    for (const char* error : {"--expert-ram-mib 70000 asks for more Host RAM than is free or pinnable now",
+                              "pinned weights need 45.10 GiB, later pins 0.00 GiB and a 4.00 GiB reserve (--ram-free-mib), but only 40.00 GiB of "
+                              "physical Host memory is available",
+                              "--ngram-residency ram needs 5120 MiB of RAM with the table, the planned memory and --ram-free-mib, and only 2048 MiB of "
+                              "physical memory is available",
+                              "Mistral 5 weights and host context exceed available RAM", "Mistral 5 execution exceeds available host commit",
+                              "Mistral 5 SSD tier needs at least 96 pinned expert slots including staging",
+                              "the pinned weights could not be page-locked (cudaHostRegister of 9000000000 bytes failed: out of memory)",
+                              "page-locking a Host buffer: page-locking 40.00 GiB more would pass this process's limit",
+                              "std::bad_alloc", "bad allocation"}) {
+        check(classify_load_failure(error) == "ram", (std::string("a RAM failure: ") + error).c_str());
+    }
+    // A refusal that names a memory option is none.
+    for (const char* error : {"Qwen3.5 applies --vram-headroom-mib only with --kv-capacity auto",
+                              "the SSD tier needs a Host tier: --host-context-mib must be positive", "--ram-free-mib is out of range",
+                              "--ram-resize must be auto or off", "infernix-serve failed to start: unknown argument: --vram"}) {
+        check(!classify_load_failure(error), (std::string("not a memory failure: ") + error).c_str());
+    }
+    // Nor is a failure after a warning about memory: the errors say why a start ended.
+    const auto record = [](const char* level, const char* text) {
+        LogRecord out;
+        out.level = level;
+        out.text  = text;
+        return out;
+    };
+    const std::vector<LogRecord> records = {
+        record("warn", "running under WSL2: --ram-free-mib (4096 MiB) and --ram-resize are measured inside the Linux VM, not on the Windows "
+                       "host, which cannot reclaim the RAM the engine page-locks"),
+        record("warn", "CUDA Graph instantiation: out of device memory at startup; retrying with 1024 MiB more VRAM headroom"),
+        record("critical", "server failed during startup | cannot read the chat template missing.jinja")};
+    check(!classify_load_failure(load_failure_text("infernix-serve failed to start: " + records.back().text, records)),
+          "an earlier warning about memory does not make a memory failure");
+    check(classify_load_failure(load_failure_text("it stopped while loading", {record("error", "out of device memory")})) == "vram",
+          "an earlier error does");
     // infernix-serve's refusal of a port another program holds (it binds exclusively).
     check(classify_load_failure("infernix-serve failed to start: cannot bind 127.0.0.1:61000: the port is in use "
                                 "(another server, an earlier infernix-serve say, holds it): stop it or choose "
@@ -1564,6 +1677,36 @@ void test_load_advice() {
     check(std::any_of(ram.begin(), ram.end(),
                       [](const LoadSuggestion& s) { return change_of(s, "--host-context-mib") == "4096"; }),
           "a smaller Host prefix cache");
+    // A KV capacity given in tokens does not follow the context: a shorter one alone would come back with the same
+    // shortfall. 600,000 tokens in 10.1 GB where 9.7 GB are free: auto holds the context asked for.
+    {
+        const Args pool = {"--max-context", "131072", "--kv-capacity", "600000", "--kv-dtype", "int8"};
+        const PlanFigures short_pool{10141477120ULL, 0, 9738125312ULL, std::nullopt, std::nullopt};
+        for (const PlanFigures& known : {short_pool, PlanFigures{}}) {
+            const std::vector<LoadSuggestion> kept = suggest_load_fixes("vram", dense, pool, known, facts);
+            check(!kept.empty() && change_of(kept.front(), "--kv-capacity") == "auto", "auto comes first for a KV capacity in tokens");
+            check(std::none_of(kept.begin(), kept.end(), [](const LoadSuggestion& s) { return change_of(s, "--max-context").has_value(); }),
+                  "no shorter context where auto holds this one");
+        }
+        // One context fills the pool: auto alone would not hold it either.
+        const std::vector<LoadSuggestion> both = suggest_load_fixes(
+            "vram", dense, {"--max-context", "240000", "--kv-capacity", "240000", "--kv-dtype", "int8"}, short_pool, facts);
+        check(!both.empty() && change_of(both.front(), "--kv-capacity") == "auto" && change_of(both.front(), "--max-context").has_value() &&
+                  std::stoull(change_of(both.front(), "--max-context").value_or("0")) < 240000,
+              "a pool of one context that does not fit: auto and a shorter context together");
+        // With offloaded experts auto is a context for every lane, so the capacity shrinks with the context.
+        const std::vector<LoadSuggestion> nano = suggest_load_fixes(
+            "vram", offloaded, {"--max-context", "262144", "--max-concurrency", "2", "--kv-capacity", "524288"}, PlanFigures{}, facts);
+        check(!nano.empty() && change_of(nano.front(), "--max-context") == "131072" && change_of(nano.front(), "--kv-capacity") == "262144",
+              "with offloaded experts both are lowered together");
+        const std::vector<FlagChange> plain = lower_context({"--max-context", "262144", "--kv-capacity", "auto"}, 131072);
+        check(plain.size() == 1 && plain.front().flag == "--max-context", "an automatic capacity follows by itself");
+        ScannedModel muse;
+        muse.model_type = "muse_glimmer_text";
+        const std::vector<LoadSuggestion> stored = suggest_load_fixes("vram", muse, {"--max-context", "262144"}, PlanFigures{}, facts);
+        check(std::none_of(stored.begin(), stored.end(), [](const LoadSuggestion& s) { return change_of(s, "--kv-dtype").has_value(); }),
+              "Muse Glimmer 1.5 stores INT8 already");
+    }
     // Without the plan's figures: the suggestions that need none (no estimated context, no RAM-free figure guessed).
     const std::vector<LoadSuggestion> blind = suggest_load_fixes("vram", dense, args, PlanFigures{}, facts);
     check(std::none_of(blind.begin(), blind.end(),
@@ -1659,6 +1802,21 @@ void test_round7_option_and_advice() {
     Args zero_skip = {"--max-context", "auto", "--expert-tail-skip", "00"};
     check(strip_unsupported_options(serve_table(), zero_skip, q35).empty() && contains(zero_skip, {"--max-context", "auto"}),
           "automatic context stays with --expert-tail-skip 00");
+
+    // A prefix cache without RAM: the Qwen3.5 family keeps it on the GPU, every other family refuses the start.
+    for (const auto& [type, refused] : {std::pair{"qwen3_5_text", false}, std::pair{"qwen3_5_moe_text", false},
+                                        std::pair{"qwen4_exp_text", true}, std::pair{"qwen4_moe_text", true},
+                                        std::pair{"inkling2_loop_text", true}, std::pair{"mistral_large5", true},
+                                        std::pair{"muse_glimmer_text", true}}) {
+        ScannedModel model;
+        model.model_type = type;
+        check(refuses_zero_host_tier(model, {"--host-context-mib", "0"}) == refused,
+              (std::string("--host-context-mib 0 on ") + type).c_str());
+        check(!refuses_zero_host_tier(model, {"--host-context-mib", "4096"}) && !refuses_zero_host_tier(model, {}) &&
+                  !refuses_zero_host_tier(model, {"--host-context-mib", "0", "--no-prefix-reuse"}) &&
+                  !refuses_zero_host_tier(model, {"--host-context-mib", "0", "--causal-scoring"}),
+              (std::string("a size, or no prefix cache, on ") + type).c_str());
+    }
 
     // RX-399: no INT8 KV suggestion for a lossless start; the other fixes stay.
     ScannedModel dense;
@@ -3330,6 +3488,7 @@ int main(int argc, char** argv) {
     test_serve_log_files();
     test_library();
     test_option_support();
+    test_spec_choices_fixture();
     test_library_part_paths();
     test_library_own_volume();
     test_scan_folder();

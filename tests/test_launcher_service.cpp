@@ -101,10 +101,36 @@ struct Answer {
     Json body  = nullptr;
 };
 
+// This executable, which plays infernix-serve for a plan (main).
+fs::path g_self;
+
+// As infernix-serve's parser: an interval for saving needs a file, and the file a folder. A plan that fits names the
+// arguments it was given.
+int plan_stand_in(const std::vector<std::string>& arguments) {
+    const auto value = [&arguments](const char* flag) {
+        const auto at = std::find(arguments.begin(), arguments.end(), flag);
+        return at == arguments.end() || at + 1 == arguments.end() ? std::string() : *(at + 1);
+    };
+    const std::string file = value("--prefix-cache-file");
+    if (file.empty() && !value("--prefix-cache-save-mins").empty()) {
+        std::cout << "infernix-serve: --prefix-cache-save-mins saves to --prefix-cache-file, which is not set\n";
+        return 1;
+    }
+    std::error_code error;
+    if (!file.empty() && !fs::is_directory(utf8_path(file).parent_path(), error)) {
+        std::cout << "infernix-serve: --prefix-cache-file " << file << ": the directory does not exist\n";
+        return 1;
+    }
+    std::ofstream(utf8_path(value("--plan")), std::ios::binary | std::ios::trunc)
+        << Json{{"fits", true}, {"arguments", arguments}}.dump();
+    return 0;
+}
+
 // A launcher serving on `data` (its memory file is written with `settings` when there is none yet) until destroyed.
+// `server`: the executable it plans with; empty: none, as nothing here starts a server.
 class Service {
 public:
-    Service(const fs::path& data, Json settings) {
+    Service(const fs::path& data, Json settings, const fs::path& server = {}) {
         write_artifact(data / "models" / "Service-Test.infernix");
         const fs::path memory = data / "infernix-launcher.json";
         if (!fs::exists(memory)) {
@@ -115,7 +141,7 @@ public:
         LauncherOptions options;
         options.data_dir         = data;
         options.host             = "127.0.0.1";
-        options.serve_executable = data / "no-infernix-serve"; // nothing here starts a server
+        options.serve_executable = server.empty() ? data / "no-infernix-serve" : server;
         options.open_browser     = false;
         options.version          = "test";
         std::string error;
@@ -290,6 +316,7 @@ void test_kept_prefix_cache_needs_a_host_tier() {
     }
     check(saves_prefix_cache({}), "the server's default keeps a Host tier");
     check(!saves_prefix_cache({"--no-prefix-reuse"}), "no prefix cache at all");
+    check(!saves_prefix_cache({"--causal-scoring"}), "a scoring server has none to save");
     check(saves_prefix_cache({"--host-context-mib", "0", "--host-context-mib", "8192"}) &&
               !saves_prefix_cache({"--host-context-mib", "8192", "--host-context-mib", "0"}),
           "the last occurrence decides, as in infernix-serve");
@@ -301,9 +328,102 @@ void test_kept_prefix_cache_needs_a_host_tier() {
         const Answer without = service.post(model + "/preview", {{"args", Json::array({"--host-context-mib", "0"})}});
         check(without.status == 200 && !holds(without.body["argv"], "--prefix-cache-file"),
               "IC-D16: the command of a configuration with --host-context-mib 0 names no prefix cache file");
+        const auto warned = [](const Answer& answer, const char* text) {
+            const Json& warnings = answer.body["warnings"];
+            return std::any_of(warnings.begin(), warnings.end(),
+                               [text](const Json& warning) { return warning.get<std::string>().starts_with(text); });
+        };
+        const char* const refused = "--host-context-mib 0 is refused";
+        check(warned(without, refused), "...and its preview says that this model refuses it");
         const Answer with = service.post(model + "/preview", {{"args", Json::array({"--host-context-mib", "4096"})}});
         check(with.status == 200 && holds(with.body["argv"], "--prefix-cache-file"),
               "...and that of one with a Host tier does");
+        check(!warned(with, refused), "...without that warning");
+        const Answer scoring = service.post(model + "/preview",
+                                            {{"args", Json::array({"--causal-scoring", "--prefix-cache-save-mins", "30"})}});
+        check(scoring.status == 200 && !holds(scoring.body["argv"], "--prefix-cache-file") &&
+                  !warned(scoring, "--prefix-cache-save-mins"),
+              "a scoring server's command names no prefix cache file, and its preview asks for none");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
+// The prefix cache file the launcher keeps for a model is in the preview, in "Will it fit?" and in an exported script as
+// it is in the load: without it infernix-serve refuses a configuration that also saves the cache while serving.
+void test_every_command_names_the_kept_prefix_cache() {
+    const fs::path data = fresh_dir("infernix-launcher-service-kept-everywhere");
+    {
+        Service service(data, {{"persist_prefix_cache", true}}, g_self);
+        const std::string model = service.model();
+        const std::string file  = path_utf8(data / "launcher-prefix-cache" / (std::string(kKey) + ".cache"));
+        const Json args         = Json::array({"--max-context", "8192", "--prefix-cache-save-mins", "30"});
+        const Answer plan       = service.post(model + "/plan", {{"args", args}});
+        check(plan.status == 200 && plan.body["error"].is_null() && plan.body["fits"] == true,
+              "the plan takes what the load takes, got " + plan.body.dump());
+        check(plan.status == 200 && plan.body["report"].is_object() && holds(plan.body["report"]["arguments"], file),
+              "...with the file the load would name");
+        const Answer preview = service.post(model + "/preview", {{"args", args}});
+        check(preview.status == 200 && holds(preview.body["argv"], file), "the preview names it");
+        check(service.put(model + "/config", {{"args", args}}).status == 200, "the configuration is saved");
+        for (const char* shell : {"cmd", "sh"}) {
+            const Answer script    = service.get(model + "/script?shell=" + shell);
+            const std::string text = script.status == 200 ? script.body.value("text", "") : std::string();
+            check(text.find("--prefix-cache-file") != std::string::npos && text.find(file) != std::string::npos,
+                  std::string("the script names it (") + shell + "), got " + text);
+            // Read back it is another configuration's: that one gets a file of its own.
+            const Answer read = service.post("/launcher/api/scripts/import", {{"text", text}, {"file_name", std::string("export.") + (*shell == 's' ? "sh" : "bat")}});
+            check(read.status == 200 && read.body["commands"].size() == 1 && read.body["commands"][0]["args"] == args,
+                  "an exported script read back keeps the first configuration's cache file: " + read.body.dump());
+        }
+        check(service.get(model + "/config").body["args"] == args, "the configuration itself does not take it in");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
+// `--flag=value`, which the form reads and infernix-serve refuses as an unknown argument, is two arguments wherever
+// parameters enter the launcher, and in a configuration an earlier launcher saved as it was typed.
+void test_equals_forms_reach_the_server_as_two_arguments() {
+    const fs::path data = fresh_dir("infernix-launcher-service-equals");
+    const Json typed    = Json::array({"--max-context=65536", "--kv-dtype=int8"});
+    const Json passed   = Json::array({"--max-context", "65536", "--kv-dtype", "int8"});
+    const auto starts   = [&passed](const Json& arguments, std::size_t at) {
+        return arguments.is_array() && arguments.size() >= at + passed.size() &&
+               std::equal(passed.begin(), passed.end(), arguments.begin() + static_cast<std::ptrdiff_t>(at));
+    };
+    {
+        Service service(data, Json::object(), g_self);
+        const std::string model = service.model();
+        const Answer plan       = service.post(model + "/plan", {{"args", typed}});
+        check(plan.status == 200 && plan.body["report"].is_object() && starts(plan.body["report"]["arguments"], 1),
+              "the plan passes two arguments, got " + plan.body.dump());
+        const Answer preview = service.post(model + "/preview", {{"args", typed}});
+        check(preview.status == 200 && starts(preview.body["argv"], 2), "so does the preview");
+        const Answer saved = service.put(model + "/config", {{"args", typed}});
+        check(saved.status == 200 && saved.body["args"] == passed, "they are saved so, got " + saved.body.dump());
+        const Answer script = service.post("/launcher/api/scripts/import",
+                                           {{"file_name", "run.sh"}, {"text", "infernix-serve model.infernix --max-context=65536 --kv-dtype=int8\n"}});
+        check(script.status == 200 && !script.body["commands"].empty() && script.body["commands"][0]["args"] == passed,
+              "and read so from a script, got " + script.body.dump());
+    }
+    {
+        // As an earlier launcher saved it.
+        const fs::path memory = data / "infernix-launcher.json";
+        std::string text;
+        {
+            std::ifstream in(memory, std::ios::binary);
+            text = Json::parse(in).dump();
+        }
+        const std::string split = passed.dump();
+        const std::size_t at    = text.find(split);
+        check(at != std::string::npos, "the saved parameters are in the memory file");
+        if (at != std::string::npos) {
+            text.replace(at, split.size(), typed.dump());
+            std::ofstream(memory, std::ios::binary | std::ios::trunc) << text;
+            Service service(data, Json::object(), g_self);
+            check(service.get(service.model() + "/config").body["args"] == passed, "a configuration saved with the = form launches with two arguments");
+        }
     }
     std::error_code ignored;
     fs::remove_all(data, ignored);
@@ -421,6 +541,8 @@ void test_usage_of_an_attached_server() {
         server.add_row("launcher-2");
         {
             Service service(data, Json::object());
+            check(service.post("/launcher/api/attach", {{"port", server.port()}, {"take_control", true}}).status == 400,
+                  "health and metrics alone do not confer process control");
             check(attach(service, server) && server.read_again(), "the launcher attaches and reads the server's rows");
             check(counted(service)["requests"] == 0, "IC-D22: requests served before the attach are not counted, got " +
                                                          counted(service).dump());
@@ -562,11 +684,57 @@ void test_remote_management_opens_with_a_restart() {
     fs::remove_all(data, ignored);
 }
 
+// A body sent as a web form, which `curl -d` does unless told otherwise, is read up to 8 KiB: a longer one is refused for its
+// content type, in the form the route's clients read. As JSON it reaches the route, and so does a short form.
+void test_a_long_form_body_names_the_content_type() {
+    const fs::path data = fresh_dir("infernix-launcher-service-form");
+    {
+        Service service(data, Json::object());
+        const auto post = [&service](const char* path, std::size_t size, const char* type) {
+            auto http         = service.client();
+            const auto result = http.Post(path, std::string(size, 'x'), type);
+            Answer out;
+            if (!result) { return out; }
+            out.status = result->status;
+            out.body   = Json::parse(result->body, nullptr, false); // an empty body: discarded, no object
+            return out;
+        };
+        const char* const form = "application/x-www-form-urlencoded";
+        const auto names_type  = [](const Answer& answer) {
+            return answer.status == 415 && answer.body.is_object() &&
+                   answer.body["error"].value("message", "").find("Content-Type: application/json") != std::string::npos;
+        };
+        const Answer chat = post("/v1/chat/completions", 9000, form);
+        check(names_type(chat) && chat.body["error"].value("code", "") == "unsupported_content_type" &&
+                  chat.body["error"].value("type", "") == "invalid_request_error",
+              "a long chat body sent as a form: " + std::to_string(chat.status));
+        const Answer messages = post("/v1/messages", 9000, "application/x-www-form-urlencoded; charset=UTF-8");
+        check(names_type(messages) && messages.body.value("type", "") == "error", "...and on the Anthropic route");
+        const Answer managed = post("/launcher/api/unload", 9000, form);
+        check(names_type(managed), "...and on the management API");
+        for (const auto& [size, type] : {std::pair{9000, "application/json"}, std::pair{100, form}}) {
+            const Answer read = post("/v1/chat/completions", static_cast<std::size_t>(size), type);
+            check(read.status == 400 && read.body.is_object() && read.body["error"].value("code", "") == "invalid_json",
+                  "a body the launcher reads reaches the route: " + std::to_string(read.status));
+        }
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // A launcher here asks its server for a plan, and before that for its --help and --option-table, which this one
+    // does not give: its options are then not restricted.
+    if (const std::vector<std::string> arguments(argv + 1, argv + argc); !arguments.empty()) {
+        return std::find(arguments.begin(), arguments.end(), "--plan") != arguments.end() ? plan_stand_in(arguments) : 1;
+    }
+    g_self = fs::absolute(argv[0]);
     const std::vector<std::pair<const char*, void (*)()>> tests = {
         {"kept prefix cache", test_kept_prefix_cache_needs_a_host_tier},
+        {"kept prefix cache everywhere", test_every_command_names_the_kept_prefix_cache},
+        {"equals forms", test_equals_forms_reach_the_server_as_two_arguments},
         {"changes", test_changes_keep_the_other_parameters},
         {"new configuration", test_new_configuration_from_the_defaults},
         {"loading", test_a_load_is_not_a_pending_switch},
@@ -575,6 +743,7 @@ int main() {
         {"cors", test_relayed_answers_have_one_cors_origin},
         {"restore defaults", test_restore_defaults_lists_again},
         {"remote management", test_remote_management_opens_with_a_restart},
+        {"form body", test_a_long_form_body_names_the_content_type},
     };
     for (const auto& [name, test] : tests) {
         try {

@@ -52,8 +52,13 @@ enum class ModelKind {
 [[nodiscard]] bool keeps_experts_offloaded(const Args& args);
 
 // Whether these launch parameters leave a prefix cache that --prefix-cache-file can save: infernix-serve refuses that
-// option without prefix reuse (--no-prefix-reuse) and without the Host tier it saves (--host-context-mib 0).
+// option without prefix reuse (--no-prefix-reuse) and without the Host tier it saves (--host-context-mib 0), and a
+// scoring server (--causal-scoring) has no prefix cache.
 [[nodiscard]] bool saves_prefix_cache(const Args& args);
+
+// Whether infernix-serve refuses these launch parameters for their --host-context-mib 0: every family but Qwen3.5's keeps
+// the prefix cache's snapshots in RAM alone.
+[[nodiscard]] bool refuses_zero_host_tier(const ScannedModel& model, const Args& args);
 
 // Whether this model, with these launch parameters, takes --max-context auto: offloaded experts (an offloaded model, or
 // keeps_experts_offloaded) share the VRAM the KV pool would take, so infernix-serve refuses it there.

@@ -23,7 +23,9 @@ backend, and binds and prepares only the selected features and their shared depe
 
 An Engine's purpose is fixed at startup. CausalScoring is used for offline text scoring;
 `CausalScoreCore` calls the Program serially, each window uses temporary State and Main KV, and it does
-not enter the Generation Scheduler or the context cache.
+not enter the Generation Scheduler or the context cache. A score that fails inside the Program (not one it refuses) has it
+recovered before the next one starts (`recover_after_failure`, as a failed unit of generation does), and a Program that
+cannot be recovered scores nothing more.
 Scoring-only staging is allocated only when CausalScoring starts.
 
 ### 1.1 Architecture, instance and weights
@@ -163,6 +165,18 @@ the Ops own the canonical term arithmetic (`include/infernix/ops/lora.h`) in an 
 and refuse a parent format without one by name. An adapter instance keeps the kernel's own arithmetic (a zero `B`
 returns the no-adapter kernel's bits) and the no-adapter instance is the kernel as it was, so `--lora` changes no
 route and costs nothing without it. Planning counts each site's `U` in the workspace the call uses.
+
+An adapter's other parts have one owner each, shared by the model families. `artifact/peft_experts.h` reads a mixture's expert
+factors in every published form, and `models/expert_lora_bank.h` packs them once (`ops::ExpertLoraFactors`): the device copy
+serves the experts' kernels, the host copy the CPU expert engine. `ops/expert_lora.h` owns their arithmetic, one source for CUDA
+and AVX2, so placement changes no bit. The experts' gate/up kernels call it through a hook in an instance of their own. A
+shared expert that the artifact stores in the routed bank is a further entry of the same launches. The down rows' terms join the pass
+where they cost least, always with the same bits: Qwen4-35B's BF16 narrow down pass, the combine of a call of 17 columns or more
+(rank 4 at most), else a step of their own behind the experts (inside the exact narrow down passes they measured no faster on
+Flash-Next and Qwen4-35B, 2026-12-24). `models/token_lora.h` holds
+the output head's and the token embedding's factors, and `ops/moe_lora.h` what a resident mixture's Op takes. Qwen4's
+hyper-connection updates and whole router rows are merged into the Parameters' matrices at the start
+(`models/qwen4/execution/merged_lora.h`).
 
 A loop adapter (`--loop-adapter`, [Looped Qwen3.8-27B](../looped-qwen.md)) is read and checked by the Qwen3.5 load
 plan (`models/qwen3_5/load/loop.h`). With two or more passes, the text configuration's layers are the adapter's
@@ -658,7 +672,7 @@ no cached prefix that external requests could hit.
 | Native parameters and fixed model calls | the family's `execution/` |
 | Program planning, stores, context and model transactions | the family's `program/` |
 | Frontend and model state layout | the family's `frontend/`, and `state/` where it has one |
-| What the frontends share | `src/models/*.h`: published output and stop strings (`published_output.*`), a turn's matcher (`turn_grammar.*`), tool choice and marker grammars (`tool_policy.*`), the reasoning-loop guard (`reasoning_loop.*`), the media cache |
+| What the frontends share | `src/models/*.h`: published output and stop strings (`published_output.*`), a turn's matcher (`turn_grammar.*`), tool choice and marker grammars (`tool_policy.*`), the types of a tool's parameters (`tool_parameter_types.*`), the reasoning-loop guard (`reasoning_loop.*`), the media cache |
 | Tensors, arenas, graphs, physical KV and raw transfers | `src/core/` |
 | Generic artifact framing and materialization | `src/artifact/` |
 | Closed compute and state-transition Ops | `src/ops/`, `include/infernix/ops/` |

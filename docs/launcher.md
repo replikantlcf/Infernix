@@ -7,9 +7,9 @@ stops the current `infernix-serve`, starts the requested model with its saved co
 forwards the request to it, as LM Studio does.
 
 The launcher runs no inference itself. It supervises one `infernix-serve` process at a time on a
-private loopback port and relays requests and streamed answers to it. The server never outlives
-the launcher: if the launcher ends without stopping it (a crash, a forced kill), the system ends
-the server too, on Windows and Linux, so it does not keep holding the GPU.
+private loopback port and relays requests and streamed answers to it. If the launcher crashes or
+is forcibly closed, Windows and Linux end its child server too, freeing the GPU. A server you
+[started separately](#attach-to-a-running-server) can survive a launcher crash.
 
 ## Start
 
@@ -31,6 +31,7 @@ The console prints the addresses and the browser opens the web UI:
 | Option | Meaning |
 |---|---|
 | `--host H`, `--port N` | listen address for this run (default: the saved settings, `127.0.0.1:1234`) |
+| `--take-over N` | [Take control of a running server](#attach-to-a-running-server) on local port N instead of autoloading a model. Quitting the launcher stops it. |
 | `--data-dir DIR` | the folder of the launcher's memory file and logs (default below) |
 | `--serve FILE` | the `infernix-serve` to run (default: the one beside the launcher) |
 | `--no-browser` | do not open the web UI |
@@ -160,25 +161,40 @@ One page, top to bottom:
 
 ### Attach to a running server
 
-An `infernix-serve` you started yourself (from a script, say) can be shown here without the launcher
-running it: **Attach…** (with no model loaded) asks for its port on 127.0.0.1 and, optionally, its log
-file (start it with `--log-file`; without one its log stays in its own console). The launcher checks
-that an `infernix-serve` answers there (`/health` and `/metrics?format=json`), takes its model id from its
-`/v1/models`, and then:
+With no model loaded, choose **Attach…** on the dashboard and enter the port of a ready
+`infernix-serve` on 127.0.0.1. The launcher needs a different port of its own. Both modes keep the
+same server process, loaded model and caches. The launcher reads `/health`, `/metrics?format=json`
+and `/v1/models`, shows live statistics and lists the model first. Requests naming that model or
+no model, routes to the loaded model and the pin go to it. You can follow a log file from its
+last 256 KiB. The server keeps its original console. Idle unload is disabled because clients can
+still use the server directly.
 
-- shows its status, gauges, memory, statistics and requests, as for a model it runs, and follows its log
-  file from its last 256 KiB (the server process's memory and CPU are not shown: the launcher has no handle
-  on the process);
-- routes requests that name its model, or none, to it, as do model routes to the loaded model and the
-  pin, and lists it first in `/v1/models`;
-- refuses to switch models while attached, including through Load and `/models/load`.
-  Requests naming another model receive `409 model_attached`. The attached server keeps its GPU memory.
-  The launcher never stops or restarts it. Idle unload and watchdog restarts are disabled.
+**Read-only** is the default. **Detach** and quitting the launcher leave the server running.
+The launcher has no process CPU or RAM readings and never stops or restarts the server. It refuses
+other loads, including `/models/load`, and answers requests for another model with
+`409 model_attached`. If the server stops answering for the watchdog's hang timeout, the launcher
+detaches and reports the incident.
 
-**Detach** (the Unload button) ends the attachment; the server keeps running. A server that stops
-answering for the watchdog's hang timeout (Settings) is detached the same way, with an incident on the
-dashboard (**The attached infernix-serve stopped answering**), and not restarted. Attaching is refused
-on the launcher's own port or while a model of its own is loaded or loading.
+**Take control** makes the launcher responsible for the running process. Turn it on in **Attach…**
+or start the launcher with the server's port, for example `infernix-launcher --take-over 8080`.
+The startup option replaces autoload for this run and fails if the server cannot be claimed.
+The management API accepts `POST /launcher/api/attach` with `{"port":8080,"take_control":true}`.
+Omit `take_control` for read-only access. If already attached read-only, detach first.
+
+- The dashboard shows **Managed**, process CPU and RAM, and follows the server's `--log-file`
+  automatically unless you specify a different file.
+- **Unload**, switching models and an orderly launcher exit stop the server, including any
+  requests sent directly to it. The normal stop timeout and watchdog apply. Keep the original
+  console open. If the launcher itself crashes, the original process can keep running and
+  another launcher can take control of it.
+- **Restart** and watchdog recovery start a managed child with the original executable, arguments,
+  working folder and port. The child inherits the launcher's environment. Keep any referenced
+  config files in place. This creates no saved library configuration.
+- Use a standalone server built with takeover support, running under the same user on Windows
+  (same session) or Linux (with /proc and pidfd support). The launcher checks a local, exclusive
+  handoff for the server's instance id. A port alone cannot authorize a stop. Older servers and
+  servers managed by a different launcher only support read-only attachment. Both modes need
+  direct access to metrics and models, so leave `--api-key` off on the server.
 
 ## Model folders and detection
 
@@ -268,7 +284,7 @@ input under **Vision**. Automatic vision offload keeps the tower in RAM.
 Each model's page edits its launch parameters, the `infernix-serve` options after the artifact
 path. The form and the **Launch parameters** text are two views of the same list: a control changes
 its option in the text, an edit to the text moves the controls, and options without a control are
-kept. The form shows only what the model takes. Which options each model kind (Qwen3.5 dense, Qwen3.5-MoE with
+kept (`--option=value` is saved as two arguments, the only form `infernix-serve` reads). The form shows only what the model takes. Which options each model kind (Qwen3.5 dense, Qwen3.5-MoE with
 resident or offloaded experts, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2, Mistral 5 Nano, Muse Glimmer 1.5) takes is the Engine's one option table
 (`include/infernix/option_table.h`), which the launcher reads from the `infernix-serve` it runs (`--option-table`),
 with the model kinds and the `model_type` each is known by;
@@ -309,7 +325,10 @@ less common options are under **More options**, which stays open while one of th
 browser remembers which sections are open. A control appears only for a model it applies to and
 only when the installed `infernix-serve` lists its option.
 [`tests/test_launcher_option_coverage.py`](../tests/test_launcher_option_coverage.py) fails when an
-option of the server has no control.
+option of the server has no control. A number outside its option's limits, typed or saved, is said to be under its box.
+The limits, the values of the lists and the defaults given as numbers are repeated in
+[`tests/fixtures/launcher_option_limits.json`](../tests/fixtures/launcher_option_limits.json): that test compares the
+form with it, and `tests/test_option_matrix.cpp` what the server accepts, refuses and defaults to.
 
 **Help text.** Each control's **?** tooltip says what the option does and what it changes, with the
 server's default (what `infernix-serve` does without the option); where the model's default
@@ -355,7 +374,8 @@ configuration saved by an earlier launcher alike. When the artifact is in a
 model folder (by path, else by file name), the import replaces one of that model's configurations
 or becomes a new named one; otherwise the launcher says which artifact it needs. **Download as .bat**
 and **Download as .sh** (in the **⋮** menu) write the configuration as a `.bat` (Windows; UTF-8, with
-every argument quoted for cmd) or `.sh` that runs `infernix-serve` directly, with its model id.
+every argument quoted for cmd) or `.sh` that runs `infernix-serve` directly, with its model id and, where **Keep each
+model's prefix cache** is on, the file the launcher keeps for it.
 
 **Will it fit?** asks the installed `infernix-serve` to size the configuration without loading it
 (`infernix-serve --plan`): the VRAM it would take (weights, DFlash2's draft screen, the adapters (a LoRA adapter's
@@ -377,6 +397,13 @@ cut lanes' copies of the residual are counted.
 **Speculative decoding.** **Off** writes `--spec off` when the server lists `off` among its `--spec`
 values (such a server speculates when `--spec` is absent, and the field then shows **Auto**);
 with an older server, which decodes plainly without the flag and refuses `off`, Off removes it.
+A choice also changes the options that go with the drafter, which the server refuses beside another one. Off removes
+the draft length, the drafter artifact, the draft trees, the forced proposal head and automatic n-gram copies (on the
+Qwen3.5 and Qwen3.6 models, which copy only beside a drafter, every n-gram option). A named drafter keeps the options
+it takes: one that reads no artifact removes `--draft-model`, and one that needs an artifact names the newest in the
+library that fits (it cannot be chosen when there is none). Auto takes the default configuration's companion again.
+**Draft tokens** takes a number only beside a named drafter, which needs a number or `auto`; Auto chooses the length
+itself. Naming a DFlash2 companion while another drafter or Off is chosen returns to Auto, which reads it.
 
 **Idle unload.** Minutes without requests after which this configuration's server is stopped (the
 next request loads it again); **Settings → Idle unload** is the default for configurations that do
@@ -395,7 +422,8 @@ Defaults per family ([recommended settings per model](cli.md#recommended-setting
 | Inkling 2 Mini | `--max-context auto`; for an artifact without the DSpark drafter, the DFlash2 companion found (`--draft-model`: `--spec auto` then drafts with it; beside DSpark it is left for you to choose, DSpark being faster in the agentic replay) |
 
 No family sets `--host-context-mib`: `infernix-serve`'s default (`auto`) gives the Host prefix cache all the RAM
-the model and its experts leave beyond `--ram-free-mib` ([serving guide](serving.md)).
+the model and its experts leave beyond `--ram-free-mib` ([serving guide](serving.md)). Only the Qwen3.5 and Qwen3.6
+models take `0` there; on the others the server refuses it, and the command preview says so.
 
 A 27B keeps all of its KV cache on the GPU, so its context is what the GPU holds beside the
 weights: the launcher sets `--max-context auto`, and the server sizes the context at startup to the
@@ -444,7 +472,9 @@ Downloads run one repository at a time, each file in 64 MiB pieces over several 
 (**Settings → Downloads**), into `<file>.part`. Pausing, a dropped connection or a launcher restart
 resumes where it stopped (a piece counts as done once it is on the disk). A finished file is checked
 against Hugging Face's hash (an LFS file's SHA-256, else its git blob id) and renamed into place;
-the destination becomes a model folder and is scanned. A Hugging Face token (settings, `HF_TOKEN`, or the `huggingface-cli login` token file) is sent for gated repositories.
+the destination becomes a model folder and is scanned. A job that resumes checks the files it had
+already finished again (with **verify** on): one that changed meanwhile is left as it is and the job
+fails (an update fetches it again). A Hugging Face token (settings, `HF_TOKEN`, or the `huggingface-cli login` token file) is sent for gated repositories.
 A file's `.part` and its record belong to one job: a download of a file that another unfinished job (queued,
 running, paused or failed) already holds is refused, and cancelling a job never removes another job's partial files.
 
@@ -566,6 +596,9 @@ OpenAI and Anthropic SDKs. **Endpoints**, at the top of every page, copies eithe
   sent), which ties the server's per-request figures to the launcher's record even when clients'
   labels repeat, and `X-Infernix-Request-Label: launcher-<n>` unless the client sent its own label;
   the answer carries `X-Infernix-Request-Id: <n>`.
+- A request body is sent with `Content-Type: application/json`. One sent as a web form (what `curl -d` sends without that
+  header) is read up to 8 KiB; a longer one is answered `415 unsupported_content_type`, as by `infernix-serve`. The
+  launcher takes bodies of up to 512 MiB (`413 request_too_large` beyond).
 - Stored Responses (`previous_response_id`, `GET /v1/responses/{id}`) live in the running server and
   end with it: after a switch, earlier response ids are unknown.
 
@@ -737,7 +770,9 @@ For a load that did not fit, the banner lists changes worked out from the server
 model's parameters, most effective first: for VRAM, the largest context that fits by the server's
 own plan (`infernix-serve --plan`, run once the failed server's memory is free and before the next
 load starts; the suggestions show a second or so after the error, and a plan not done in 20 s leaves
-the estimate), giving up the 1 GiB of VRAM headroom, one request at a time, INT8 KV
+the estimate), or a KV capacity given in tokens back to `auto`, since a shorter context alone does not make that
+pool smaller (with offloaded experts both are lowered together), giving up the 1 GiB of VRAM headroom, one request at
+a time, INT8 KV
 when it was BF16; for RAM, more RAM left free with automatic expert sizing (`--ram-free-mib`,
 `--expert-ram-mib auto`) and a smaller Host prefix cache (`--host-context-mib`); and how much other
 programs hold. **Apply** makes a change in the configuration's parameters as they are then, so several can be applied
@@ -796,7 +831,7 @@ can be written.
 | Model routes | none | requested-name patterns to configurations |
 | Unknown model names | use the loaded model | or reject them |
 | Default model, load on start | none, off | the model for unknown names when none is loaded; load it (else the last one) at startup |
-| Keep each model's prefix cache | off | adds `--prefix-cache-file` in the data folder for every model, except a configuration that names its own file or keeps no cache to save (`--no-prefix-reuse`, or `--host-context-mib 0`) |
+| Keep each model's prefix cache | off | adds `--prefix-cache-file` in the data folder for every model, except a configuration that names its own file or keeps no cache to save (`--no-prefix-reuse`, `--host-context-mib 0` or `--causal-scoring`) |
 | Download connections, verify | 8, on | parallel connections per file; hash check |
 | Log folder | the launcher's folder | the event log, the request-content log and `serve-logs/` (the logs apply at once; `serve-logs/` from the next load) |
 | Record request and response contents | off | `infernix-launcher-requests.jsonl` ([Event log](#event-log)) |
@@ -840,7 +875,8 @@ instead, so the form shows every control.
 [`tools/launcher/launcher_check.py`](../tools/launcher/launcher_check.py) runs a launcher against it
 and checks the features (configurations, model ids, environment, the memory breakdown, script export
 and import, the fit plan, keep-alive streams, routes and the pin, prompt progress, usage, API keys
-and sign-in, chats, idle unload), attaching to a server it did not start (`attach`) and the watchdog, the event log and the request log, and, on Windows, that a launcher
+and sign-in, chats, idle unload), read-only attachment (`attach`), taking control of a running server
+(`takeover`), the watchdog, the event log and the request log, and, on Windows, that a launcher
 started on a console without a window still stops its server in order. Its groups configure the first Qwen3.8-27B in `--models`, for which every check was written, else the
 first supported model; a check of an option that model does not take (the n-gram archive
 off Qwen3.5) or that needs two models is then skipped by name in its summary.

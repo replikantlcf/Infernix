@@ -28,6 +28,7 @@ constexpr int kSpins = 1 << 19;
 // The widest prompt call the team shares. A prompt call of 30 to 1,500 columns misses hundreds of experts that few of its columns
 // read, 121 us each on the link, while the team, 43 us for one column and 127 for eight, sat idle.
 constexpr int kSharedPromptColumns = 1535;
+static_assert(kMaxVerifyColumns <= kCpuSharedColumns); // --a8-activations: the GPU sums as the CPU does up to there
 static_assert(kSharedPromptColumns <= moe::kMaxCpuCallColumns);
 
 // What a miss costs on either side. The team streams a one-column expert at the memory's speed when it runs alone; beside the
@@ -98,7 +99,7 @@ eo::CpuRateReading measure(ProbeRecords records, const eo::CpuPlacement& placeme
 }
 
 eo::SettledCpuRates rates(const EngineOptions& options, std::string identity,
-                          const eo::CpuPlacement& placement, ProbeRecords records, float clamp) {
+                          const eo::CpuPlacement& placement, ProbeRecords records, float clamp, std::string& unsaved) {
     const auto path = cpu_rate_path(options);
     // kernels=2: the 2026-12-21 team, 3: over down matrices in the tall form. A rate saved for another one does not
     // describe this one.
@@ -118,7 +119,7 @@ eo::SettledCpuRates rates(const EngineOptions& options, std::string identity,
     if (options.cpu_rates_saved) { pause = [] {}; }
     const auto result = eo::settle_cpu_rates([&] { return measure(records, placement, clamp, options.a8_activations); },
                                              pause, prior ? &*prior : nullptr);
-    if (!path.empty() && !eo::overlapped_engine(engines)) { eo::save_cpu_rate_reference(path, key, result); }
+    if (!path.empty() && !eo::overlapped_engine(engines)) { unsaved = eo::save_cpu_rate_reference(path, key, result); }
     return result;
 }
 
@@ -158,10 +159,12 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
     const auto placement = eo::cpu_placement(switches, kWorkers);
     const auto clamp = model_.config.relu2_clamp;
     std::vector<Service::Layer> layers;
-    for (const auto& layer : model_.layers) {
+    for (std::size_t i = 0; i < model_.layers.size(); ++i) {
+        const auto& layer = model_.layers[i];
         if (layer.bank) {
             layers.push_back({.records = reinterpret_cast<const std::uint8_t*>(layer.bank->records),
-                              .record_stride = layer.bank->record_stride, .refs = layer.bank->tall_refs});
+                              .record_stride = layer.bank->record_stride, .refs = layer.bank->tall_refs,
+                              .lora = model_.lora.experts ? model_.lora.experts->host(i) : nullptr});
         }
     }
     if (layers.empty() || layers.size() != sources_.size() || !placement.workers) {
@@ -187,7 +190,11 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
     // is contiguous for at least the staging window.
     const auto link = measure_h2d_bytes_per_second(records.front().record, staging.data,
                                                    tier_ ? stride : staging.bytes, 3);
-    const auto cpu = rates(options, identity, placement, records, clamp);
+    std::string unsaved;
+    const auto cpu = rates(options, identity, placement, records, clamp, unsaved);
+    if (!unsaved.empty()) {
+        expert_diagnostic(DiagnosticLevel::Warning, "Mistral 5 CPU rates not saved, the next start measures them again, " + unsaved);
+    }
     const auto share = eo::link_share_256(switches, link, cpu.experts, static_cast<double>(stride));
     // The tier reads an expert that is not in RAM from the SSD first: its prompt calls stay on the GPU. So do those whose experts round
     // their inputs to MXFP8 (--a8-activations): sharing was measured with 16-bit experts. A prompt call that borrows

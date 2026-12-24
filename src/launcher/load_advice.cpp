@@ -60,14 +60,34 @@ void vram_suggestions(const ScannedModel& model, const Args& args, const PlanFig
     const std::uint64_t context     = context_length(args);
     const std::uint64_t lanes       = number_flag(args, "--max-concurrency").value_or(1);
     const std::optional<KvShortfall> kv = kv_shortfall(figures);
-    if (kv) {
+    // A pool given in tokens keeps its size whatever the context: a shorter context alone frees nothing. auto takes what
+    // resident models leave free; with offloaded experts it is a whole context for every lane, which is no less, so
+    // there the two are lowered together (below).
+    const std::optional<std::uint64_t> pool = number_flag(args, "--kv-capacity");
+    const bool offloaded                    = model.offloaded_experts || keeps_experts_offloaded(args);
+    if (pool && !offloaded) {
+        LoadSuggestion follow{"Let the KV capacity follow the free VRAM",
+                              "--kv-capacity " + std::to_string(*pool) + " reserves that many tokens whatever the context" +
+                                  (kv ? ": " + gib(kv->minimum) + " with its workspace, where " + gib(kv->available) +
+                                            " is free beside the weights"
+                                      : std::string()) +
+                                  ". auto takes what the model leaves free.",
+                              {{"--kv-capacity", "auto"}}};
+        // auto holds at least one context, beside a headroom of up to 1 GiB that a pool given in tokens does not keep.
+        const std::uint64_t fit = kv ? fitting_context(*pool, kv->minimum, kv->available - kGiB) : 0;
+        if (fit >= kMinContext && fit < context) {
+            follow.title += " and lower the context to " + thousands(fit) + " tokens";
+            follow.changes.push_back({"--max-context", std::to_string(fit)});
+        }
+        out.push_back(std::move(follow));
+    } else if (kv) {
         const std::uint64_t fit = fitting_context(context, kv->minimum, kv->available - kv->headroom);
         if (fit >= kMinContext && fit < context) {
             out.push_back({"Lower the context to " + thousands(fit) + " tokens",
                            "At " + thousands(context) + " tokens the KV cache and its workspace need " + gib(kv->minimum) +
                                " beside the weights; " + gib(kv->available - kv->headroom) +
                                " is free after the headroom (--max-context " + std::to_string(fit) + ").",
-                           {{"--max-context", std::to_string(fit)}}});
+                           lower_context(args, fit)});
         }
         if (kv->headroom > 0) {
             const bool enough = kv->minimum <= kv->available;
@@ -82,21 +102,27 @@ void vram_suggestions(const ScannedModel& model, const Args& args, const PlanFig
         const std::uint64_t half = std::max<std::uint64_t>(context / 2 / kStep * kStep, kMinContext);
         out.push_back({"Lower the context to " + thousands(half) + " tokens",
                        "The KV cache grows with --max-context" +
-                           std::string(model.offloaded_experts ? " (with offloaded experts it is --max-context x "
-                                                                 "--max-concurrency, and the expert cache takes the rest)"
-                                                               : "") +
+                           std::string(pool        ? " and --kv-capacity, which is lowered with it"
+                                       : offloaded ? " (with offloaded experts it is --max-context x "
+                                                     "--max-concurrency, and the expert cache takes the rest)"
+                                                   : "") +
                            ".",
-                       {{"--max-context", std::to_string(half)}}});
+                       lower_context(args, half)});
     }
     if (lanes > 1) {
-        out.push_back({"Serve one request at a time",
-                       "Each of the " + std::to_string(lanes) +
-                           " lanes keeps its own state and draft buffers (--max-concurrency 1).",
-                       {{"--max-concurrency", "1"}}});
+        LoadSuggestion one{"Serve one request at a time",
+                           "Each of the " + std::to_string(lanes) +
+                               " lanes keeps its own state and draft buffers (--max-concurrency 1).",
+                           {{"--max-concurrency", "1"}}};
+        // A pool of several contexts is more than one lane may have (Mistral 5 Nano refuses it).
+        if (pool && *pool > context) { one.changes.push_back({"--kv-capacity", "auto"}); }
+        out.push_back(std::move(one));
     }
-    const std::optional<std::string> kv_dtype = flag_value(args, "--kv-dtype");
+    // Without the option the cache is BF16, on Muse Glimmer 1.5 INT8 already.
+    const std::string kv_dtype =
+        flag_value(args, "--kv-dtype").value_or(model_kind(model) == ModelKind::MuseGlimmer ? "int8" : "bf16");
     // The lossless route keeps K and V exactly: the Engine refuses any other --kv-dtype there.
-    if ((!kv_dtype || *kv_dtype == "bf16") && !has_flag(args, "--lossless")) {
+    if (kv_dtype == "bf16" && !has_flag(args, "--lossless")) {
         out.push_back({"Store the KV cache as INT8",
                        "Half the size of the default BF16 cache, and the format Infernix recommends (--kv-dtype int8).",
                        {{"--kv-dtype", "int8"}}});
@@ -145,6 +171,14 @@ void ram_suggestions(const ScannedModel& model, const Args& args, const PlanFigu
 
 } // namespace
 
+std::vector<FlagChange> lower_context(const Args& args, std::uint64_t context) {
+    std::vector<FlagChange> changes         = {{"--max-context", std::to_string(context)}};
+    const std::uint64_t now                 = context_length(args);
+    const std::optional<std::uint64_t> pool = number_flag(args, "--kv-capacity");
+    if (pool && now != 0) { changes.push_back({"--kv-capacity", std::to_string(std::max(*pool * context / now, context))}); }
+    return changes;
+}
+
 PlanFigures plan_figures(const Json& report) {
     PlanFigures figures;
     if (!report.is_object()) { return figures; }
@@ -177,14 +211,31 @@ std::optional<std::string> classify_load_failure(std::string_view error) {
     // infernix-serve binds its port exclusively and exits before loading when it cannot
     // ("cannot bind HOST:PORT: the port is in use ..." or a port Windows refuses).
     if (text.find("cannot bind ") != std::string::npos) { return std::string("port"); }
-    static const std::regex vram(
-        R"(automatic KV capacity requires|Engine runtime reservation requires|does not fit in device memory|cudaErrorMemoryAllocation|CUDA out of memory|\bVRAM\b|device memory)",
-        std::regex::icase);
+    // Each memory failure by its own words, not by the word VRAM or RAM: a refused option names it too ("Qwen3.5 applies
+    // --vram-headroom-mib only with --kv-capacity auto"). System memory first: a refused page lock ends in the driver's
+    // "out of memory" as well.
     static const std::regex ram(
-        R"(\bRAM\b|page-lock|pinned|host memory|bad_alloc|commit limit|paging file)", std::regex::icase);
-    if (std::regex_search(text, vram)) { return std::string("vram"); }
+        R"(asks for more Host RAM|needs RAM for at least|pinned expert slots|page-lock only|could (not )?be page-locked|)"
+        R"(page-locking [0-9.]+ GiB more|cudaHostRegister of|cudaMallocHost failed|VirtualAlloc of|mmap of|)"
+        R"(exceed available RAM|exceeds available host commit|the pinned weights and the Host tier need|)"
+        R"(of physical (Host )?memory is available|bad_alloc|bad allocation|commit limit|paging file)",
+        std::regex::icase);
+    static const std::regex vram(
+        R"(KV (capacity|headroom) requires|runtime reservation requires|(does|do) not fit in (the free )?device memory|)"
+        R"(cudaErrorMemoryAllocation|out of (device )?memory|exceeds? available VRAM|exceeded startup VRAM|)"
+        R"(of VRAM is free|in the free VRAM|fits the free device memory|more than the planned memory|)"
+        R"(sysmem fallback|placed device memory in system RAM)",
+        std::regex::icase);
     if (std::regex_search(text, ram)) { return std::string("ram"); }
+    if (std::regex_search(text, vram)) { return std::string("vram"); }
     return std::nullopt;
+}
+
+std::string load_failure_text(std::string error, const std::vector<LogRecord>& records) {
+    for (const LogRecord& record : records) {
+        if (record.level != "warn") { error += "\n" + record.text; }
+    }
+    return error;
 }
 
 std::vector<LoadSuggestion> suggest_port_fixes(int port, bool fixed) {

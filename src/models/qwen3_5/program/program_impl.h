@@ -354,6 +354,10 @@ struct HybridPublished {
     // from what was cached before it (superseded snapshots are evicted first).
     std::vector<HybridSuperseded> superseded;
     std::uint64_t saves = 0; // the cache file's saves at its admission
+    // For the count of prompt tokens it made reusable (FinishResult::cache_created_prompt_tokens), once it was paused: what
+    // its first binding reused, and its deepest snapshot up to the pause.
+    std::optional<std::uint32_t> first_reuse;
+    std::uint32_t deepest_paused = 0;
 };
 
 // A paused request: its ledger, frontier and request-level state. Its lane's state and KV were
@@ -446,6 +450,11 @@ struct HybridLaneState : HybridPublished {
     std::uint32_t publish_frontier = std::numeric_limits<std::uint32_t>::max();
     // Its logits went non-finite (set by the commit that discards its row): the release withdraws what it published.
     bool withdraw = false;
+    // The Engine's idle pass: it prepares the conversation's next turn and does not move it on, so what it resumed from (the
+    // last turn's start, or its reply) stays behind its snapshots until a client's request resumes at one of them.
+    bool background = false;
+    runtime::prefix_cache::SnapshotRef pass_source; // the same, once a snapshot of the pass keeps it
+    runtime::prefix_cache::SnapshotRef source_snapshot; // what it resumed from, whatever has become of it since
 };
 
 class ProgramImpl {
@@ -703,6 +712,9 @@ public:
     std::optional<PinnedHostBuffer> unpackable_flags;
     void clear_unpackable(const SequenceState& sequence) const noexcept;
     [[nodiscard]] bool take_unpackable(const SequenceState& sequence) const noexcept;
+    // Before a lane is released or paused, with the device synchronized: a flag no sampled round has read (the request
+    // ends or pauses inside its prompt) marks what the request published for withdrawal. Returns whether it is marked.
+    bool withdraw_unpackable(const SequenceState& sequence) noexcept;
 
     VisionHandoffState vision_handoff;
     std::array<SequenceState, kMaximumConcurrency> sequences;
@@ -911,6 +923,10 @@ public:
     void write_ablation_lane(const SequenceState& state, bool cut);
     // The cut call of an eager prompt pass of `lane` (AblateCutCall::None or All by its request's gate).
     [[nodiscard]] execution::AblateCutCall prompt_cut_call(std::uint32_t lane) const noexcept;
+    // Whether the lane's prompt calls take a --lora adapter's terms (TextContext::lora_columns).
+    [[nodiscard]] bool adapts_prompt(std::uint32_t lane) const noexcept {
+        return !parameters.model.options().dynamic_lora || prompt_cut_call(lane) == execution::AblateCutCall::All;
+    }
     [[nodiscard]] std::optional<AblationGateDecision> ablation_decision(const RequestControl& request) const;
     [[nodiscard]] std::vector<std::byte> ablation_scores() const;
     void take_ablation_scores(std::span<const std::byte> bytes) noexcept;
@@ -996,8 +1012,9 @@ public:
                     runtime::ExecutionTiming* failed_timing);
     // Log-probabilities of `tokens` and the unrestricted top token at the position after the
     // final-normalized `hidden`, from the same output-head projection the first token samples.
+    // `adapted`: with a --lora adapter's term on the head (adapts_prompt).
     [[nodiscard]] PromptReadout read_prompt_frontier(const Tensor& hidden,
-                                                     std::span<const TokenId> tokens);
+                                                     std::span<const TokenId> tokens, bool adapted);
 
     // ---- constrained generation (constraint.cpp) ----
     // One row of a round: the lane, its request's compiled constraint (null when
@@ -1137,6 +1154,8 @@ public:
     // (an echoing client) and its prompt's last tap (a client re-rendering the reply). Invalid
     // where none was published.
     std::array<runtime::prefix_cache::SnapshotRef, 2> hybrid_finished_sources_{};
+    // The snapshot that request resumed from: a hold that names it gives way to the finished request's own.
+    runtime::prefix_cache::SnapshotRef hybrid_finished_from_;
     // Tool-call holds: endpoints held after every queued request's source until their deadline,
     // the earliest deadline first.
     struct HybridToolHold {
@@ -1270,6 +1289,11 @@ public:
     HybridSuperseded hybrid_supersede_resume(HybridLaneState& lane, std::uint32_t frontier,
                                              std::span<const TokenId> ledger);
     HybridSuperseded hybrid_supersede_tap(HybridLaneState& lane, std::uint32_t frontier);
+    // Whether a snapshot may keep the one its lane resumed from beside it (PrefixCacheIndex::keep_behind).
+    [[nodiscard]] bool hybrid_keeps_start() const noexcept;
+    // After a snapshot of the idle pass: its source stays behind it, unless the Host tier had no room for both (`written`).
+    void hybrid_keep_pass_source(HybridLaneState& lane, SequenceState& sequence, runtime::prefix_cache::SnapshotRef snapshot,
+                                 bool written);
     // The deeper snapshot was not published (no slot, no image, a dropped tap, a failed
     // publication): what it superseded is the lineage's resume point again, unless the lane has
     // published a deeper snapshot since.

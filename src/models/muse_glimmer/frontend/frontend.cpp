@@ -23,7 +23,6 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -45,7 +44,11 @@ void checkpoint(const PreparationControl& control) { check_preparation_control(c
 
 Json object(std::string_view source, std::string_view context) {
     if (!text::json_object_text(source)) { throw std::invalid_argument(std::string(context) + " must be a JSON object"); }
-    return text::parse_json_numbers(source).value;
+    try {
+        return text::parse_json_numbers(source).value;
+    } catch (const Json::exception&) {
+        throw std::invalid_argument(std::string(context) + " must hold no number past the range of a double; send it as a string");
+    }
 }
 
 std::string_view role_name(ChatRole role) {
@@ -166,8 +169,8 @@ void register_tool(ToolDeclarations& out, const Json& entry, std::size_t index, 
     out.tools.push_back({name, schema, strict, index});
 }
 
-Json rendered_message(const ChatMessage& message, const PromptOptions& opts,
-                      const std::unordered_map<std::string, std::string>& history,
+// `answered`: the call a tool result answers, null for one whose call the conversation no longer holds. `reasoning`: a reply shows its own.
+Json rendered_message(const ChatMessage& message, bool reasoning, const ToolCall* answered,
                       std::vector<const OwnedMedia*>* media, MessageSource& source) {
     const bool typed = media && std::any_of(message.parts.begin(), message.parts.end(),
         [](const MessagePart& part) { return part.kind == MessagePartKind::Media; });
@@ -209,23 +212,26 @@ Json rendered_message(const ChatMessage& message, const PromptOptions& opts,
         }
     }
     Json out{{"role", role_name(message.role)}, {"content", typed ? std::move(typed_content) : Json(std::move(content))}};
-    if (message.role == ChatRole::Assistant && opts.preserve_thinking.value_or(true) &&
-            !message.reasoning_content.empty()) {
+    if (message.role == ChatRole::Assistant && reasoning && !message.reasoning_content.empty()) {
         out["reasoning_content"] = message.reasoning_content;
     }
     if (!message.tool_calls.empty()) {
         if (message.role != ChatRole::Assistant) { throw std::invalid_argument("Muse tool calls require assistant role"); }
         out["tool_calls"] = Json::array();
         for (const auto& call : message.tool_calls) {
+            // Empty arguments are a call without parameters.
             out["tool_calls"].push_back({{"id", call.id},
-                {"function", {{"name", call.name}, {"arguments", object(call.arguments_json, "Muse ATEM arguments")}}}});
+                {"function", {{"name", call.name},
+                              {"arguments", call.arguments_json.empty() ? Json::object() : object(call.arguments_json, "Muse ATEM arguments")}}}});
         }
     }
     if (message.role == ChatRole::Tool) {
-        const auto it = history.find(message.tool_call_id);
-        if (it == history.end()) { throw std::invalid_argument("Muse tool result has no matching call id"); }
         out["tool_call_id"] = message.tool_call_id;
-        out["name"] = it->second;
+        if (answered != nullptr) {
+            out["name"] = answered->name;
+        } else if (message.tool_call_id.empty()) { // else the template names the result by its id
+            out["name"] = "tool";
+        }
     }
     return out;
 }
@@ -296,35 +302,42 @@ Document context(const PromptInput& input, bool add_generation, std::vector<cons
 
     variables["messages"] = Json::array();
     doc.sources.resize(input.messages.size());
-    const auto add = [&](const ChatMessage& message, const std::unordered_map<std::string, std::string>& history) {
-        MessageSource& source = doc.sources[static_cast<std::size_t>(&message - input.messages.data())];
+    // preserve_thinking false leaves out the reasoning of the turns that are over: before the last user message, or all of a next turn's
+    // history whose reply calls no tool, as a user message will follow it. The template itself has no such option.
+    std::size_t over = 0;
+    if (opts.preserve_thinking == false) {
+        const auto user = std::find_if(input.messages.rbegin(), input.messages.rend(), [](const ChatMessage& m) { return m.role == ChatRole::User; });
+        const bool ends = opts.continuation == PromptContinuationMode::NextTurnHistory && !input.messages.empty() && input.messages.back().tool_calls.empty();
+        over            = ends ? input.messages.size() : static_cast<std::size_t>(input.messages.rend() - user);
+    }
+    const auto add = [&](const ChatMessage& message, const ToolCall* answered = nullptr) {
+        const auto index      = static_cast<std::size_t>(&message - input.messages.data());
+        MessageSource& source = doc.sources[index];
         source.rendered       = variables["messages"].size();
-        variables["messages"].push_back(rendered_message(message, opts, history, media, source));
+        variables["messages"].push_back(rendered_message(message, index >= over, answered, media, source));
     };
-    std::unordered_map<std::string, std::string> tool_history;
+    bool begun = false; // a user message or a reply came
     for (std::size_t i = 0; i < input.messages.size();) {
         const auto& msg = input.messages[i++];
-        if (msg.role == ChatRole::Tool) { throw std::invalid_argument("Muse tool result without a preceding call"); }
-        add(msg, tool_history);
+        // A trimmed conversation may begin with results whose calls are gone.
+        if (msg.role == ChatRole::Tool && begun) { throw std::invalid_argument("Muse tool result without a preceding call"); }
+        begun = begun || msg.role == ChatRole::User || msg.role == ChatRole::Assistant;
+        add(msg);
         if (msg.tool_calls.empty()) { continue; }
-        for (const auto& call : msg.tool_calls) {
-            if (call.id.empty() || call.name.empty() || !tool_history.emplace(call.id, call.name).second) {
-                throw std::invalid_argument("Muse assistant calls need distinct nonempty ids and names");
-            }
+        if (std::ranges::any_of(msg.tool_calls, [](const ToolCall& call) { return call.name.empty(); })) {
+            throw std::invalid_argument("Muse assistant calls need names");
         }
-        std::unordered_map<std::string_view, const ChatMessage*> replies;
+        // Each result answers the first call of its id that has none yet: calls without an id (the legacy function calls) in their order.
+        std::vector<const ChatMessage*> replies(msg.tool_calls.size());
         while (i < input.messages.size() && input.messages[i].role == ChatRole::Tool) {
             const auto& tool = input.messages[i++];
-            if (!std::any_of(msg.tool_calls.begin(), msg.tool_calls.end(),
-                    [&](const ToolCall& c) { return c.id == tool.tool_call_id; }) ||
-                    !replies.emplace(tool.tool_call_id, &tool).second) {
-                throw std::invalid_argument("Muse tool result does not identify exactly one call in this turn");
-            }
+            std::size_t call = 0;
+            while (call < replies.size() && (replies[call] != nullptr || msg.tool_calls[call].id != tool.tool_call_id)) { ++call; }
+            if (call == replies.size()) { throw std::invalid_argument("Muse tool result does not identify exactly one call in this turn"); }
+            replies[call] = &tool;
         }
-        for (const auto& call : msg.tool_calls) {
-            if (const auto it = replies.find(call.id); it != replies.end()) {
-                add(*it->second, tool_history);
-            }
+        for (std::size_t call = 0; call < replies.size(); ++call) {
+            if (replies[call] != nullptr) { add(*replies[call], &msg.tool_calls[call]); }
         }
     }
     doc.context = std::move(variables);
@@ -634,14 +647,14 @@ struct Frontend::Impl {
         return slots;
     }
 
-    // The prompt's media, in its order, each built once or taken from the cache. Images build side by side. A video's size is known
-    // only once it is decoded, so videos build one after the other, each with what the rest leave of the live bytes: a request never
-    // waits for bytes it holds itself.
+    // The prompt's media, in its order, each built once or taken from the cache; one that comes again takes the first one's, whether the
+    // cache kept it or not. Images build side by side. A video's size is known only once it is decoded, so videos build one after the
+    // other, each with what the rest leave of the live bytes: a request never waits for bytes it holds itself.
     std::vector<MediaTraits::Media> prepare_media(std::span<const OwnedMedia* const> media, const PreparationControl& control,
                                                   PromptPreparationStats& stats) const {
         const auto check = std::function<void()>([&] { checkpoint(control); });
         std::vector<MediaTraits::Key> keys;
-        std::vector<bool> repeated;
+        std::vector<std::size_t> first; // the first item that is the same: itself, unless it comes again
         std::uint64_t taken = 0; // by the images, then by the videos built so far, a repeated one once
         for (const OwnedMedia* item : media) {
             MediaTraits::Key key{.digest = sha256(item->bytes, check), .kind = item->kind};
@@ -651,8 +664,8 @@ struct Frontend::Impl {
                 key.long_side               = shrunk ? item->image_max_long_side : 0;
                 bytes                       = layout.packed_bytes();
             }
-            repeated.push_back(std::ranges::find(keys, key) != keys.end());
-            taken += repeated.back() ? 0 : bytes;
+            first.push_back(static_cast<std::size_t>(std::ranges::find(keys, key) - keys.begin()));
+            taken += first.back() == keys.size() ? bytes : 0;
             keys.push_back(key);
         }
         const std::uint64_t most = media_cache->live_capacity_bytes();
@@ -685,7 +698,12 @@ struct Frontend::Impl {
         };
         MediaCacheRequestStats cached;
         std::vector<MediaTraits::Media> out(media.size());
-        const auto finish = [&](std::size_t i) {
+        const auto finish = [&](std::size_t i) { // after the items before it
+            if (first[i] != i && !out[i]) {
+                out[i] = out[first[i]];
+                ++cached.hits;
+                cached.reused_patch_bytes += out[i]->patches.size();
+            }
             while (!out[i]) {
                 try {
                     out[i] = media_cache->await(pending[i], control, cached);
@@ -693,13 +711,13 @@ struct Frontend::Impl {
             }
         };
         for (std::size_t i = 0; i < media.size(); ++i) {
-            if (media[i]->kind == MediaKind::Image) { begin(i); }
+            if (media[i]->kind == MediaKind::Image && first[i] == i) { begin(i); }
         }
         for (std::size_t i = 0; i < media.size(); ++i) {
-            if (media[i]->kind == MediaKind::Image) { continue; }
+            if (media[i]->kind == MediaKind::Image || first[i] != i) { continue; }
             begin(i);
             finish(i);
-            taken += repeated[i] ? 0 : out[i]->patches.size();
+            taken += out[i]->patches.size();
             if (taken > most) { throw over(); } // one the cache held
         }
         for (std::size_t i = 0; i < media.size(); ++i) { finish(i); }

@@ -129,6 +129,7 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     const bool packed = row_rounds(o, d, d.lanes) && rows_packed(o, d);
     d.io_rows         = std::max({2 * d.lanes, d.tree_paths, packed ? kPackedColumns : 0});
     d.columns       = std::max(d.chunk, d.lanes * d.max_width);
+    d.route_columns = std::max(d.columns, d.chunk + kPairTailColumns);
     d.pages_per_row = (dim(o.max_context) + kPagedKVPageSize - 1) / kPagedKVPageSize;
     // Page counts in wide arithmetic: the token sum and its rounding overflow 32 bits at the largest options.
     const std::uint64_t kv_tokens = o.kv_capacity_tokens != 0
@@ -500,8 +501,8 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
            part(d.score_hidden) + part(d.gate_probe) + part(d.gate_lanes);
     // A resident residency holds only its tables (no route log or landing frames); they are its own allocations.
     b.residency            = o.resident_experts ? 4ULL * c.stored_layers() * c.moe.experts
-                                                : ExpertResidency::table_bytes(expert_layout(c), d.columns);
-    b.residency_route      = o.resident_experts ? 0U : ExpertResidency::route_bytes(expert_layout(c), d.columns);
+                                                : ExpertResidency::table_bytes(expert_layout(c), d.route_columns);
+    b.residency_route      = o.resident_experts ? 0U : ExpertResidency::route_bytes(expert_layout(c), d.route_columns);
     // The resident mode's Vision encode window (design §15B): an offloaded Program lends its frames instead.
     b.vision_window        = part(o.resident_experts ? o.resident_vision_window_bytes : 0U);
     b.block                = block;
@@ -678,7 +679,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         // A topped-up pool's range (a member of its own: none of the elastic pool's growth and shrinking applies).
         kv_top_up_vmm_ = std::make_unique<VmmRange>(device_.device, plan_.kv, kKvChunkBytes);
         kv_span_       = DeviceSpan{kv_top_up_vmm_->base(), plan_.kv};
-        if (!map_kv(*kv_top_up_vmm_, plan_.kv_floor_pages)) {
+        if (!runtime::expert_offload::map_kv_chunks(*kv_top_up_vmm_, kv_chunks(plan_, plan_.kv_floor_pages),
+                                                    device_.stream, runtime::expert_offload::KvMapping::FixedFloor)) {
             throw std::runtime_error("Qwen4: the KV pool's pages do not fit");
         }
         allocated += kv_top_up_vmm_->mapped_bytes();
@@ -879,8 +881,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         const auto policy = experts_format != QType::NVFP4_MUL && experts_format != QType::FP8_E4M3FN_B128
                                 ? ExpertResidency::VramPolicy::Adaptive
                                 : ExpertResidency::VramPolicy::Lfru;
-        residency_ = std::make_unique<ExpertResidency>(expert_layout(c_), std::move(banks), record_stride, columns_,
-                                                       device_.device, host_strides, policy);
+        residency_ = std::make_unique<ExpertResidency>(expert_layout(c_), std::move(banks), record_stride,
+                                                       plan_.route_columns, device_.device, host_strides, policy);
         if (!csf_banks.empty()) { residency_->set_csf(csf_banks, parameters_.layers.front().moe.bank->shape()); }
     }
     frames_ = std::make_unique<runtime::expert_offload::ElasticFrames>(
@@ -1222,6 +1224,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
             return static_cast<std::uint32_t>(std::min<std::uint64_t>(cap, std::max<std::uint64_t>(cpu_jobs, upper)));
         }();
         std::vector<ops::offloaded_moe::CpuMissService::Layer> service_layers;
+        const LoraBinding* adapter = parameters_.model.lora();
         for (const execution::BlockParameters* stored : stored_layer_parameters()) {
             const execution::BlockParameters& layer = *stored;
             service_layers.push_back({.records       = reinterpret_cast<const std::uint8_t*>(layer.moe.bank->planes.records),
@@ -1232,7 +1235,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
                                       .ggml          = ggml_format(*layer.moe.bank),
                                       .decode_scales = layer.moe.bank->decode_scales.empty()
                                                            ? nullptr
-                                                           : layer.moe.bank->decode_scales.data()});
+                                                           : layer.moe.bank->decode_scales.data(),
+                                      .lora          = adapter != nullptr && adapter->experts ? adapter->experts->host(service_layers.size()) : nullptr});
         }
         cpu_service_ = std::make_unique<ops::offloaded_moe::CpuMissService>(
             std::move(service_layers),

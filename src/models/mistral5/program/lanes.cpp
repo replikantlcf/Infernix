@@ -253,7 +253,9 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
     } else if (pause_) {
         result.kind = ContextProgress::Kind::Pause;
         auto& l = lane(*pause_);
-        if (result.published) { capture_generated(l, pause_->lane, 1); }
+        result.request_timings     = l.timings;
+        result.request_speculative = l.speculation;
+        if (result.published) { capture_generated(l, pause_->lane, 1, true); }
         runtime::paged_prefix::CacheLedger::Paused published;
         release_prefix(l, result.published ? &published : nullptr);
         if (result.published) {

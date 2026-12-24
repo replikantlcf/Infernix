@@ -177,6 +177,10 @@ struct PrefixPublished {
     // evicted first), so a resend resumes from them.
     std::vector<runtime::prefix_cache::SnapshotRef> superseded;
     std::uint64_t saves = 0; // the cache file's saves at its admission
+    // For the count of prompt tokens it made reusable (FinishResult::cache_created_prompt_tokens), once it was paused: what
+    // its first binding reused, and its deepest snapshot up to the pause.
+    std::optional<std::uint32_t> first_reuse;
+    std::uint32_t deepest_paused = 0;
 };
 
 // One lane's prefix-cache state.
@@ -185,6 +189,7 @@ struct LanePrefix : PrefixPublished {
     // ResolvedExecutionOptions::publish_endpoint: a /v1/decide request's finish leaves no endpoint (its blocks and taps
     // still publish); a pause's own resume point is captured regardless (RX-1280).
     bool publish_endpoint = true;
+    bool background       = false; // ResolvedExecutionOptions::background: the idle pass does not move the conversation on
     std::vector<runtime::prefix_cache::NodeRef> path; // pinned once each: mapped, then published blocks
     std::uint32_t page_base = 0;                       // logical block of lane.pages[0]
     std::uint32_t deepest   = 0;                       // frontier of the lineage's deepest snapshot
@@ -393,6 +398,8 @@ inline constexpr std::int32_t kSampledDraftRanks = 4;
 struct DeviceLayout {
     std::int32_t lanes = 0, token_domain = 0, head_rows = 0, chunk = 0, mtp_k = 0, max_width = 1, columns = 0,
                  pages_per_row = 0, mtp_columns = 0;
+    // The widest call the expert cache's route log takes: a pair call joins a whole chunk and its tail (pair_ready).
+    std::int32_t route_columns = 0;
     // The widest rounds decode() forms (ProgramImpl::verify_rows / verify_columns / round_columns): the rows and
     // columns of its widest verification (0 without speculation), and every round's columns.
     std::int32_t verify_rows = 0, verify_columns = 0, round_columns = 0;
@@ -1353,6 +1360,8 @@ public:
     HostExpertTier* quiet_expert_tier() {
         if (!tier_ || !residency_ || in_transaction()) { return nullptr; }
         settle_deferred();
+        // A walk whose prompt needed no round after it (a reply of one token) leaves the slots its stream borrowed.
+        if (tier_->stream_slots() != 0 && !walk_.active && !tier_->round_open()) { residency_->abandon_round(); }
         if (tier_->round_open() || tier_->stream_slots() != 0 || residency_->loads_pending()) { return nullptr; }
         residency_->publish_promotions();
         return tier_.get();
@@ -1595,8 +1604,7 @@ private:
     // other allocation is independent of the lane count, so one more lane costs these frames.
     void report_lane_cost(std::int32_t lanes, std::uint64_t record_stride) noexcept;
 
-    // Reports the finished request's n-gram row traffic (design 12.4). Every row is read on the host
-    // before the call that consumes it is launched.
+    // Reports the finished request's n-gram row traffic and GPU waits (design 12.4).
     void report_ngram(const Lane& lane) noexcept;
 
     std::uint32_t* gate_ready() const { return static_cast<std::uint32_t*>(gate_host_.data()); }
@@ -2875,9 +2883,11 @@ private:
         root.plan = plan_prefill(prompt, 0, {}, base.reuse);
         return root;
     }
-    // `resume`: a paused request's binding or quote (its deepest state, and its first binding's PrefixFollow).
+    // `resume`: a paused request's binding or quote (its deepest state, and its first binding's PrefixFollow). `quoted`: a
+    // binding's source, which it takes or none.
     std::optional<PrefixSelection> prefix_select(const qwen3_5::PreparedPromptData& prompt, const BasePlanImpl& base,
-                                                 std::uint32_t lane, const ResumeStateImpl* resume = nullptr);
+                                                 std::uint32_t lane, const ResumeStateImpl* resume = nullptr,
+                                                 std::optional<runtime::prefix_cache::SnapshotRef> quoted = std::nullopt);
     void pc_make_room(std::uint32_t pages);
     // Whether a binding on lane `index` needing `pages` (its selection pinned) can get them from the cache: every
     // evictable cached page, those only in-flight transfers hold once they land, and the pool's growth. Always
@@ -3275,8 +3285,6 @@ private:
     // fixed pool's graph reserve (internal_reserve), for the driver's and lazily loaded modules' memory.
     static constexpr std::uint64_t kTopUpKeptBytes = 128ULL << 20;
 
-    // Maps (and zeroes) the chunks of `range` pages [0, pages) need; false when the device has no memory.
-    bool map_kv(VmmRange& range, std::uint32_t pages);
     // The most pages [0, n) whose chunks `range` has all mapped (from `from`, up to the pool's planned pages).
     [[nodiscard]] std::uint32_t kv_mapped_pages(const VmmRange& range, std::uint32_t from) const;
 
@@ -3486,6 +3494,10 @@ private:
     // rows (lanes + r - 1, r < kNgramTreeMaximumPaths).
     static constexpr std::uint32_t kUnpackableFlags = kMaximumConcurrency + kNgramTreeMaximumPaths - 1;
     PinnedHostBuffer unpackable_flags_{sizeof(std::int32_t) * kUnpackableFlags};
+    // --kv-dtype bf16p, before a lane is released or paused: waits for the calls that may still write the lane's flag (a
+    // prompt call of resident experts returns while it runs, and the next request of the lane clears the word), and one no
+    // sampled round has read (the request ends or pauses inside its prompt) marks what the request published for withdrawal.
+    void withdraw_unpackable(std::uint32_t index);
     [[nodiscard]] std::int32_t* unpackable_flag(std::uint32_t lane) const noexcept {
         return static_cast<std::int32_t*>(unpackable_flags_.data()) + lane;
     }
@@ -4158,14 +4170,28 @@ private:
     std::array<std::int32_t, kMaximumConcurrency> dflash_confident_{}; // per row: drafts above draft_min_p
     std::int32_t dflash_made_ = 0; // the drafts row 0's proposal made before its tail stopped (tail_gates)
     std::array<std::array<float, 8>, kMaximumConcurrency> dflash_confidence_{}; // per row: each draft's
+    // Whether the row's confidences follow from its own draws and its drafts are verified by the rejection rule (a sampled
+    // DSpine2 row): its round's length is then chosen draft by draft (sequential_draft_length).
+    [[nodiscard]] bool chained_confidence(const Lane& lane) const noexcept {
+        return plan_.dspine2 && lane.sampling.temperature > 0.0F && !lane.sampling.gumbel_max;
+    }
     // --draft-tokens auto: the calibrated length of row 0's proposal (draft_length.h), one draft more
     // every kProbeInterval rounds, so the deciles of longer drafts keep being measured.
     std::int32_t dflash2_auto_length(Lane& lane, std::int32_t most) {
-        // A tail that stopped early left its steps' cost out of the proposal's.
-        const double skipped = plan_.dspine2 ? kDSpine2TailStepCost * (dflash_k_ - dflash_made_) : 0.0;
-        std::int32_t best = runtime::speculative::calibrated_draft_length(
-            lane.dflash_calibration, std::span<const float>(dflash_confidence_[0].data(), static_cast<std::size_t>(most)),
-            most, dflash_draft_cost(), dflash_proposal_cost() - skipped);
+        const std::span<const float> confidences(dflash_confidence_[0].data(), static_cast<std::size_t>(most));
+        std::int32_t best = 0;
+        if (chained_confidence(lane)) {
+            // The whole tail's cost: where it stopped follows from the drafts this choice may not read.
+            best = runtime::speculative::sequential_draft_length(0, most, [&](std::int32_t k, std::int32_t known) {
+                return runtime::speculative::expected_draft_tokens(lane.dflash_calibration, confidences, k, known, kTailOnwardAcceptance) /
+                       (1.0 + dflash_proposal_cost() + dflash_draft_cost() * k);
+            });
+        } else {
+            // A tail that stopped early left its steps' cost out of the proposal's.
+            const double skipped = plan_.dspine2 ? kDSpine2TailStepCost * (dflash_k_ - dflash_made_) : 0.0;
+            best = runtime::speculative::calibrated_draft_length(lane.dflash_calibration, confidences, most, dflash_draft_cost(),
+                                                                 dflash_proposal_cost() - skipped);
+        }
         if (++lane.mtp_policy_rounds % kProbeInterval == 0) { best = std::min(best + 1, most); }
         return best;
     }
@@ -4175,6 +4201,10 @@ private:
     // copy is verified, so it bounds the width from below). `extents`: each row's drafts so far (at
     // most kPairMaxDrafts). One draft more every kProbeInterval pair rounds, as for one row.
     std::int32_t dflash2_pair_width(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> extents);
+    // Row `row`'s expected tokens with k drafts verified: `tokens[k]`, or for a sampled DSpine2 row (chained_confidence) what
+    // its first `known` confidences alone say. `extent`: its drafts.
+    [[nodiscard]] double known_tokens(std::size_t row, const Lane& lane, std::span<const double> tokens, std::int32_t extent,
+                                      std::int32_t k, std::int32_t known) const noexcept;
     // dflash2-rows (row_speculation_; DFlash2): rounds of two to rows_max_rows() rows, one proposal for every row and
     // one verify call of at most rows_columns() columns. Qwen4-35B-A3B's rounds of n rows at W columns a row cost (resident
     // Dense8, INT8 KV, sampled, ms a round from the rounds per wall second, 2026-12-04): 2 x 1 4.7, 2 x 2 6.4, 2 x 3 7.3,
@@ -4400,6 +4430,8 @@ private:
     std::vector<std::uint32_t> row_ids_;
     std::optional<std::uint32_t> transaction_lane_;
     std::optional<ResumeState> pause_; // the open Pause transaction's result
+    GenerationTimings pause_timings_;  // its request's times and drafting so far
+    SpeculativeStats pause_speculative_;
     bool replaying_ = false;           // the open binding replays toward a paused frontier
     std::uint64_t next_epoch_          = 0;
     std::uint64_t next_transaction_    = 0;

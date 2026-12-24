@@ -384,7 +384,7 @@ private:
     // The state after a reply, or at a pause past the prompt, under the keys of a later prompt that holds the reply: whether it is worth
     // keeping, at least `gain` tokens past the lane's deepest snapshot, and the snapshot. A failure costs the snapshot alone.
     [[nodiscard]] bool captures_reply(const Lane& l, std::uint32_t gain) const noexcept;
-    void capture_reply(Lane& l, std::uint32_t slot) noexcept;
+    void capture_reply(Lane& l, std::uint32_t slot, bool pausing = false) noexcept;
     // What a request may start from: its prompt, or a reply paused past it, whose last token is pending.
     [[nodiscard]] bool resumes_reply(const RequestBasePlan& base, const ResumeState* resume) const noexcept {
         return plan_.spec.replies && resume != nullptr && resume->frontier() >= base.limits.prompt_tokens;
@@ -425,7 +425,11 @@ private:
     // The last window a score computed: its keys and values stay in lane 0's pages and rings, for a window with the same beginning.
     struct ScoredWindow {
         Lane lane;
-        std::uint32_t saved = 0; // `rings` holds lane 0's after so many of its tokens; 0: nothing
+        // The first position whose sliding-window rows lane 0's rings still hold. Windows that go on from a cut leave it: the rows a
+        // longer window before them overwrote are lost to all of them.
+        std::uint32_t oldest = 0;
+        std::uint32_t saved  = 0; // `rings` holds lane 0's after so many of its tokens; 0: nothing
+        std::uint32_t saved_oldest = 0; // and `oldest` then
         std::optional<PinnedHostBuffer> rings;
     } scored_;
     std::uint64_t epoch_ = 0, serial_ = 0, pending_ = 0;

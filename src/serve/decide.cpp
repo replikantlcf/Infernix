@@ -45,13 +45,16 @@ void refuse_thinking(const Json& body) {
     const auto enabled = [](const Json& object, const char* key) {
         return object.contains(key) && object.at(key).is_boolean() && object.at(key).get<bool>();
     };
-    bool thinking = enabled(body, "enable_thinking");
+    const auto effortful = [](const Json& object) {
+        if (!object.contains("reasoning_effort") || !object.at("reasoning_effort").is_string()) { return false; }
+        const std::string effort = object.at("reasoning_effort").get<std::string>();
+        return effort != "none" && effort != "default" && effort != "auto";
+    };
+    bool thinking = enabled(body, "enable_thinking") || effortful(body);
+    // The template arguments ask the same as the body's own members.
     if (body.contains("chat_template_kwargs") && body.at("chat_template_kwargs").is_object()) {
-        thinking = thinking || enabled(body.at("chat_template_kwargs"), "enable_thinking");
-    }
-    if (body.contains("reasoning_effort") && body.at("reasoning_effort").is_string()) {
-        const std::string effort = body.at("reasoning_effort").get<std::string>();
-        thinking = thinking || (effort != "none" && effort != "default" && effort != "auto");
+        const Json& kwargs = body.at("chat_template_kwargs");
+        thinking           = thinking || enabled(kwargs, "enable_thinking") || effortful(kwargs);
     }
     if (thinking) {
         bad_request("a decision is read at the position its prompt ends, where a thinking prompt "
@@ -73,7 +76,8 @@ bool content_parts_shaped(const Json& state) {
 const Json* field(const std::string& id, const Json& object, const char* name, const char* alias) {
     const bool named   = object.contains(name) && !object.at(name).is_null();
     const bool aliased = alias != nullptr && object.contains(alias) && !object.at(alias).is_null();
-    if (named && aliased && object.at(name) != object.at(alias)) {
+    // The model reads the members in the order they were written, so another order is another value.
+    if (named && aliased && !json_values_equal(object.at(name), object.at(alias), JsonMemberOrder::Kept)) {
         refuse(id, std::string("\"") + name + "\" and its alias \"" + alias + "\" differ; send one of them",
                "conflicting_fields");
     }

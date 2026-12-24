@@ -68,6 +68,14 @@ inline constexpr std::uint32_t kReservedCpus = 4;
     return configured < room ? configured : room;
 }
 
+// The CPUs a default team is sized for: the logical CPUs the process may run on, or the CPU time it may use where a limit
+// holds it to less (core/cpu_topology.h process_cpu_limit; 0: none). Under a limit the workers and the threads they leave
+// kReservedCpus to spin just as long: more of them than the limit has CPUs would use it up part-way through each period,
+// and the kernel would stop the round thread with them until the next.
+[[nodiscard]] constexpr std::uint32_t team_cpus(std::uint32_t logical_cpus, std::uint32_t cpu_limit) noexcept {
+    return cpu_limit != 0 && (logical_cpus == 0 || cpu_limit < logical_cpus) ? cpu_limit : logical_cpus;
+}
+
 // Where the CPU expert team and the engine thread run.
 struct CpuPlacement {
     std::uint32_t workers = 0;          // the team's worker count
@@ -79,7 +87,7 @@ struct CpuPlacement {
     bool announce = false;
 };
 // The placement of a team of `configured` workers under the switches (by default unpinned; without
-// INFERNIX_TMP_CPU_PLACEMENT's count, default_workers of the process's logical CPUs). With
+// INFERNIX_TMP_CPU_PLACEMENT's count, default_workers of the process's team_cpus). With
 // `engine_isolate` (the Qwen3.5-122B's offloaded route: OffloadOptions::engine_isolate) the engine
 // thread takes the last core of the fastest class (both its logical CPUs), which no worker may use.
 [[nodiscard]] CpuPlacement cpu_placement(const OffloadSwitches& switches, std::uint32_t configured,
@@ -222,9 +230,9 @@ inline constexpr double kRateSettleRise  = 0.03; // a reading still recovering: 
 // (beside the saved expert state); nothing when there is none, or for another key. Read errors read as none.
 [[nodiscard]] std::optional<CpuRateReference> load_cpu_rate_reference(const std::filesystem::path& path, const std::string& key);
 // Records `rates` as `key`'s reference in `path` (the other keys' lines kept), dated today. Only a full, quiet settle
-// may write one (SettledCpuRates::confirmed empty, busy_share < 0). Write errors are ignored: a start without a
-// reference settles in full.
-void save_cpu_rate_reference(const std::filesystem::path& path, const std::string& key, const SettledCpuRates& rates);
+// may write one (SettledCpuRates::confirmed empty, busy_share < 0). Returns why it could not be written, empty when it was
+// or when there is nothing to record: the next start then settles in full.
+std::string save_cpu_rate_reference(const std::filesystem::path& path, const std::string& key, const SettledCpuRates& rates);
 // The machine part of a reference key: the CPU's brand string, its logical CPUs and the RAM's size in GiB.
 [[nodiscard]] std::string cpu_rate_machine_key();
 

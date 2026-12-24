@@ -57,13 +57,13 @@ token for token. It has the [archive](#retain-sources-through-compaction) and n-
 ## Automatic window
 
 `--ngram-draft-tokens auto` lets startup choose the window and the minimum match (12) the configuration was
-measured fastest with, and logs the result. `--spec auto`, the default, takes it by itself unless
+measured fastest with, and logs the result. `--ngram-min-match N` sets another minimum match beside it. `--spec auto`, the default, takes it by itself unless
 `--ngram-draft-tokens` is given; `0` turns copies off.
 
 | Model | Copies of up to | Where |
 |---|---:|---|
 | Qwen3.8-27B NVFP4 | 63 drafts, 31 in rounds of several requests | beside `--spec dflash2 --draft-tokens auto` |
-| Qwen4-35B-A3B | 15 | beside DFlash2, with the experts in VRAM |
+| Qwen4-35B-A3B | 15, 7 with `--reproducible` | beside DFlash2, with the experts in VRAM |
 | Muse Glimmer 1.5 | 63 | with or without its drafter; `--spec auto` takes them on one to four lanes |
 | Mistral 5 Nano | 7 | one request, INT8 KV |
 

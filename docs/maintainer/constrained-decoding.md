@@ -481,7 +481,11 @@ The same companion keeps a quoted call token in the answer's text. Before the fi
 grammar without a JSON answer, it tracks the text's Markdown code (`MarkdownCodeTracker`, the rules
 the output decoder applies): a `<tool_call>` token inside a fence, an indented code block or a code
 span stays text there, while one straight after a fence run (`MarkdownCodeTracker::quotes_token`) opens a
-call. The decoder publishes its spelling
+call. A call written inside a code span still open may be a real one, which the decoder settles by what follows
+it (`SpanCalls`); the companion follows it with the same reader, so a token in one of its values, a call that the
+value quotes, stays text to both. A `</think>` token in the answer, which publishes nothing, is text to the
+companion's code state, so the output session hands the decoder a stand-in for it (`kHiddenClose`) and both open a
+later call at the same token. The decoder publishes a quoted call token's spelling
 as content, streamed or whole. Masking the token inside code instead would change what the model
 writes; until 2026-10-31 the grammar opened a call at any such token (candidates SY-01, TM-03).
 
@@ -614,7 +618,8 @@ answer(C) is `<|message_model|><|content_text|>` C `<|end_message|>`; text is a 
 (text, tool_error, invoke_tool_text) and free text; calls is one call block, then more when parallel. A call block
 is `<|message_model|>` the tool's name (optional, as the chat template writes it) `<|content_invoke_tool_json|>`
 `{"name": NAME, "args": ARGS}` `<|end_message|>`, one alternative per callable tool, ARGS the tool's schema when
-it is strict (its root must be an object) or any object; the call JSON, like a JSON answer, takes whitespace in
+it is strict (its root must be an object, whose properties are put in the order of their names, the template's `dictsort`, so
+that the next prompt repeats the call) or any object; the call JSON, like a JSON answer, takes whitespace in
 runs of at most 32. Under `required` or a named choice a supplied JSON answer schema is still built and checked
 (its masks unused), so its errors are the submit's, as with Qwen. The tool policy is selected as §4.3's
 (`select_tool_policy`), and the frontend's refusals are the Qwen ones (custom stops, raw output, preserved special

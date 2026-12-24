@@ -10,7 +10,8 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Hint } from "@/components/ui/tooltip";
-import { getFlag, getFlagValues, setFlag, setFlagValues, type TakesValue } from "@/lib/args";
+import { getFlag, getFlagValues, rangeProblem, setExcluding, setFlagValues, type TakesValue } from "@/lib/args";
+import { typedValue, type AutoRule } from "@/lib/speculation";
 import { baseName, cleanPath, cn } from "@/lib/utils";
 
 export const UNSET = "__unset__";
@@ -25,7 +26,7 @@ interface Base {
   usage?: string;
   /** A less common option: listed under the section's "More options" (open while one is set). */
   more?: boolean;
-  /** A switch's opposites: turning it on clears them (two flags that force opposite choices). */
+  /** Options the server refuses beside this one, or a switch's opposites: setting it clears them. */
   excludes?: string[];
 }
 
@@ -36,8 +37,15 @@ export type Control =
    * through cleanPath (a pasted "Copy as path" loses its quotes), with Browse beside the box. */
   | (Base & { kind: "text"; placeholder?: string; mono?: boolean; wide?: boolean; path?: "file" | "new-file" | "folder" })
   | (Base & { kind: "select"; options: { value: string; label: string }[]; unsetLabel: string })
-  /** "auto" or a number. */
-  | (Base & { kind: "auto"; placeholder?: string; autoDefault?: boolean })
+  /** "auto" or a number. `rule`: which of them the other parameters allow now. */
+  | (Base & {
+      kind: "auto";
+      placeholder?: string;
+      min?: number;
+      max?: number;
+      autoDefault?: boolean;
+      rule?: (args: readonly string[], takesValue: TakesValue) => AutoRule;
+    })
   /** A repeatable option: names separated by spaces or commas, written once per name. */
   | (Base & { kind: "list"; placeholder?: string });
 
@@ -216,10 +224,16 @@ export function CommitInput({
   );
 }
 
+/** A number outside its option's limits, typed or saved: said here, before a load fails on it. */
+function RangeNote({ value, min, max }: { value: string; min?: number; max?: number }) {
+  const problem = rangeProblem(value, min, max);
+  return problem === null ? null : <div className="mt-1 text-xs text-warning">{problem}</div>;
+}
+
 export function ControlField({ control, form }: { control: Control; form: FormContext }) {
   const { args, setArgs, takesValue } = form;
   const current = getFlag(args, control.flag, takesValue);
-  const set = (value: string | boolean | null) => setArgs(setFlag(args, control.flag, value, takesValue));
+  const set = (value: string | boolean | null) => setArgs(setExcluding(args, control.flag, value, control.excludes ?? [], takesValue));
 
   switch (control.kind) {
     case "switch":
@@ -228,14 +242,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
           <div className="flex sm:justify-end">
             <Switch
               checked={current !== undefined}
-              onCheckedChange={(checked) =>
-                setArgs(
-                  (checked ? (control.excludes ?? []) : []).reduce(
-                    (next, other) => setFlag(next, other, null, takesValue),
-                    setFlag(args, control.flag, checked, takesValue),
-                  ),
-                )
-              }
+              onCheckedChange={set}
               aria-label={control.label}
             />
           </div>
@@ -254,6 +261,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
             ariaLabel={control.label}
             onCommit={(value) => set(value.length > 0 ? value : null)}
           />
+          <RangeNote value={typeof current === "string" ? current : ""} min={control.min} max={control.max} />
         </Row>
       );
     case "text": {
@@ -327,6 +335,8 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
     case "auto": {
       const text = typeof current === "string" ? current : "";
       const isAuto = text === "auto";
+      const rule = control.rule?.(args, takesValue);
+      const cleared = rule?.cleared ?? null;
       return (
         <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag} form={form}>
           <div className="flex items-center gap-2">
@@ -335,17 +345,26 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
               placeholder={isAuto ? "auto" : (control.placeholder ?? "default")}
               ariaLabel={control.label}
               className={cn(isAuto && "opacity-60")}
-              onCommit={(value) => set(value.length > 0 ? value : isAuto ? "auto" : null)}
+              // A number already there can still be cleared.
+              disabled={rule !== undefined && !rule.numbers && (isAuto || text.length === 0)}
+              onCommit={(value) => {
+                const next = typedValue(rule, value, isAuto);
+                return next === undefined ? false : set(next);
+              }}
             />
             <label className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
               <Switch
                 checked={isAuto}
-                onCheckedChange={(checked) => set(checked ? "auto" : null)}
+                // Off would leave nothing the server takes: a number in the box replaces auto.
+                disabled={rule !== undefined && (isAuto ? cleared === "auto" : !rule.auto)}
+                onCheckedChange={(checked) => set(checked ? "auto" : cleared)}
                 aria-label={`${control.label}: auto`}
               />
               auto
             </label>
           </div>
+          <RangeNote value={text} min={control.min} max={control.max} />
+          {rule?.note ? <div className="mt-1 text-xs text-muted-foreground">{rule.note}</div> : null}
         </Row>
       );
     }

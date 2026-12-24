@@ -269,6 +269,12 @@ page group g
 Planes have Engine-lifetime-stable backing but need not form one contiguous blob. A page group is the
 smallest Device unit of allocation, reservation, reference and transfer.
 
+For Qwen4 with resident experts and KV top-up, the initial pool stays mapped until teardown.
+Adjacent 2 MiB chunks of this fixed portion share a CUDA mapping of up to 128 MiB to reduce
+serial driver calls at shutdown. Allocation pressure halves the run down to a single chunk.
+Holes between planes stay unbacked. Top-up still maps each new chunk separately so spill
+rollback can return it, as does the elastic pool for independent shrinking.
+
 Physical IDs can be in any order. The allocator can prefer returning contiguous IDs to improve locality,
 but correctness, admission and kernel launch topology do not depend on contiguity. Fixed-size page
 groups produce no variable-size external fragmentation and need no Device compaction.
@@ -343,7 +349,10 @@ so the same memory holds 1.31 times the tokens and attention reads 392 bytes a r
 lossless row cannot hold every row (pigeonhole): a row with more values outside its exponent window than its side
 record holds has no packed form, and the request that appended it fails (runtime::PendingRowFailure::UnpackableKv,
 withdrawing what it published); no row of 38 million in the 27B's and 35B-A3B's KV over 41K-83K-token prompts had one
-(candidates §41). Every writer packs through `ops/kv_cache/bf16p_codec.cuh` (`kv_cache_append`, and Qwen3.8-Flash-Next's
+(candidates §41). A sampled round reads the flag, and so does the lane's release or pause, for a request that ends or
+pauses before its first token: what it published goes, and a paused one computes its prompt again, which fails at its next
+sampled round if the row still has no packed form. Every writer packs through `ops/kv_cache/bf16p_codec.cuh`
+(`kv_cache_append`, and Qwen3.8-Flash-Next's
 fused `qsa_prepare`), and every reader decodes a packed row to exactly the bf16 storage's K (BF16) and V (FP16) before
 its arithmetic (the dense causal attention's tiles, `softmax_attention/dense/causal_cache/bf16/packed_tile_io.cuh`;
 QSA's decode and prompt kernels, in shared memory, or for a prefill chunk a sequence unpacked once into scratch for

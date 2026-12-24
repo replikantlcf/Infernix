@@ -616,7 +616,8 @@ infernix-serve <artifact>.infernix --ngram-volume <volume>.ngram --kv-dtype int8
   Either way the team leaves four of the process's logical CPUs to the engine, the CUDA runtime
   and the OS: a 16-vCPU host runs 12 workers. With 16 workers on 16 logical CPUs the spinning
   threads starved each other and the IQ3_S decoded 61-87 tok/s, against 189-217 with 8 (the
-  startup log notes a reduced team).
+  startup log notes a reduced team). In a container a CPU limit (`docker run --cpus`) counts
+  where it is lower: `--cpus 8` runs four workers.
 - On Windows the engine opts its process out of power throttling. Windows otherwise slows a
   process it considers in the background (a server whose console is not in front, a job without a
   window) and moves its threads to efficiency cores; a hidden run decoded 37.6 tok/s at 8K throttled
@@ -650,11 +651,24 @@ infernix-serve <artifact>.infernix --ngram-volume <volume>.ngram --kv-dtype int8
   ([serving](serving.md#live-metrics)).
 - After each request the engine logs two Debug lines (`--log-level debug`): the expert cache's
   hit rate, and the request's n-gram row traffic (`n-gram rows: N requested, H% host-cache hits,
-  R NVMe reads, T ms of reads`, and with speculation `; G gated rounds: R NVMe reads (T ms) behind the gate, the GPU
+  R NVMe reads, T ms of reads`, and for gated rounds even with `--spec off` `; G gated rounds: R NVMe reads (T ms) behind the gate, the GPU
   waited in W (mean X us)`). The row cache outlives requests, so repeated text hits it, while new
   text reads most of its rows from the volume. Rows missing from that cache are read while the
   GPU starts the round (draft tokens' rows while the verification round starts), so most of that
   read time is hidden.
+
+### Diagnosing slow n-gram reads
+
+For Flash-Next and Qwen4-35B-A3B, run `infernix-serve` with `--log-level debug --log-file infernix.log`.
+In plain decode and verification, a warning after a publication taking over 100 ms shows both the
+host time to publish the rows and the time spent reading the volume. Those intervals can overlap
+GPU work. The request summary reports GPU waits separately.
+
+During gated prefill, plain decode and verification the GPU stops polling for rows after 500 ms on
+Windows or 120 s elsewhere. The host still waits for the read to return. A GPU timeout reports
+`GPU timed out waiting for n-gram rows`, fails the affected requests and clears the prefix cache.
+The Engine can serve subsequent requests. If this recurs, try `--ngram-residency ram` when the table
+fits alongside the experts. A CUDA error after a driver reset alone cannot identify a slow read.
 
 ## N-gram table in RAM
 
@@ -845,6 +859,13 @@ entry and cross-pass mixers, with its rank-16 updates of the core's and coda's p
 experts. On the QAD artifacts, whose shared expert lives in the routed expert bank, the adapted visits run it as dense
 16-bit-activation projections of the same stored weights. What it computes,
 the checks and the measurements are in [Looped Qwen3.8-Flash-Next](looped-qwen.md#looped-qwen38-flash-next).
+
+## LoRA adapters
+
+`--lora FOLDER` applies a Hugging Face PEFT adapter at runtime. It may change the routed experts too, and an expert gives the same
+result from VRAM, RAM or the CPU. The modules are [Qwen4-35B-A3B's](lora.md#qwen4-35b-a3b) at this model's sizes, with the
+[mixture parts, the head and the embedding](lora.md#mixtures-the-output-head-and-the-embedding). An adapter against refusals is best
+used with a gate ([dynamic LoRA](../README.md#dynamic-ablation)).
 
 ## Prefix cache
 

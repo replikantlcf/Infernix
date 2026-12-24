@@ -294,6 +294,25 @@ int main() {
             check(frontend.prepare(PromptInput{.messages = hi}).data().tools == nullptr, "no tools, nothing callable");
         }
 
+        // A client that keeps tools of its own gets free calls to any name it can send back, of the length its protocol gives.
+        {
+            const auto prompt = frontend.prepare(PromptInput{.messages = hi, .options = {.tool_jsons = {kWeather}, .open_tool_names = true}});
+            const auto calls = [&](const std::string& name) {
+                auto session = frontend.make_output_session(prompt, {}, {.tool_name_max_length = 200}, {}, {},
+                                                            {.constraints = infernix::ToolConstraintMode::Automatic});
+                std::vector<TokenId> turn{t.tool_calls};
+                for (const TokenId id : frontend.tokenize_text(name)) { turn.push_back(id); }
+                turn.push_back(t.args);
+                for (const TokenId id : frontend.tokenize_text("{}")) { turn.push_back(id); }
+                turn.push_back(t.eos);
+                (void)session.preview_model(turn, 1000, infernix::FinishReason::OutputLimit);
+                (void)session.commit_preview();
+                return session.take_tool_calls().size();
+            };
+            check(calls("get_weather") == 1 && calls("mcp__a__b") == 1 && calls(std::string(200, 'n')) == 1, "a call the client can send back");
+            check(calls("functions.get_weather") == 0 && calls(std::string(201, 'n')) == 0, "a call the client cannot send back");
+        }
+
         // Tools a message loads are written where they arrive, in [AVAILABLE_TOOLS]' JSON, and later turns are accepted.
         {
             const std::string late = R"({"type": "function", "function": {"name": "late_tool", "description": "Runs late.", "parameters": {"type": "object"}}})";
@@ -343,6 +362,110 @@ int main() {
             check(std::find(kept.begin(), kept.end(), t.system) != kept.end(), "an instruction after a user message stays one");
         }
 
+        // A reply that was only thinking comes back without content: the conversation goes on as if it were not there.
+        {
+            const auto body = [&](std::vector<ChatMessage> messages) {
+                try {
+                    return frontend.encode(PromptInput{.messages = std::move(messages), .options = {.tool_jsons = {kWeather}}}).ids;
+                } catch (const std::exception& error) {
+                    std::cerr << error.what() << '\n';
+                    return std::vector<TokenId>{};
+                }
+            };
+            ChatMessage text = msg(ChatRole::Assistant, "");
+            text.parts.push_back(infernix::MessagePart{.text = {}});
+            const ChatMessage ask = msg(ChatRole::User, "q"), next = msg(ChatRole::User, "again"), note = msg(ChatRole::System, "Be brief.");
+            const ChatMessage call = call_reply("abc123def", "get_weather"), result = tool_result("abc123def", "sunny");
+            const ChatMessage answer = msg(ChatRole::Assistant, "A.", "r");
+            for (const ChatMessage& empty : {msg(ChatRole::Assistant, ""), text}) {
+                const std::pair<std::vector<ChatMessage>, std::vector<ChatMessage>> histories[] = {
+                    {{ask, empty, next}, {ask, next}},
+                    {{ask, empty}, {ask}},
+                    {{ask, call, result, empty, next}, {ask, call, result, next}},
+                    {{ask, empty, note, next}, {ask, note, next}},
+                    {{ask, answer, empty, note, next}, {ask, answer, note, next}}};
+                for (const auto& [with, without] : histories) {
+                    const auto ids = body(with);
+                    check(!ids.empty() && ids == body(without), "a conversation with an empty reply");
+                }
+            }
+            // The last message of a continuation is the reply itself.
+            check(!refusal([&] {
+                       (void)frontend.encode(PromptInput{
+                           .messages = {ask, text}, .options = {.continuation = infernix::PromptContinuationMode::ContinueFinalAssistant}});
+                   }).empty(),
+                  "an empty message to continue");
+        }
+
+        // Histories the APIs accept whose calls and results do not pair one to one, as the publisher's validation asks.
+        {
+            const auto body = [&](std::vector<ChatMessage> messages) {
+                try {
+                    return frontend.encode(PromptInput{.messages = std::move(messages), .options = {.tool_jsons = {kWeather}}}).ids;
+                } catch (const std::exception& error) {
+                    std::cerr << error.what() << '\n';
+                    return std::vector<TokenId>{};
+                }
+            };
+            const auto same = [&](std::vector<ChatMessage> given, std::vector<ChatMessage> encoded, const std::string& what) {
+                const auto ids = body(std::move(given));
+                check(!ids.empty() && ids == body(std::move(encoded)), "a history " + what);
+            };
+            const auto calls = [](std::vector<infernix::ToolCall> list) {
+                ChatMessage m = msg(ChatRole::Assistant, "", "look it up");
+                m.tool_calls  = std::move(list);
+                return m;
+            };
+            const std::string paris = R"({"city": "Paris"})", rome = R"({"city": "Rome"})";
+            const ChatMessage ask = msg(ChatRole::User, "q"), next = msg(ChatRole::User, "again"), rule = msg(ChatRole::System, "Be brief.");
+            const ChatMessage answer = msg(ChatRole::Assistant, "A.", "r");
+            const ChatMessage both   = calls({{"a", "get_weather", paris}, {"b", "get_weather", rome}});
+
+            // A trimmed conversation: its first results keep their place under the user role.
+            same({tool_result("a", "sunny"), tool_result("b", "rain"), next},
+                 {msg(ChatRole::User, "sunny"), msg(ChatRole::User, "rain"), next}, "that begins with results");
+            same({rule, tool_result("a", "sunny"), next}, {rule, msg(ChatRole::User, "sunny"), next},
+                 "that begins with a system message and a result");
+            same({tool_result("a", "sunny"), answer, next}, {msg(ChatRole::User, "sunny"), answer, next},
+                 "that begins with a result and its answer");
+
+            // The legacy function calls have no id.
+            const ChatMessage first = calls({{"", "get_weather", paris}}), second = calls({{"", "get_weather", rome}});
+            same({ask, first, tool_result("", "sunny"), second, tool_result("", "rain"), answer, next},
+                 {ask, calls({{"a", "get_weather", paris}}), tool_result("a", "sunny"), calls({{"b", "get_weather", rome}}),
+                  tool_result("b", "rain"), answer, next},
+                 "of legacy function calls");
+            same({ask, calls({{"", "get_weather", paris}, {"b", "get_weather", rome}}), tool_result("b", "rain"), tool_result("", "sunny")},
+                 {ask, both, tool_result("a", "sunny"), tool_result("b", "rain")}, "of a call without an id beside one with");
+
+            same({ask, calls({{"a", "get_weather", ""}}), tool_result("a", "sunny")},
+                 {ask, calls({{"a", "get_weather", "{}"}}), tool_result("a", "sunny")}, "with empty arguments");
+
+            // Calls nobody answered have an empty result.
+            same({ask, both, tool_result("a", "sunny"), next}, {ask, both, tool_result("a", "sunny"), tool_result("b", ""), next},
+                 "of two calls and one result");
+            same({ask, both, tool_result("a", "sunny"), answer, next},
+                 {ask, both, tool_result("a", "sunny"), tool_result("b", ""), answer, next}, "of two calls, one result and an answer");
+            same({ask, both, next}, {ask, both, tool_result("a", ""), tool_result("b", ""), next}, "of calls without a result");
+
+            // A new reply after a finished one (Responses' previous_response_id without input).
+            same({ask, answer}, {ask, answer, msg(ChatRole::User, "")}, "that ends with a reply");
+            same({ask, both}, {ask, both, tool_result("a", ""), tool_result("b", "")}, "that ends with calls");
+
+            // The idle prefill of such a conversation is where its next request begins, and a chat to score ends as it was given.
+            const std::vector<ChatMessage> past{ask, both, tool_result("a", "sunny"), next, answer};
+            auto later = past;
+            later.push_back(next);
+            const auto history = frontend.encode(PromptInput{
+                .messages = past,
+                .options  = {.continuation = infernix::PromptContinuationMode::NextTurnHistory, .tool_jsons = {kWeather}}});
+            check(is_prefix(history.ids, body(later)), "the next turn of a history with an unanswered call");
+            for (const auto& chat : {std::vector<ChatMessage>{ask, both}, std::vector<ChatMessage>{ask, both, next}}) {
+                const auto scored = frontend.tokenize_chat(PromptInput{.messages = chat, .options = {.tool_jsons = {kWeather}}});
+                check(std::find(scored.ids.begin(), scored.ids.end(), t.tool_results) == scored.ids.end(), "a scored chat got a result");
+            }
+        }
+
         // Null members of a tool are absent ones.
         {
             const auto with = [&](const std::string& tool) {
@@ -351,6 +474,25 @@ int main() {
             check(with(R"({"type": "function", "function": {"name": "t", "description": null, "parameters": null, "strict": null}})") ==
                       with(R"({"type": "function", "function": {"name": "t"}})"),
                   "null members of a tool");
+        }
+
+        // A tool's name as long as the APIs take it (256), declared and in a call; one longer is refused by name.
+        {
+            const auto encoded = [&](std::size_t length) {
+                const std::string name(length, 'n');
+                infernix::ChatMessage call{.role = ChatRole::Assistant};
+                call.tool_calls = {{.id = "abc123def", .name = name, .arguments_json = "{}"}};
+                const std::vector<infernix::ChatMessage> turns{hi.front(), std::move(call), tool_result("abc123def", "done")};
+                return frontend.encode(PromptInput{.messages = turns,
+                                                   .options  = {.tool_jsons = {R"({"type": "function", "function": {"name": ")" + name + "\"}}"}}}).ids;
+            };
+            check(!encoded(65).empty() && !encoded(256).empty(), "a tool name past the publisher's 64 characters");
+            std::string refusal;
+            try {
+                (void)encoded(257);
+            } catch (const std::exception& error) { refusal = error.what(); }
+            check(refusal.find(std::string(257, 'n')) != std::string::npos && refusal.find("256") != std::string::npos,
+                  "a longer one is refused by its name: " + refusal);
         }
 
         // Refusals of what later slices build, and the context limit.

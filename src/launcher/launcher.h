@@ -40,11 +40,13 @@
 
 namespace infernix::launcher {
 
-// The router key of an attached server (Launcher::attach_server): "attached:<port>".
-[[nodiscard]] inline bool is_attach_key(std::string_view key) noexcept { return key.starts_with("attached:"); }
+// Both forms route by the server's advertised model id. Only read-only attachments block switching.
+[[nodiscard]] inline bool is_attach_key(std::string_view key) noexcept {
+    return key.starts_with("attached:") || key.starts_with("controlled:");
+}
 
 // Whether a request naming `name` (the empty name: when `empty_matches`) is for the server the launcher is attached to
-// (read-only, ready or starting): its advertised id, or Claude Code's spelling of it. An explicit name that matches
+// (ready or starting): its advertised id, or Claude Code's spelling of it. An explicit name that matches
 // takes precedence over the library, for requests and for /props alike.
 [[nodiscard]] bool names_attached_model(const InstanceSnapshot& instance, std::string_view name, bool empty_matches);
 
@@ -52,6 +54,7 @@ struct LauncherOptions {
     std::filesystem::path data_dir;
     std::optional<std::string> host;
     std::optional<int> port;
+    std::optional<int> takeover_port;
     std::optional<std::filesystem::path> serve_executable;
     std::optional<std::filesystem::path> ui_dir;
     bool open_browser = true;
@@ -157,14 +160,10 @@ private:
 
     // Model lifecycle and the watchdog's incidents.
     Router::Loaded load_model(const std::string& key);
-    // An infernix-serve the launcher did not start, attached read-only (candidates ML-05, issue #113). attach_server
-    // checks that an infernix-serve answers on 127.0.0.1:port, with nothing else loaded, and queues it as a load under
-    // the router key "attached:<port>" (returned); load_model then attaches it (attach_model) instead of starting a
-    // process. While it is attached, requests that name its model or none, or that the routes or the pin send to the
-    // loaded model, go to it, and everything that would load another model is refused (attached_conflict): that
-    // server keeps its GPU memory, and the launcher never stops or restarts it. Unload detaches it.
-    [[nodiscard]] std::string attach_server(int port, const std::filesystem::path& log_file);
-    Router::Loaded attach_model(const std::string& key);
+    // Probe an external server and queue it only while idle. Read-only attachments block switching
+    // and detach on Unload. Takeover supplies the initial process and retains its invocation for restarts.
+    [[nodiscard]] std::string attach_server(int port, const std::filesystem::path& log_file, bool control);
+    Router::Loaded attach_model(const std::string& key, std::shared_ptr<ChildProcess> existing = {});
     // Why `key` cannot be loaded now (an attached server is in use and `key` is not it), or nothing.
     [[nodiscard]] std::optional<std::string> attached_conflict(const std::string& key) const;
     // The attached server's /v1/models entry (its own, marked loaded) while one is attached and ready.
@@ -178,7 +177,7 @@ private:
     void handle_incident(const InstanceSnapshot& snapshot);
     // A load that did not fit ("vram" or "ram"): the error and the launch-parameter changes to try.
     void handle_load_failure(const InstanceSnapshot& snapshot, const std::string& kind);
-    // Why a server that failed ended: its error and its last warnings and errors.
+    // Why a server that failed ended: its error and its last errors (load_failure_text).
     [[nodiscard]] std::string failure_detail(const InstanceSnapshot& snapshot) const;
     // Whether `snapshot` failed only because another program took its automatic port first, which
     // load_model retries on another port: nothing is reported for it.
@@ -258,7 +257,12 @@ private:
     // Where a request naming `name` goes: pinned model, a route, a model id, or the unknown-name
     // policy; `routed_by` says which.
     [[nodiscard]] std::optional<std::string> route_request(const std::string& name, std::string& routed_by) const;
+    // The folder of the prefix cache files it keeps, in its data folder.
+    static constexpr std::string_view kPrefixCacheFolder = "launcher-prefix-cache";
     [[nodiscard]] std::optional<std::filesystem::path> prefix_cache_file(const std::string& config_id, const Args& args) const;
+    // A configuration's own parameters completed with what the launcher adds to them (prefix_cache_file, whose folder is
+    // created): what a load, its preview, its plan and an exported script all pass. The managed flags are not among them.
+    [[nodiscard]] Args completed_args(const std::string& config_id, Args args) const;
     std::function<void(const ProxyOutcome&)> exchange_finished(const httplib::Request& request, ApiCall& call,
                                                                std::function<void(const ProxyOutcome&)> finished);
     void proxy_after_load(const httplib::Request& request, httplib::Response& response, AcquireLease acquire,
@@ -328,6 +332,7 @@ private:
 
     mutable std::mutex option_table_mutex_;
     OptionTable option_table_; // option_table_mutex_
+    std::map<std::string, bool, std::less<>> option_takes_value_; // option_table_mutex_: each option of its --help
     mutable std::mutex library_mutex_;
     LibraryScan library_;
     bool scanning_ = false;

@@ -4,6 +4,7 @@
 #include "infernix/ops/cast.h"
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/l2_prefetch.h"
+#include "infernix/ops/mxfp8_activation.h"
 #include "infernix/ops/projection_fp32.h"
 #include "models/mistral5/execution/block.h"
 #include "models/mistral5/execution/projection.h"
@@ -36,7 +37,11 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
     if constexpr (run) { p.lora = adapter; }
     p.policy = prompt_mma ? ops::LinearPolicy::A16Only : kPolicy;
     const int entries = n * kTop, jobs = std::min(kExperts, entries);
+    // Under --a8-activations the CPU sums exactly what it rounded to MXFP8. In the calls it may share the GPU does as well: a token's
+    // bits then depend neither on where its experts are nor on the columns beside it.
+    const bool eight = layer.mxfp8_experts && !p.lossless, shared8 = eight && n <= kCpuSharedColumns;
     const auto arithmetic = p.lossless ? moe::WideA16::kLossless :
+                            shared8 ? moe::WideA16::kExact :
                             layer.mxfp8_experts ? moe::WideA16::kA8 :
                             prompt == PromptExperts::Bf16 ? moe::WideA16::kBf16 : moe::WideA16::kExact;
     const auto activation = prompt == PromptExperts::A4 ? moe::ExpertActivation::kA4 : moe::ExpertActivation::kA16;
@@ -59,16 +64,41 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
             source.wide_a16 = arithmetic;
             if (p.lossless && layer.mxfp8_experts) { source.lossless_design = moe::LosslessExpertDesign::kMxfp8; }
             source.ggml = {.gate_up_format = bank.gate_up_format, .down_format = bank.down_format,
-                           .record_bytes = bank.record_bytes, .relu2 = table, .tall_down = bank.tall_refs != nullptr};
-            front = exchange && !p.lora && !p.lossless && !ahead && ops::latent_front_admits(p.router, p.down, source, n);
+                           .record_bytes = bank.record_bytes, .relu2 = table, .mxfp8_inputs = shared8,
+                           .tall_down = bank.tall_refs != nullptr};
+            // The one kernel makes no term: a layer whose router, latent input or experts are adapted takes the separate launches.
+            const bool terms_inside = p.lora && (p.lora->router.count || p.lora->latent_down.count || p.lora->experts.present());
+            front = exchange && !terms_inside && !p.lossless && !ahead && ops::latent_front_admits(p.router, p.down, source, n);
             if (!front) { latent_route(p, shortcut, routing, input, work, stream); }
+            if (shared8) { ops::mxfp8_round(input, stream); }
         } else {
             auto route = work.scope();
             (void)work.alloc_bytes(latent_workspace_bytes(p, n));
         }
+        // A --lora adapter's terms on the routed experts and their h; a call without the adapter leaves them unused.
+        const ops::ExpertLoraFactors factors = layer.latent->lora ? layer.latent->lora->experts : ops::ExpertLoraFactors{};
+        const auto terms = factors.gate_up() ? work.alloc(DType::BF16, {moe::kMistral5Shape.intermediate, entries}) : Tensor{};
+        const auto acts = factors.down() ? work.alloc(DType::BF16, {moe::kMistral5Shape.intermediate, entries}) : Tensor{};
+        [[maybe_unused]] ops::MoeExpertLora expert_lora{.factors = factors, .ids = static_cast<const std::int32_t*>(routing.ids.data)};
+        if constexpr (run) {
+            if (p.lora && factors.present()) {
+                source.lora = {.terms = static_cast<const std::uint16_t*>(terms.data), .h = static_cast<std::uint16_t*>(acts.data),
+                               .entries = entries, .inter = moe::kMistral5Shape.intermediate, .lanes = p.lora->lanes};
+                source.lora_call = &expert_lora;
+            }
+        } else {
+            (void)terms, (void)acts;
+        }
         const auto dispatch = work.alloc_bytes(ops::moe_dispatch_bytes(kExperts, entries));
-        const auto scratch = work.alloc_bytes(ops::moe_experts_workspace_bytes(
-            moe::kMistral5Shape, jobs, entries, n, activation, arithmetic));
+        auto scratch_bytes = ops::moe_experts_workspace_bytes(moe::kMistral5Shape, jobs, entries, n, activation, arithmetic);
+        if constexpr (!run) {
+            if (eight && !shared8) { // a shorter call in this workspace takes the other route, which keeps more a column
+                constexpr int kEntries = kCpuSharedColumns * kTop;
+                scratch_bytes = std::max(scratch_bytes, ops::moe_experts_workspace_bytes(moe::kMistral5Shape, std::min(kExperts, kEntries), kEntries,
+                                                                                         kCpuSharedColumns, activation, moe::WideA16::kExact));
+            }
+        }
+        const auto scratch = work.alloc_bytes(scratch_bytes);
         if constexpr (run) {
             auto batch = ops::carve_moe_dispatch(dispatch.data, kExperts, entries);
             if (front) {
@@ -115,8 +145,15 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         return block_reads(w, x, w.shortcut ? shortcut : Tensor{});
     };
     if constexpr (run) {
-        if (!call.embedded.data) { ops::embedding(ids, trunk.embedding, update, stream, call.fault); }
+        if (!call.embedded.data) {
+            const ops::LoraLaneMask lanes = call.cut_switch ? ops::LoraLaneMask{call.cut_switch, static_cast<const int*>(call.sparse.batch.table_rows.data),
+                                                                                call.sparse.batch.width} : ops::LoraLaneMask{};
+            embed_tokens(trunk, ids, update, work, stream, trunk.dynamic_lora && call.stock ? nullptr : &lanes, call.fault);
+        }
         expand_streams(call.embedded.data ? call.embedded : update, streams, reads(0), stream, trunk.lossless);
+    } else if (const int rank = std::max(trunk.lora.head.rank, trunk.lora.embedding.rank)) {
+        auto terms = work.scope();
+        (void)work.alloc_bytes(token_lora_workspace_bytes(rank, n));
     }
     std::size_t recurrent = 0, attention = 0, bank = 0;
     // Both BF16 schedules use zero workspace. Prompt calls of every
@@ -247,9 +284,23 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
 
 } // namespace
 
+void embed_tokens(const TextTrunk& trunk, const Tensor& ids, Tensor& x, WorkspaceArena& work, cudaStream_t stream,
+                  const ops::LoraLaneMask* adapted, DeviceFault fault) {
+    ops::embedding(ids, trunk.embedding, x, stream, fault);
+    if (!adapted || !trunk.lora.embedding.present()) { return; }
+    auto terms  = trunk.lora.embedding;
+    terms.lanes = *adapted;
+    add_embedding_lora(terms, ids, x, work, stream);
+}
+
 void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& logits,
-                       WorkspaceArena& work, cudaStream_t stream) {
+                       WorkspaceArena& work, cudaStream_t stream, const ops::LoraLaneMask* adapted) {
     const auto& head = trunk.head;
+    // The adapter's term joins the FP32 sums, before the one rounding of BF16 logits.
+    const auto finish = [&] {
+        if (adapted) { add_head_lora(trunk.lora.head, hidden, logits, work, stream, *adapted); }
+        if (trunk.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
+    };
     if (trunk.lossless) {
         for (int start = 0; start < hidden.ne[1]; start += 16) {
             const int n = std::min(16, hidden.ne[1] - start);
@@ -269,7 +320,7 @@ void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& log
     }
     if (head.qtype != QType::BF16) {
         ops::projection_fp32(hidden, head, logits, stream);
-        if (trunk.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
+        finish();
         return;
     }
     // The BF16 head's tensor-core reduction order is fixed at widths
@@ -281,7 +332,7 @@ void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& log
         auto out = logits.slice(1, start, n);
         ops::projection_fp32(hidden.slice(1, start, n), weights, out, stream);
     }
-    if (trunk.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
+    finish();
 }
 
 TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context, KvCacheStorage storage,

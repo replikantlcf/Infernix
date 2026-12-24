@@ -413,8 +413,8 @@ Qwen4Instance::~Qwen4Instance() {
     if (shelf && shelf_key && model) { shelf->keep(std::move(*shelf_key), std::move(model)); }
 }
 
-// Whether a Qwen4 artifact's routed expert banks stay resident (LoadOptions::resident_experts): they fit the card
-// beside the dense weights and kResidentExpertMarginBytes for the KV pool, workspace and graphs, and no offload option
+// Whether a Qwen4 artifact's routed expert banks stay resident (LoadOptions::resident_experts): they fit the card with
+// the MTP drafter's, beside the dense weights and kResidentExpertMarginBytes for the KV pool, workspace and graphs, and no offload option
 // (CSF records, a stripe, an explicit RAM share, the tail skip) asks for the offloaded mode.
 namespace {
 constexpr std::uint64_t kResidentExpertMarginBytes = 6ULL << 30;
@@ -426,7 +426,7 @@ bool resident_expert_banks(const EngineOptions& options, const models::qwen4::Lo
         options.expert_ram_bytes) {
         return false;
     }
-    return plan.device_bytes() + experts + kResidentExpertMarginBytes <= device.props.totalGlobalMem;
+    return plan.device_bytes() + experts + plan.pinned_drafter_bytes() + kResidentExpertMarginBytes <= device.props.totalGlobalMem;
 }
 
 // A resident Program's Vision encode window at a context (design §15B): the handoff of a prompt's aggregate vision
@@ -529,7 +529,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         plan = models::qwen4::plan_load(reader, qwen4_load(false));
     }
     // Resident experts (LoadOptions::resident_experts): routed banks that fit the card beside the dense weights and a
-    // margin for KV, workspace and graphs (Qwen4-35B-A3B's 18 GB of NVFP4 experts on 32 GB, never Flash-Next's 68 GB)
+    // margin for KV, workspace and graphs (Qwen4-35B-A3B's 18 GB of NVFP4 experts on 32 GB, Flash-Next's 68 GB on 96 GB)
     // are bound in VRAM and read in place: no expert cache, RAM bank, CPU engine or SSD tier. The offload options have
     // nothing to act on there, so asking for one keeps the offloaded mode.
     const bool resident_experts = resident_allowed && resident_expert_banks(options, plan, device);
@@ -556,6 +556,15 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                    "--ngram-draft-tokens auto: no copy window was measured faster for this artifact and drafter, so copy "
                    "proposals are off");
         }
+    }
+    // The reproducible route: how long a copy is follows from measured round times and from the other requests, so its round must
+    // give a column the same bits at every length. The attention does up to 8 columns (ops/qsa: kSmallCallColumns), one pending
+    // token and seven copied.
+    if (!options.fast_paths && options.speculative.ngram_draft_tokens > models::qwen4::kInvariantCopies) {
+        report(options, options.speculative.ngram_draft_tokens_set ? DiagnosticLevel::Warning : DiagnosticLevel::Info,
+               "--reproducible: copy proposals of up to " + std::to_string(models::qwen4::kInvariantCopies) + " drafts, not " +
+                   std::to_string(options.speculative.ngram_draft_tokens) + ": longer ones would make the output depend on timing");
+        options.speculative.ngram_draft_tokens = models::qwen4::kInvariantCopies;
     }
     // DFlash2 trees: with the experts resident a tree round's paths verify up to 16 columns together and replay CUDA
     // Graphs captured at startup; on offloaded banks (Flash-Next; a Qwen4-35B-A3B kept off the card) up to 8, DFlash2's

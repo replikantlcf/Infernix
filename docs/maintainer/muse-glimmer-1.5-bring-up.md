@@ -169,12 +169,14 @@ attention kernel serves both kinds of layer. An adapter's two products are exact
 release's format prescribes, the MLP's 4-bit inputs and V's FP16 storage, each rounded once too (scoring only).
 
 **Scoring.** A scoring call runs the trunk at the full prompt width and the head over 64 columns at a time; log-probabilities and
-ranks are computed on the device. A window that begins like the last one goes on from there: the pages stay in the lane, and the rings come back
-from a host copy (84 MB) that the first repeat of 1,024 tokens or more saves (`ScoredWindow`).
+ranks are computed on the device. A window that begins like the last one goes on from there: the pages stay in the lane, and so do the rings
+where they still hold the 2,048 positions before the cut, whatever windows wrote to them since. Otherwise they come back from a host copy
+(84 MB) that the first repeat of 1,024 tokens or more saves (`ScoredWindow`), or the window is computed from its start.
 
 **Constrained turns.** A turn is a chain of messages to a recipient: the model itself (reasoning), commentary, the user, or a
 tool. Schemas, strict tools and forced tool choice compile to one grammar over that chain. Tool calls use the model's own XML
-form (`JSONFormat::kAtemXML` in the vendored xgrammar). Anything the model writes outside the form becomes text, but for what
+form (`JSONFormat::kAtemXML` in the vendored xgrammar). A companion beside the grammar refuses a parameter's second use in a call,
+which the reader would take for text. Anything the model writes outside the form becomes text, but for what
 `--tolerant-tool-calls` recovers (`frontend/tool_calls.h`, [serving](../serving.md#tool-calls-of-muse-glimmer-15)).
 Commentary is published as content, which the release's own response template drops.
 

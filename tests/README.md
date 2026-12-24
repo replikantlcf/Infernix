@@ -117,6 +117,23 @@ Every participating comparison emits one `OP_ERROR_STATS` record containing the 
 actual error, active limit, and error-to-limit ratio. The switch changes reporting only; the same
 statistics still drive the normal verdict. Passing tests remain quiet without it.
 
+An adapter on a mixture's experts has its own tests. `infernix_offloaded_moe_lora_test` runs every offloaded expert route (W4A16,
+W4A4, block FP8, MXFP4; Flash-Next's, Qwen4-35B-A3B's, the 122B's and Nano's shapes) with experts in VRAM, staged, on the CPU and
+split between them, against the CPU engine's one-column result with the same factors: bit for bit where the route is exact,
+otherwise within the route's own error, with the adapter's effect along the exact one. It includes a shared expert stored
+as the call's last job, lane masks, CUDA Graph replays, a zero `B` and a check that the call writes no operand. Where a route's
+own down pass adds the down terms, it must give the separate step's bits.
+`infernix_combine_lora_test` holds the combine that adds them in wide calls to that step bit for bit, and
+`infernix_hyper_connection_test` the prompt route's combined mix.
+`infernix_sparse_moe_lora_test` holds the resident mixture to a merged-weight oracle that the unadapted output fails.
+`infernix_expert_lora_test` and `infernix_expert_lora_cpu_test` check the shared arithmetic. On the host,
+`infernix_artifact_peft_experts_test` covers the published forms and both orders of a fused `lora_B`,
+`infernix_expert_lora_bank_test` the packed factors, and `infernix_token_lora_test` the head's and the embedding's terms.
+`infernix_screened_head_test` also checks a screened head with an adapter's terms: a row that only its term lifts must be found.
+On a real Qwen4-35B-A3B, `infernix_qwen4_real_cases lora mixture` runs an adapter of every layer's experts, the router, the
+per-layer embeddings, the head and the embedding: a zero one keeps the outcome, eight prompts together give each one's
+alone, drafting gives plain decoding's, and the decode path's effect follows the prefill path's.
+
 The `lora` family covers `--lora` ([LoRA adapters](../docs/lora.md)). `infernix_lora_mma_position_test`
 checks the hardware assumption the canonical term rests on: a BF16 tensor-core MMA element's result does not depend
 on its position in the fragment or on which operand role carries its inputs. `infernix_lora_test` checks
@@ -424,6 +441,12 @@ scoring entries read their text from `tests/fixtures/qwen4/forward.ids`; the ref
 by hand: the program's `--logits` with `tools/flash_next/reference.py` and `compare_logits.py`. The route trace entry
 needs offloaded experts: it runs on Qwen3.8-Flash-Next and on Qwen4-35B-A3B's FP8 artifact, and skips on the NVFP4
 artifacts of Qwen4-35B-A3B, whose experts all stay in VRAM.
+
+On Windows `infernix_qwen4_expert_fault_real_test` also runs plain decode with the n-gram table on
+the volume. It delays publication of one round's rows by 155 ms to check the warning, then by 900 ms
+on a different request to check the GPU timeout. The next request must reuse no prefix and return
+the cold baseline's token IDs on the same Engine.
+
 `infernix_qwen4_vision_lend_real_test` (an artifact with the vision tower) uses a test hook that limits the
 expert frames a Vision window may be lent (the image request waits or is refused alone with
 `media_budget_exceeded`). The hybrid prefix test's `pair-window`,
@@ -844,6 +867,23 @@ requests from the prefix cache and requires a cold run's bits; case 14, the idle
 DSpark and reproducible routes, requires the next turn to resume at the history's end with an uncached run's tokens and
 a request arriving mid-pass to be admitted within about one call (`INFERNIX_INKLING2_PREFIX_NEXT_TURN_ONLY` runs it
 alone, as `INFERNIX_INKLING2_PREFIX_SSD_ONLY` and `INFERNIX_INKLING2_PREFIX_RAM_ONLY` run theirs).
+`infernix_mistral5_prefill_real_test` (GPU) compares Nano's prompt calls bit for bit. It needs
+`INFERNIX_TEST_MISTRAL5_FULL`, a full artifact with its MTP drafter and proposal head, and
+`INFERNIX_TEST_MISTRAL5_CORPUS`, a text file of at least 16,384 of its tokenizer's ids separated by white space (all
+entries but `wide` read the first 4,096); without either it skips. The plain entry compares the logits after 2,047 and
+4,096 tokens in calls of 128 to 4,096 on the exact route. Each other entry,
+`infernix_mistral5_prefill_<name>_real_test`, sets a variable that chooses another check:
+
+- `fast` (`INFERNIX_TEST_MISTRAL5_FAST`): the same comparison with the default route's prompt paths. Calls of up to 1,024
+  tokens are compared with each other and wider ones with each other, as the experts' arithmetic goes by the width.
+- `graphs` (`_GRAPHS`, `_K3`): captured graphs against eager decoding, plain and with one and three drafts: the same
+  logits, tokens and accepted drafts. `a8`, `a4` and `blocked` (`_GRAPHS` with `_A8`, `_A4` or `_BLOCKED`) do so with one
+  draft under `--a8-activations`, `--expert-a4-activations` and `--kv-dtype fp8-blocked`.
+- `lent` (`_LENT`): two lanes whose prompt calls borrow memory from the expert cache, alone, together, beside a cancelled
+  one and with loans refused, give the tokens of calls of 128.
+- `wide` (`_WIDE=1`; `0` for no draft, `_WIDE_MIXED8` for that weight set): calls of 4,096, 8,192 and 16,384 tokens give
+  the same logits with as many expert frames, and a planned start gets the frames its plan says.
+
 `infernix_conformance_real_test FAMILY [SCENARIO...]` (GPU; one CTest entry a family, each with its artifact variable) is
 the Engine conformance suite: the same scenarios on every model family through the public Engine, on the reproducible
 route. `withdrawal` reports a row as non-finite (`runtime::testing::set_nonfinite_fault`) in a request's prefill, in its

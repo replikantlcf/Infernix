@@ -313,7 +313,9 @@ and the outputs their bits. The SSD tier, `--lossless`, `--reference` and the ap
 kernel before held 163 registers a thread and an SM ran one short block at a time.
 
 **Prompts.** By default the experts run on BF16 tensor cores over exactly widened weights (`mxfp4-bf16-prompt`). `--a8-activations` uses MXFP8
-inputs, and `--expert-a4-activations` 4-bit ones in prompts. Both are approximate options.
+inputs, and `--expert-a4-activations` 4-bit ones in prompts. Both are approximate options. In calls of up to 64 tokens, whose missing
+experts the CPU may take, `--a8-activations` rounds the inputs to MXFP8 and then sums exactly, on the GPU as on the CPU: a token's bits
+do not depend on where its experts are or on the draft beside it. Longer calls sum in FP32 on the tensor cores.
 
 ### 9.9 Dense projections, ReLU², head
 
@@ -481,7 +483,8 @@ text.
 **Chat format.** A native encoder writes the version 15 format: system prompt, tools, model settings, turns, tool results, reasoning and
 images. Its goldens cover text, tool, response-format and image conversations. It refuses the messages the publisher's encoder refuses,
 with two differences: invalid tool parameter and response schemas are rendered rather than refused, and a tool without parameters gets
-`{}`. `--chat-template` renders a Jinja template instead.
+`{}`. The frontend first gives a history that the APIs accept and the encoder refuses (an empty reply, a call without a result or an id,
+results without their call, a late system message) the nearest form the format has. `--chat-template` renders a Jinja template instead.
 
 **Reasoning.** `minimal` and `low` mean low, `medium` and `high` mean high, `xhigh` and `max` mean max. There is no mode without reasoning,
 so `none` is refused. `/v1/decide` opens the answer with an empty `[THINK][/THINK]`, which the model was not trained for.
@@ -493,7 +496,7 @@ as tokens, not as text. Infernix departs from the publisher's parser in these ca
 |---|---|---|
 | The prompt left `[THINK]` open | starts in content | starts in reasoning |
 | Arguments that are not one JSON object | published as raw text | the call is text |
-| An empty or undeclared name | published | text, unless the client keeps its own tools |
+| An empty or undeclared name | published | text, unless the client keeps its own tools and the API takes the name back |
 | `name{json}` without `[ARGS]`, or text after the JSON | accepted | only with `--tolerant-tool-calls` |
 | A marker inside a name or arguments | its spelling joins the call | the call is text |
 | `[TOOL_CALLS]` without callable tools | parsed as a call | text |

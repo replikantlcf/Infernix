@@ -359,9 +359,11 @@ std::string serve_usage_text(const char* argv0) {
            "                             comes earlier, the first ones' later; off: one per call.\n"
            "                             Mistral 5 Nano: with --fast-path prefill-groups\n"
            "  --prefill-chunk N          prefill chunk size: Muse 1-2048, other models multiple of 128\n"
-           "                             (default 16384 with offloaded experts; 4096 on\n"
-           "                             Inkling 2 and on Qwen4-35B-A3B with resident\n"
-           "                             experts; 1024 otherwise)\n"
+           "                             (default 16384 with offloaded experts, on Mistral 5\n"
+           "                             Nano the widest up to it that fits; 4096 on Inkling 2\n"
+           "                             and on Qwen4-35B-A3B with resident experts; Muse 2048\n"
+           "                             for a request alone, 1024 beside others, 256 with\n"
+           "                             --lossless; 1024 on the other Qwen models)\n"
            "  --use-original-int8-prefill-kernel\n"
            "                             prefill INT8 KV with the original prompt kernel at\n"
            "                             the requested chunk (default: the fast kernel, chunk\n"
@@ -675,8 +677,10 @@ std::string serve_usage_text(const char* argv0) {
            "  --host-context-mib N|auto  pinned Host pool in decimal MiB (whole bytes) that\n"
            "                             KV blocks and state snapshots share (default auto:\n"
            "                             all the RAM the model, its experts and n-gram table\n"
-           "                             leave beyond --ram-free-mib, at least 1024; 0 = GPU\n"
-           "                             only, Qwen3.8-Flash-Next: must be positive)\n"
+           "                             leave beyond --ram-free-mib, at least 1024). 0 = GPU\n"
+           "                             only, on the Qwen3.5 family; the other models keep\n"
+           "                             their snapshots here and refuse 0 (--no-prefix-reuse\n"
+           "                             turns their cache off)\n"
            "  --prefix-cache-file PATH   restore the host tier from PATH at startup when\n"
            "                             present (written by this binary for the same\n"
            "                             artifact and KV format) and save it there on clean\n"
@@ -829,11 +833,13 @@ std::string serve_usage_text(const char* argv0) {
            "                             Qwen4-35B-A3B, Inkling 2 and Nano: at most 3; not\n"
            "                             Muse Glimmer 1.5)\n"
            "  --ngram-draft-tokens N     propose N verified ngram copies per round, 1-63 (0 off;\n"
-           "                             Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2: 1-15);\n"
-           "                             auto: the configuration's measured window and minimum\n"
-           "                             match (Qwen3.8-27B / Qwen3.6-35B-A3B). Mistral 5\n"
-           "                             Nano: 1-7, and --spec auto takes 7 unless this\n"
-           "                             option is given\n"
+           "                             Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2: 1-15;\n"
+           "                             Mistral 5 Nano: 1-15 in rounds of one request);\n"
+           "                             auto: the window measured for the configuration, which\n"
+           "                             --spec auto takes unless this option is given: 63 on\n"
+           "                             the NVFP4 Qwen3.8-27B and Muse Glimmer 1.5, 15 on\n"
+           "                             Qwen4-35B-A3B with resident experts, 7 on Mistral 5\n"
+           "                             Nano, none elsewhere (Inkling 2 refuses auto)\n"
            "  --ngram-min-match N        minimum ngram match length, 4-64\n"
            "  --ngram-tree-nodes N       where ngram copy sources continue differently, verify\n"
            "                             them as one tree of N tokens, 4-32 (Qwen3.8-Flash-Next:\n"
@@ -976,14 +982,11 @@ void refuse_unsupported_options(const ServeOptions& options, std::string_view ar
     // Engine's options cannot tell from their defaults (infernix/option_table.h); the Engine refuses the rest.
     const infernix::ModelKind* const kind = infernix::model_kind_of_architecture(architecture);
     if (kind == nullptr) { return; } // the load refuses an unknown architecture
-    if (kind->model == infernix::OptionModel::Mistral5 && options.enable_thinking == false) {
-        throw std::invalid_argument("Mistral 5 has no reasoning-off mode, so --no-thinking and --reasoning-effort none would refuse every request; use "
-                                    "--reasoning-effort low, its fastest effort");
-    }
     const infernix::GivenOption given[] = {
         {"--cpu-rates", options.cpu_rates_explicit},
         {"--expert-state", options.expert_state.has_value()},
         {"--reasoning-loop", options.reasoning_loop != infernix::ReasoningLoopAction::Off},
+        {"--no-thinking", options.enable_thinking == false}, // --reasoning-effort none too
         {"--preserve-thinking", options.preserve_thinking.has_value()},
         {"--tolerant-tool-calls", options.tolerant_tool_calls == true},
         {"--tool-parameter-names", options.tool_parameter_names == ToolParameterNames::Declared},

@@ -5,6 +5,7 @@
 // allow (GitHub issue #48: 16 workers on 16 vCPUs starved the engine thread), and the rule that settles
 // the team's measured rates.
 
+#include "test_temp_path.h"
 #include "core/cpu_topology.h"
 #include "runtime/expert_offload/placement.h"
 
@@ -42,6 +43,37 @@ int main() {
     check(default_workers(6, 4) == 1 && default_workers(16, 2) == 1, "a tiny host keeps one worker");
     check(default_workers(16, 0) == 16, "an unknown CPU count keeps the configured team");
     check(default_workers(0, 16) == 0, "a disabled team stays off");
+
+    // A container's CPU limit (docker --cpus) sizes the team where it is below the CPUs the process may run on: the least
+    // quota of the cgroup and its ancestors, in whole CPUs and at least one.
+    {
+        using infernix::cgroup_cpu_limit;
+        using infernix::runtime::expert_offload::team_cpus;
+        const std::filesystem::path mount = infernix::test::unique_temp_path("cgroup_cpu");
+        const auto limit                  = [&](const std::filesystem::path& cgroup, const char* text) {
+            std::filesystem::create_directories(mount / cgroup);
+            std::ofstream(mount / cgroup / "cpu.max", std::ios::trunc) << text << '\n';
+            return cgroup_cpu_limit(mount.string(), "/pod/server");
+        };
+        check(cgroup_cpu_limit(mount.string(), "/pod/server") == 0, "no cpu.max: no limit");
+        check(limit("", "max 100000") == 0 && limit("pod/server", "max 100000") == 0, "max is no limit");
+        check(limit("pod/server", "800000 100000") == 8, "--cpus=8 is 8 CPUs");
+        check(limit("pod/server", "790000 100000") == 7, "a part of a CPU carries no spinning thread");
+        check(limit("pod/server", "20000 100000") == 1, "less than one CPU counts as one");
+        check(limit("pod/server", "3200000 200000") == 16 && limit("pod", "600000 100000") == 6,
+              "the least limit on the way to the root holds");
+        check(limit("pod", "2400000 100000") == 16, "a wider ancestor changed the limit");
+        check(cgroup_cpu_limit(mount.string(), "/") == 0, "the root took a child's limit");
+        std::filesystem::remove_all(mount);
+
+        check(team_cpus(32, 8) == 8 && default_workers(16, team_cpus(32, 8)) == 4, "16 workers under a limit of 8 CPUs become 4");
+        check(team_cpus(8, 16) == 8 && team_cpus(32, 0) == 32 && team_cpus(0, 0) == 0, "no limit, or a wider one, changes nothing");
+        check(team_cpus(0, 8) == 8, "a limit counts where the affinity is unknown");
+        // What this process gets (its own limit counts when this runs in a container with one).
+        const std::uint32_t cpus = team_cpus(infernix::process_logical_cpus(), infernix::process_cpu_limit());
+        check(infernix::runtime::expert_offload::cpu_placement({}, 16).workers == default_workers(16, cpus),
+              "the team is not sized for the CPUs the process gets");
+    }
 
     // The 122B's decode split: 256 / (1 + 1.46 C t), C t = C x record / link.
     using infernix::runtime::expert_offload::decode_link_share_256;
@@ -165,7 +197,9 @@ int main() {
         settled.quiet_experts = 19'500.0;
         settled.quiet_columns = 48'000.0;
         settled.readings      = {19'000.0, 19'500.0};
-        save_cpu_rate_reference(file, "a", settled);
+        check(save_cpu_rate_reference(file, "a", settled).empty(), "a saved reference reports no error");
+        check(!save_cpu_rate_reference(file.parent_path() / "infernix_no_such_folder" / "x", "a", settled).empty(),
+              "a reference that cannot be saved says why");
         settled.experts = settled.quiet_experts = 9'000.0;
         save_cpu_rate_reference(file, "b", settled);
         auto loaded = load_cpu_rate_reference(file, "a");
@@ -255,6 +289,19 @@ int main() {
         const auto sparse = infernix::restrict_cores(machine_cores, 0b0001);
         check(sparse.size() == 1 && sparse[0].cpus == 0b0001, "cores outside a sparse cpuset were kept");
         check(infernix::restrict_cores(machine_cores, 0).size() == 3, "an unknown mask dropped cores");
+        // The fast and slow cores the round thread and the background threads are placed on: of the CPUs the process was
+        // given, and none where those are of one class, so that no thread leaves them.
+        using infernix::class_cpus;
+        for (const std::uint64_t all : {std::uint64_t{0b111111}, std::uint64_t{0}}) {
+            check(class_cpus(machine_cores, all, false) == 0b001111 && class_cpus(machine_cores, all, true) == 0b110000,
+                  "with every CPU allowed a class is all of its cores' CPUs");
+        }
+        check(class_cpus(machine_cores, 0b010010, false) == 0b000010 && class_cpus(machine_cores, 0b010010, true) == 0b010000,
+              "a class took CPUs outside the process's");
+        check(class_cpus(machine_cores, 0b001111, false) == 0 && class_cpus(machine_cores, 0b001111, true) == 0 &&
+                  class_cpus(machine_cores, 0b110000, false) == 0,
+              "CPUs of one class left a class to move threads to");
+        check(class_cpus({}, 0b1, true) == 0, "no topology: no class");
     }
 
     const auto cores = infernix::physical_cores();
@@ -287,12 +334,14 @@ int main() {
     check(infernix::set_current_thread_cpus(0) == 0, "an empty mask changes nothing");
 
     // A hybrid CPU's fastest and slowest cores (the round thread's and the host workers' placements): whole cores of
-    // the topology, apart, and both empty on a CPU of one class.
+    // the topology as far as this process may run on them, apart, and both empty on a CPU of one class.
     const std::uint64_t fast = infernix::fast_core_cpus(), slow = infernix::slow_core_cpus();
     check((fast & slow) == 0, "no logical CPU is both fast and slow");
     check((fast == 0) == (slow == 0), "a CPU of one class has neither; a hybrid CPU has both");
     check(((fast | slow) & ~seen) == 0, "the fast and slow CPUs are the topology's");
-    for (const infernix::PhysicalCore& core : cores) {
+    const std::uint64_t given = infernix::process_cpu_mask();
+    check(given == 0 || ((fast | slow) & ~given) == 0, "a fast or slow CPU is not this process's");
+    for (const infernix::PhysicalCore& core : infernix::restrict_cores(cores, given)) {
         check((core.cpus & fast) == 0 || (core.cpus & fast) == core.cpus, "a fast core's every logical CPU is fast");
         check((core.cpus & slow) == 0 || (core.cpus & slow) == core.cpus, "a slow core's every logical CPU is slow");
     }

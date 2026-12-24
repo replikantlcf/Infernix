@@ -299,7 +299,8 @@ void ProgramImpl::mtp_flush_cell(Lane& lane, std::uint32_t index) {
 // is planned as before the pause.
 std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::PreparedPromptData& prompt,
                                                                        const BasePlanImpl& base,
-                                                                       std::uint32_t lane, const ResumeStateImpl* resume) {
+                                                                       std::uint32_t lane, const ResumeStateImpl* resume,
+                                                                       std::optional<pc::SnapshotRef> quoted) {
     const bool resumed          = resume != nullptr;
     pc::PrefixCacheIndex& index = prefix_->index();
     const auto n                = static_cast<std::uint32_t>(prompt.token_ids.size());
@@ -366,18 +367,15 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
                                        : base.ablation;
         std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
             return c.filling_blocks != 0 || prefix::inside_exclusion(c.frontier, spans) ||
-                   !ablation_source_allowed(gate, c.frontier) ||
+                   // A lane's selection reads no SSD (its quote promoted the source).
+                   (lane != kNoLane && c.ssd_bytes != 0) || !ablation_source_allowed(gate, c.frontier) ||
                    (grid && (c.frontier % resume_grid() != 0 ||
                              index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint));
         });
-        // A lane-resident snapshot needs no image restore: its state is still in the lane.
+        // A lane-resident snapshot needs no image restore: its state is still in the lane. The choice does not count that:
+        // the quote, which knows no lane, chose without it.
         const std::optional<pc::SnapshotRef> resident =
             lane < lanes_.size() ? prefix_resident(lanes_[lane]) : std::nullopt;
-        for (pc::MatchCandidate& c : match.candidates) {
-            if (resident && *resident == c.snapshot && c.restore_bytes >= image_layout_.image_bytes) {
-                c.restore_bytes -= image_layout_.image_bytes;
-            }
-        }
         // The shared rules (runtime/prefix_cache/source_policy.h): a resumed request takes its deepest state,
         // its pause's own capture when that is cached, which leaves nothing to replay (a shallower one would
         // replay the tokens past it with prefill arithmetic); a fresh one the cost model's choice, and a
@@ -390,7 +388,13 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
             const pc::AdmissionChoice choice = index.choose(match, n);
             frontiers.clear();
             for (const pc::MatchCandidate& c : match.candidates) { frontiers.push_back(c.frontier); }
-            order     = pc::source_order(match, choice.candidate, resumed);
+            order = pc::source_order(match, choice.candidate, resumed);
+            if (quoted) {
+                order.clear();
+                for (std::size_t i = 0; i < match.candidates.size(); ++i) {
+                    if (match.candidates[i].snapshot == *quoted) { order.push_back(i); }
+                }
+            }
             preferred = order.empty() ? 0U : match.candidates[order.front()].frontier;
         };
         rank_sources();
@@ -398,7 +402,8 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
         // `only_preferred`: the first candidate alone.
         // Each candidate is read only while its snapshot is in the index: another request's failed SSD read lands
         // inside an earlier candidate's promote (or the drain below) and drops it (source_policy.h).
-        const auto select = [&](bool require_fit = true, bool only_preferred = false) -> std::optional<PrefixSelection> {
+        bool undeliverable = false; // the SSD tier cannot deliver the candidate a quote asked for: the walk ends
+        const auto walk_sources = [&](bool require_fit, bool only_preferred) -> std::optional<PrefixSelection> {
         const std::span<const std::size_t> walk =
             std::span<const std::size_t>(order).first(only_preferred && !order.empty() ? 1U : order.size());
         bool waiting = false; // a quote started a read: the walk ends
@@ -437,20 +442,30 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
                 return std::nullopt;
             }
             if (c.ssd_bytes != 0) {
-                // Part of it is only on the SSD tier (hybrid-prefix-cache-spec §5.7). A binding takes
-                // only what is above it (its quote promoted the source); a quote starts the read and
+                // Part of it is only on the SSD tier (hybrid-prefix-cache-spec §5.7): the quote starts the read and
                 // the request waits for it. The cost model already weighed the read.
-                if (lane != kNoLane) { return std::nullopt; }
                 const pc::SsdTier::Promotion promotion = prefix_->promote(c.snapshot);
                 if (promotion == pc::SsdTier::Promotion::Pending) {
                     prefix_ssd_wait_ = true;
                     waiting          = true;
                     return std::nullopt;
                 }
-                if (promotion == pc::SsdTier::Promotion::Unavailable) { return std::nullopt; }
+                if (promotion == pc::SsdTier::Promotion::Unavailable) {
+                    undeliverable = true;
+                    return std::nullopt;
+                }
             }
             return planned(std::move(s));
-        }, [&] { return waiting; });
+        }, [&] { return waiting || undeliverable; });
+        };
+        const auto select = [&](bool require_fit = true, bool only_preferred = false) -> std::optional<PrefixSelection> {
+            std::optional<PrefixSelection> s = walk_sources(require_fit, only_preferred);
+            if (!std::exchange(undeliverable, false)) { return s; }
+            // The best source above the SSD serves instead, chosen again: no other candidate may stand in for the
+            // undeliverable one from further than a prefill chunk (hybrid-prefix-cache-spec §5.7).
+            std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) { return c.ssd_bytes != 0 || !index.valid(c.snapshot); });
+            rank_sources();
+            return walk_sources(require_fit, only_preferred);
         };
         // A resumed request's binding reports a shortage for its deepest state instead of taking a shallower
         // one that fits beside the other residents now: the Engine reclaims for it or it waits.
@@ -828,7 +843,7 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
             cache.release_path(to_anchor);
             if (k > 1) { cache.acquire_path(to_anchor.first(k - 1)); }
         }
-        cache.note_hit(*s.snapshot, !resumed, lane.prefix.publish_endpoint);
+        cache.note_hit(*s.snapshot, !resumed, lane.prefix.publish_endpoint && !lane.prefix.background);
         cache.unpin_snapshot(*s.snapshot); // the restore batch holds its own pin while it lands
         lane.prefix.resume  = s.snapshot;
         lane.prefix.deepest = s.frontier;
@@ -1056,13 +1071,29 @@ std::uint32_t ProgramImpl::prefix_frontier(const Lane& lane, bool finishing) con
 
 void ProgramImpl::prefix_publish(Lane& lane, std::uint32_t frontier) {
     if (!prefix_ || !lane.prefix.reuse) { return; }
-    // Without free cache resume only blocks prefill computed are published: decode's KV differs.
-    if (!options_.free_cache_resume) { frontier = std::min(frontier, lane.prompt_tokens); }
+    // Without free cache resume only what whole prefill calls computed is published. Decode's KV differs, and so may that of
+    // the prompt's shorter last call: another request that computes the same blocks in a call of another width would read
+    // these pages for its own, and its reply would depend on this one. A request resumes at those boundaries alone.
+    if (!options_.free_cache_resume) { frontier = std::min(frontier, lane.prompt_tokens) / resume_grid() * resume_grid(); }
     pc::PrefixCacheIndex& cache = prefix_->index();
     // Blocks past the prompt (generated output) chain their lookup hash from the previous block's
     // and carry the prompt's trailing Vision key, as Qwen3.5's publication does.
     const std::uint32_t blocks =
         std::min<std::uint32_t>(frontier, static_cast<std::uint32_t>(lane.history.size())) / kBlock;
+    // Blocks another lane computed beside this one: the lane reads the cached pages from here on (behind its queued calls) and
+    // gives its own back. Kept, each such block held two pages for as long as both were mapped, and the longer request met
+    // the end of the pool below its context.
+    std::vector<DeviceKVPageHandle> shared;
+    std::uint32_t shared_first = 0;
+    const auto share           = [&] {
+        if (shared.empty()) { return; }
+        tables_->publish(lane.row.handle(), shared_first, std::span<const DeviceKVPageHandle>(shared),
+                         device_.stream);
+        const std::span<DeviceKVPageLease> own(lane.pages.data() + (shared_first - lane.prefix.page_base), shared.size());
+        prefix_->order_page_reuse(own);
+        for (DeviceKVPageLease& page : own) { (void)page.release(); }
+        shared.clear();
+    };
     while (lane.prefix.path.size() < blocks) {
         const auto b = static_cast<std::uint32_t>(lane.prefix.path.size());
         const pc::NodeRef parent = b == 0 ? pc::NodeRef{} : lane.prefix.path.back();
@@ -1087,7 +1118,16 @@ void ProgramImpl::prefix_publish(Lane& lane, std::uint32_t frontier) {
             prefix_->insert_block(parent, lane.prefix.hashes[b], tokens, extra, lease, attach, next);
         lane.prefix.path.push_back(result.node);
         if (result.device_attached) { lane.prefix.owned.push_back(result.node); }
+        // Not a page whose last MTP cell encodes another continuation (`attach`).
+        const pc::NodeView node = cache.node(result.node);
+        if (!result.device_attached && attach && lease.valid() && node.device == pc::CopyState::Resident) {
+            if (shared.empty()) { shared_first = b; }
+            shared.push_back(prefix_->page(node.device_id));
+        } else {
+            share();
+        }
     }
+    share();
 }
 
 // A tap or endpoint snapshot of the lane's state at its frontier F = state_tokens (Host-born). False when the Host
@@ -1200,12 +1240,14 @@ prefix::PrefixCache::Capture ProgramImpl::prefix_capture_at(Lane& lane, std::uin
     // The request's first capture supersedes the snapshot it resumed from, which then serves only
     // requests diverging before this one. Its own earlier captures stay retained: its ladder taps and
     // its system-block boundary are where edits and side calls over the history diverge (§19.3.1).
-    if (!lane.prefix.captured && lane.prefix.resume) {
+    if ((!lane.prefix.captured || lane.prefix.background) && lane.prefix.resume) {
         c.supersedes   = *lane.prefix.resume;
         // Where a repeated turn starts: not a paused turn's own resume point past its prompt, which passes on what it kept
         // itself (PrefixCache::poll). A pause inside the prompt leaves a deeper start.
-        c.keeps_source = kind == pc::SnapshotKind::Endpoint && F >= lane.prompt_tokens && prefix_->index().valid(*lane.prefix.resume) &&
-                         prefix_->index().snapshot(*lane.prefix.resume).frontier < lane.prompt_tokens;
+        // Nor does the Engine's idle pass move the conversation on: its latest snapshot, where the next turn resumes, keeps it.
+        c.keeps_source = prefix_->index().valid(*lane.prefix.resume) &&
+                         (lane.prefix.background || (kind == pc::SnapshotKind::Endpoint && F >= lane.prompt_tokens &&
+                                                     prefix_->index().snapshot(*lane.prefix.resume).frontier < lane.prompt_tokens));
     }
     if (lane.prefix.resume && prefix_->index().valid(*lane.prefix.resume)) {
         // On a shortage of Host room: a deeper state of the path replaces the source for every client. A first
@@ -1388,6 +1430,8 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
     lane.prefix.owned.clear();
     lane.prefix.captures.clear();
     lane.prefix.superseded.clear();
+    lane.prefix.first_reuse.reset();
+    lane.prefix.deepest_paused = 0;
     lane.prefix.withdraw  = false;
     lane.prefix.abandoned = false;
     lane.prefix.path.clear();
@@ -1401,6 +1445,7 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
     lane.prefix.reused    = 0;
     lane.prefix.reuse     = false;
     lane.prefix.publish_endpoint = true;
+    lane.prefix.background       = false;
     lane.prefix.close_endpoint = false;
     lane.prefix.follow         = PrefixFollow::Unknown;
     lane.prefix.lineage_echo   = false;

@@ -257,6 +257,15 @@ int main() {
             server.at("engine").at("context_cost").at("preset_path") == "local-costs.json",
         "resolved context-cost layers missing");
     failures += check(server.at("engine").at("prefix_reuse") == true, "prefix-reuse state missing");
+    {
+        // A scoring Engine turns the prefix cache off whatever the command line says.
+        infernix::EngineOptions scoring = engine_options;
+        scoring.context_cache.enabled   = false;
+        const Json record               = Json::parse(format_server_start_json(
+            "serve-test", 1000, options, scoring, sampling_defaults, "deployment-alias", load, memory, environment,
+            std::uint64_t{123456}));
+        failures += check(record.at("engine").at("prefix_reuse") == false, "server_start's prefix reuse is not the Engine's");
+    }
     failures += check(
         server.at("engine").at("context_cache").at("device_snapshot_slots") == 2 &&
             server.at("engine").at("context_cache").at("total_device_state_slots") == 4 &&
@@ -703,6 +712,46 @@ int main() {
         const Json record = Json::parse(format_request_done_json("serve-test", 3000, context, merged));
         failures += check(record.at("timings_seconds").at("prepare_first_output") == 0.010,
                           "the request log lacks prepare_first_output");
+    }
+    {
+        // A server-side tool search in a conversation whose cached state was lost: the first generation computed the
+        // prompt again and thought to its budget, and the continuation reused it. The record and the line tell of both.
+        GenerationOutcome first;
+        first.prefix_miss = PrefixMiss{.kind                    = PrefixMiss::Kind::Evicted,
+                                       .common_prefix_tokens    = 30000,
+                                       .computed_prefill_tokens = 30100,
+                                       .lost_reuse_tokens       = 30000};
+        first.prefix_miss_diagnostic_failed = true;
+        first.thinking = infernix::ThinkingBudgetStats{.configured_budget     = 200,
+                                                     .model_thinking_tokens = 200,
+                                                     .injected_tokens       = 9,
+                                                     .applied               = true,
+                                                     .loop_detected         = true,
+                                                     .loop_thinking_tokens  = 180,
+                                                     .loop_coverage         = 0.75F};
+        GenerationOutcome last;
+        last.thinking = infernix::ThinkingBudgetStats{.configured_budget = 200, .model_thinking_tokens = 40};
+        const ServerToolRound round{.outcome = first};
+        const GenerationOutcome merged = combine_round_outcomes(std::span(&round, 1), last);
+        const Json record              = Json::parse(format_request_done_json("serve-test", 3000, context, merged));
+        const Json& result             = record.at("result");
+        failures += check(record.at("prefix_miss").is_object() && record.at("prefix_miss").at("kind") == "evicted" &&
+                              record.at("prefix_miss").at("lost_reuse_tokens") == 30000 &&
+                              record.value("prefix_miss_diagnostic_failed", false),
+                          "a response of several generations lost its first generation's prefix miss");
+        failures += check(result.at("model_thinking_tokens") == 240 && result.at("thinking_budget") == 400 &&
+                              result.at("thinking_control_tokens") == 9 && result.at("thinking_control_applied") == true &&
+                              result.at("reasoning_loop_detected") == true &&
+                              result.at("reasoning_loop_thinking_tokens") == 180,
+                          "a response of several generations lost its first generation's thinking");
+        const std::string line = render_request_done(context, merged).message;
+        failures += check(line.find(" | miss evicted, shared 30,000, 30,100 tok computed, 30,000 lost reuse") != std::string::npos &&
+                              line.find(" | thinking 240/400, control 9") != std::string::npos,
+                          ("the completion line lost the first generation's miss or thinking: " + line).c_str());
+        // Two generations that both lost reuse: the larger loss is the one to explain.
+        last.prefix_miss = PrefixMiss{.lost_reuse_tokens = 40000};
+        failures += check(combine_round_outcomes(std::span(&round, 1), last).prefix_miss->lost_reuse_tokens == 40000,
+                          "a smaller prefix miss hid the one that explains the response's prefill");
     }
     failures += check(done.at("result").at("prefix_reuse_path") == "hybrid_snapshot",
                       "prefix reuse path missing");

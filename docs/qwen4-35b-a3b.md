@@ -157,6 +157,11 @@ against 212.8-213.8 on the bit-exact artifact. Drafted decode moved with each ta
 (Dense8, DFlash2 with the proposal head: 980-984 / 831-834 / 957 tok/s with BF16 P12 against 977-979 / 800-804 /
 998-1,000 with FP8). The BF16 P12 rows take 63 % more space and as many reads (one 4 KiB block a row).
 
+On Windows the GPU waits at most 500 ms for the host to publish n-gram rows, including during plain
+decode with `--spec off`. If it times out, the Engine fails the affected work and clears the prefix
+cache once the host read returns. The drive can take longer to respond. See
+[diagnosing slow n-gram reads](qwen3_8-flash-next.md#diagnosing-slow-n-gram-reads) for logging options.
+
 ## Run
 
 ```bat
@@ -746,9 +751,10 @@ one prompt call.
 ## LoRA adapters
 
 `--lora FOLDER` applies a Hugging Face PEFT LoRA adapter at runtime on every artifact, its experts resident or
-offloaded: the Gated DeltaNet and attention projections (the QSA indexer's `index_qk_proj` included) and the shared
-expert's, up to rank 128, not the router or the routed experts. It runs on every route (`--lossless` computes it as
-PEFT does), with drafting, `--ablate`, `--dynamic-ablation` and the [loop adapter](#loop-adapter), at any
+offloaded: the Gated DeltaNet and attention projections (the QSA indexer's `index_qk_proj` included), the shared and the
+routed experts, the router, the hyper-connections, the per-layer embeddings' projections, the output head and the token
+embedding, up to rank 128. It runs on every route (`--lossless` computes it as
+PEFT does, for the attention, Gated DeltaNet and shared expert's projections), with drafting, `--ablate`, `--dynamic-ablation` and the [loop adapter](#loop-adapter), at any
 `--concurrency`. The modules, the arithmetic and the memory are in [LoRA adapters](lora.md#qwen4-35b-a3b).
 
 ## Loop adapter

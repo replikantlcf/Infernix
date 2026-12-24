@@ -1324,7 +1324,8 @@ private:
             if (tool_call_hold_.count() > 0 && reason != FinishReason::Cancelled &&
                 (request->background ? request->after_tool_call : request->output.has_tool_calls())) {
                 // Applied by the next admission pass's queue holds.
-                resources_.hold_continuation(*instance_.program, Clock::now() + tool_call_hold_);
+                tool_holds_end_ = Clock::now() + tool_call_hold_;
+                resources_.hold_continuation(*instance_.program, *tool_holds_end_);
             }
 
             finish_engine_phase(boundary, EngineHostPhase::Boundary);
@@ -2880,6 +2881,8 @@ private:
                 // resident for it, or failing every resident with a capacity error one cycle before the
                 // pages come back.
                 if (scheduler_.release_pending(slots_, max_concurrency_)) { break; }
+                // Likewise a shortage that ends with a unit another resident runs in these cycles.
+                if (result.passing) { break; }
                 // The cache cannot cover the unit. During a turn only its owner may take
                 // capacity from a resident; another row records contention and waits.
                 if (const auto turn = scheduler_.progress_owner(); turn && *turn != request->id) {
@@ -3454,6 +3457,11 @@ private:
                     // The SSD tier writes back what the last requests left in the Host tier while the
                     // Engine is idle (hybrid-prefix-cache-spec §5.7); its transfers wake the worker.
                     if (instance_.program->hybrid_storage_due()) { maintenance_requested_ = true; }
+                    // The last tool-call hold has run out: what it kept can be given back now, not at the next request.
+                    if (tool_holds_end_ && Clock::now() >= *tool_holds_end_) {
+                        tool_holds_end_.reset();
+                        maintenance_requested_ = true;
+                    }
                     const std::uint64_t seen = next_turn_serial_;
                     const auto woken         = [&] {
                         return stopping_ || !pending_.empty() || maintenance_requested_ ||
@@ -3469,6 +3477,7 @@ private:
                     if (const auto retry = instance_.program->hybrid_storage_retry_at()) {
                         wake = wake ? std::min(*wake, *retry) : *retry;
                     }
+                    if (tool_holds_end_) { wake = wake ? std::min(*wake, *tool_holds_end_) : *tool_holds_end_; }
                     if (!wake) {
                         queue_cv_.wait(lock, woken);
                     } else if (!queue_cv_.wait_until(lock, *wake, woken)) {
@@ -3495,6 +3504,7 @@ private:
                         {
                             std::scoped_lock execution_lock(execution_mutex_);
                             try {
+                                hold_queued_sources(); // a hold past its deadline keeps nothing from the resize
                                 instance_.program->maintain();
                             } catch (const std::exception& error) {
                                 publish_diagnostic(diagnostics_, DiagnosticLevel::Warning,
@@ -3586,7 +3596,7 @@ private:
                 // resident reserved and did not use belongs to the previous turn; a retained
                 // recovery reservation is released only by the Program after new progress.
                 if (!instance_.program->has_context_transaction() &&
-                    scheduler_.advance_service(!paused_.empty(), recovering)) {
+                    ((!recovering && scheduler_.settle_ended_turn(paused_)) || scheduler_.advance_service(!paused_.empty(), recovering))) {
                     for (const auto& request : slots_) {
                         if (request && request->sequence) {
                             instance_.program->release_units({&*request->sequence, 1});
@@ -3599,6 +3609,7 @@ private:
                     (void)try_admit_one(true);
                     executed |= progress_context_transaction(boundary);
                 }
+                scheduler_.offer_units();
                 reserve_resident_units();
                 bool admitted = false;
                 // Fresh requests wait while admitted ones contend (they keep their queue deadline);
@@ -3871,6 +3882,7 @@ private:
     const bool queue_holds_;
     // How long a tool-call hold lasts (zero: none).
     const std::chrono::milliseconds tool_call_hold_;
+    std::optional<Clock::time_point> tool_holds_end_; // when the last tool-call hold placed runs out (the worker's)
     // The idle-time prefill's quiet period (zero: off; hybrid-prefix-cache-spec §7.9).
     const std::chrono::milliseconds next_turn_quiet_;
     std::chrono::seconds prefix_save_interval_{0}; // zero: the Host tier is saved only at shutdown
