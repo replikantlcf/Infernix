@@ -123,7 +123,7 @@ For long agent sessions that mostly send one request at a time, Tencent's
 [DSpine2 drafter](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix) decoded 9 % faster in an agentic
 replay (prompts of 25K-125K tokens), but 12-23 % slower on short prompts at one to four requests (NVFP4 Dense8): download it and put
 `--spec auto --draft-tokens auto --draft-model Qwen4-35B-A3B-DSpine2-NVFP4-Infernix.infernix` in place of
-`--spec dflash2 --draft-tokens auto --lm-head-draft`. It needs a build newer than the release windows-2026.12.15.
+`--spec dflash2 --draft-tokens auto --lm-head-draft`. It needs `windows-2026.12.21` or later.
 
 **Qwen3.8-27B** (fits in 32 GB of VRAM):
 
@@ -152,18 +152,17 @@ using VRAM only while it encodes an image):
 infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --spec dspark --draft-tokens auto --lm-head-draft
 ```
 
-**Muse Glimmer 1.5 30B** (needs a build from `main` or a release after `windows-2026.12.15`; add `--vision` for images
-and video):
+**Muse Glimmer 1.5 30B** (needs `windows-2026.12.21` or later; add `--vision` for images and video):
 
 ```bat
 infernix-serve.exe Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto
 ```
 
-The 8-bit version, `Muse-Glimmer-1.5-30B-INT8-Infernix.infernix`, takes the same options. It is closer to Meta's 16-bit model and
-slower ([comparison](#muse-glimmer-15-30b)).
+The 8-bit version, `Muse-Glimmer-1.5-30B-INT8-Infernix.infernix`, takes the same options and needs `windows-2026.12.25` or later.
+It is closer to Meta's 16-bit model and slower ([comparison](#muse-glimmer-15-30b)).
 
-**Mistral 5 Nano** (experts in about 46 GiB of RAM; needs a build from `main` or a release after
-`windows-2026.12.15`; add `--vision` for images):
+**Mistral 5 Nano** (experts in about 46 GiB of RAM; needs `windows-2026.12.21` or later;
+add `--vision` for images):
 
 ```bat
 infernix-serve.exe Mistral-5-Nano-95B-A7B-Infernix-00001-of-00002.infernix --max-context 262144 --kv-dtype int8 --spec auto
@@ -301,9 +300,8 @@ DSpark on short prompts and slower on long contexts and in agentic use
 
 ### Muse Glimmer 1.5 30B
 
-Meta's dense model, resident in VRAM ([guide](docs/muse-glimmer.md)). It needs a build from `main` of 20 December 2026
-or later, or a release after `windows-2026.12.15`; the 8-bit version needs a build of 24 December or later. Choose NVFP4 for speed and
-long contexts, and INT8 to stay as close as possible to Meta's 16-bit model.
+Meta's dense model, resident in VRAM ([guide](docs/muse-glimmer.md)). It needs `windows-2026.12.21` or later; the 8-bit version
+needs `windows-2026.12.25` or later. Choose NVFP4 for speed and long contexts, and INT8 to stay as close as possible to Meta's 16-bit model.
 
 | Repository | From | Notes |
 |---|---|---|
@@ -314,8 +312,7 @@ long contexts, and INT8 to stay as close as possible to Meta's 16-bit model.
 
 Mistral's 95B mixture of experts (NemoChonk Nano 95B-A7B Preview) with about 7B active, on one 32 GB GPU with its routed
 experts in system RAM ([guide](docs/mistral5-nano.md)): text and images, up to 1,048,576 tokens of context, and the
-model's own MTP layer as the drafter. It needs about 46 GiB of free RAM (64 GB installed) and a build from `main` of
-20 December 2026 or later, or a release after `windows-2026.12.15`.
+model's own MTP layer as the drafter. It needs about 46 GiB of free RAM (64 GB installed) and `windows-2026.12.21` or later.
 
 | Repository | From | Notes |
 |---|---|---|
@@ -363,7 +360,8 @@ Use a [supported LoRA](docs/lora.md#dynamic-lora) for your exact base and a gate
 with your conversion and chat template. Check the artifact ID even if the filenames match.
 Some linked files also contain a direction cut. Only the gate is read.
 You can also [export a standalone gate](docs/ablate-fitting.md#export-a-gate) from a fitted run.
-Leave `--lora`, `--ablate` and `--dynamic-ablation` unset with this pair.
+Leave `--ablate` and `--dynamic-ablation` unset with this pair. A LoRA for every request, such as a coding-agent adapter,
+can run beside it with `--lora`: selected conversations then run with both ([details](docs/lora.md#an-always-on-adapter-beside-it)).
 
 If you lack a compatible adapter, [dynamic direction cuts](docs/ablate.md#dynamic-ablation) remain available with
 `--ablate FILE --dynamic-ablation on`.
@@ -388,7 +386,7 @@ infernix-serve.exe <Qwen3.8-27B artifact> <your usual options> --loop-adapter Lo
 
 `--loop-passes N` (1-8, 1 being the base model) sets the depth, by default the adapter's own (3; 2 on Flash-Next); each
 pass costs KV memory and decode speed. On the 27B a request may ask for a shallower depth with `loop_passes`; elsewhere
-every request runs the server's. `--lora` and `--ablate` run beside a loop adapter; `--lossless` and `--reference`
+every request runs the server's. `--lora`, `--dynamic-lora` and `--ablate` run beside a loop adapter; `--lossless` and `--reference`
 refuse it. In the launcher: **Configure → Loop adapter folder** ([Looped Qwen](docs/looped-qwen.md)).
 
 #### LoRA adapters
